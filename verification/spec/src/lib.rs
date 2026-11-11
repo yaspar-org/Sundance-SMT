@@ -1,0 +1,17 @@
+// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Top-level Verus specification of the Sundance SMT solver.
+//! See `VERIFICATION_PLAN.md` at the repository root.
+#![allow(non_snake_case)]
+// Plain `cargo build` erases all spec and proof code, so the imports look unused.
+#![cfg_attr(not(verus_only), allow(unused_imports))]
+
+pub mod clauses;
+pub mod sanity;
+pub mod semantics;
+pub mod skolem;
+pub mod soundness;
+pub mod syntax;
+pub mod top;
+pub mod typing;

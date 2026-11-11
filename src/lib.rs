@@ -18,3 +18,4 @@ pub mod solver_state;
 pub mod solver_types;
 pub mod stats;
 pub mod theory_check;
+mod verified;

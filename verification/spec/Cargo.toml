@@ -1,0 +1,24 @@
+[package]
+name = "sundance-spec"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Verus specification and soundness proofs for the Sundance SMT solver"
+publish = false
+
+[lib]
+name = "sundance_spec"
+path = "src/lib.rs"
+
+[dependencies]
+# Must match the Verus toolchain used for verification: Verus release
+# 0.2026.11.02.8bf68ee ships vstd 0.0.0-2026-11-01-0251
+# (see verus/source/cargo-verus/toolchain-manifests).
+vstd = "=0.0.0-2026-11-01-0251"
+
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+# Verus turns on `verus_only` during verification (used to guard ghost-only imports).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(verus_keep_ghost)'] }

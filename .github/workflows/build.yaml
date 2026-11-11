@@ -125,6 +125,38 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  verify:
+    name: Verus verification
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      # Must match the vstd pin in Cargo.toml and verification/spec/Cargo.toml.
+      VERUS_VERSION: 0.2026.11.02.8bf68ee
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+
+      - name: Install Verus
+        run: |
+          curl -sSL -o "$RUNNER_TEMP/verus.zip" \
+            "https://github.com/verus-lang/verus/releases/download/release/${VERUS_VERSION}/verus-${VERUS_VERSION}-x86-linux.zip"
+          unzip -q "$RUNNER_TEMP/verus.zip" -d "$RUNNER_TEMP/verus"
+          echo "$RUNNER_TEMP/verus/verus-x86-linux" >> "$GITHUB_PATH"
+
+      - name: Install the Rust toolchain Verus was built with
+        run: |
+          TOOLCHAIN=$(python3 -c "import json; print(json.load(open('$RUNNER_TEMP/verus/verus-x86-linux/version.json'))['verus']['toolchain'].split()[0])")
+          rustup install "$TOOLCHAIN"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake
+
+      - name: Run cargo verus verify
+        run: cargo-verus verus verify --no-default-features -- --triggers-mode silent
+
   docs:
     name: Documentation
     runs-on: macos-latest

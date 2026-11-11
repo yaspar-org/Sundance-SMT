@@ -11,6 +11,9 @@ categories = ["science"]
 homepage = "https://github.com/yaspar-org/Sundance-SMT"
 repository = "https://github.com/yaspar-org/Sundance-SMT"
 
+[workspace]
+members = [".", "verification/spec"]
+
 [features]
 default = ["bundled-z3"]
 z3-solver = ["dep:z3"]
@@ -33,10 +36,21 @@ z3 = { version = "0.21", optional = true, features = ["num"] }
 num = "0.4.3"
 rustc-hash = "2.0"
 bimap = "0.6.3"
+# Verus spec of the solver (ghost code only; erased by `cargo build`).
+sundance-spec = { path = "verification/spec" }
+vstd = "=0.0.0-2026-11-01-0251"
 
 [dev-dependencies]
 serde_json = "1.0"
 criterion = "0.5"
+
+[package.metadata.verus]
+# `cargo verus verify` checks the code inside `verus! {}` blocks. Everything else is
+# treated as trusted external code (see VERIFICATION_PLAN.md §5).
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(verus_keep_ghost)'] }
 
 [[test]]
 name = "regression_test"

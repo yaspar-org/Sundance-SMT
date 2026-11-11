@@ -1,0 +1,185 @@
+// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Sanity checks on the semantics: they are not vacuous, and the interpreted
+//! operators mean what SMT-LIB says.
+
+use crate::semantics::*;
+use crate::syntax::*;
+use crate::typing::*;
+use vstd::prelude::*;
+
+verus! {
+
+/// `div`/`mod` by a non-zero constant are Euclidean.
+pub proof fn lemma_euclid(a: int, b: int)
+    requires
+        b != 0,
+    ensures
+        a == b * euclid_div(a, b) + euclid_mod(a, b),
+        0 <= euclid_mod(a, b) < (if b > 0 { b } else { -b }),
+{
+    if b > 0 {
+        assert(0 <= a - b * (a / b) < b) by (nonlinear_arith) requires b > 0;
+    } else {
+        let nb = -b;
+        assert(0 <= a - nb * (a / nb) < nb) by (nonlinear_arith) requires nb > 0;
+        assert(b * (-(a / nb)) == nb * (a / nb)) by (nonlinear_arith) requires nb == -b;
+    }
+}
+
+pub open spec fn empty_sig() -> Sig {
+    Sig {
+        dt: DtSig { dts: Map::empty(), funs: Map::empty() },
+        usorts: Set::empty(),
+        funs: Map::empty().insert(0nat, FunDecl { args: seq![], ret: Sort::Bool }),
+    }
+}
+
+pub open spec fn p() -> Term {
+    Term::App(0, seq![])
+}
+
+/// `(and p (not p))` is unsatisfiable.
+pub proof fn sanity_unsat()
+    ensures
+        !satisfiable(empty_sig(), seq![Term::And(seq![p(), Term::Not(Box::new(p()))])]),
+{
+    let sig = empty_sig();
+    let f = Term::And(seq![p(), Term::Not(Box::new(p()))]);
+    if satisfiable(sig, seq![f]) {
+        let I = choose|I: Interp| wf_interp(sig, I) && models(sig, I, seq![f]);
+        reveal(models);
+        assert(seq![f][0] == f);
+        let env = Map::<Sym, Value>::empty();
+        let args = seq![p(), Term::Not(Box::new(p()))];
+        reveal_with_fuel(eval_seq, 3);
+        reveal_with_fuel(eval, 2);
+        assert(args.len() == 2);
+        assert(f == Term::And(args));
+        assert(holds(sig.dt, I, f));
+        let vs = eval_seq(sig.dt, I, env, args, 2);
+        assert(as_bool(eval(sig.dt, I, env, f)));
+        assert(forall|i: int| #![trigger vs[i]] 0 <= i < vs.len() ==> as_bool(vs[i]));
+        assert(vs.len() == 2);
+        let e = eval(sig.dt, I, env, p());
+        assert(vs == seq![e, Value::Bool(!as_bool(e))]);
+        assert(as_bool(vs[0]) && as_bool(vs[1]));
+    }
+}
+
+/// `p` is satisfiable (so `satisfiable` is not trivially false).
+pub proof fn sanity_sat()
+    ensures
+        satisfiable(empty_sig(), seq![p()]),
+{
+    let sig = empty_sig();
+    let I = Interp {
+        udom: |u: Sym| Set::<int>::empty(),
+        fun: |f: Sym, args: Seq<Value>| Value::Bool(true),
+        div0: |a: int| 0int,
+        mod0: |a: int| 0int,
+    };
+    reveal(wf_interp);
+    reveal(models);
+    assert(seq![p()][0] == p());
+    reveal_with_fuel(eval_seq, 1);
+    assert(holds(sig.dt, I, p()));
+    assert(models(sig, I, seq![p()]));
+    assert(wf_interp(sig, I));
+}
+
+/// `(and p (not p))` is a well-sorted closed formula, so `well_sorted` is not
+/// vacuously false.
+pub proof fn sanity_well_sorted()
+    ensures
+        wf_formula(empty_sig(), Term::And(seq![p(), Term::Not(Box::new(p()))])),
+{
+    let sig = empty_sig();
+    let senv = Map::<Sym, Sort>::empty();
+    let args = seq![p(), Term::Not(Box::new(p()))];
+    reveal_with_fuel(sort_seq, 3);
+    assert(sorts_are(sort_seq(sig, senv, seq![], 0), seq![]));
+    assert(sort_of(sig, senv, p()) == Some(Sort::Bool));
+    assert(sort_of(sig, senv, Term::Not(Box::new(p()))) == Some(Sort::Bool));
+    let os = sort_seq(sig, senv, args, 2);
+    assert(os =~= seq![Some(Sort::Bool), Some(Sort::Bool)]);
+}
+
+/// `(declare-datatype List ((nil) (cons (head Int) (tail List))))`, with the symbols
+/// List = 0, nil = 1, is-nil = 2, cons = 3, is-cons = 4, head = 5, tail = 6.
+pub open spec fn list_sig() -> Sig {
+    let nil = CtorDecl { name: 1, tester: 2, selectors: seq![], fields: seq![] };
+    let cons = CtorDecl {
+        name: 3,
+        tester: 4,
+        selectors: seq![5nat, 6nat],
+        fields: seq![Sort::Int, Sort::Datatype(0)],
+    };
+    Sig {
+        dt: DtSig {
+            dts: Map::empty().insert(0nat, seq![nil, cons]),
+            funs: Map::empty().insert(1nat, DtFun::Ctor { dt: 0, ctor: 0 }).insert(
+                2nat,
+                DtFun::Test { dt: 0, ctor: 0 },
+            ).insert(3nat, DtFun::Ctor { dt: 0, ctor: 1 }).insert(
+                4nat,
+                DtFun::Test { dt: 0, ctor: 1 },
+            ).insert(5nat, DtFun::Sel { dt: 0, ctor: 1, field: 0 }).insert(
+                6nat,
+                DtFun::Sel { dt: 0, ctor: 1, field: 1 },
+            ),
+        },
+        usorts: Set::empty(),
+        funs: Map::empty(),
+    }
+}
+
+/// A recursive datatype satisfies `wf_sig`, so the well-foundedness condition
+/// (P0.4) does not make `wf_sig` vacuous.
+pub proof fn sanity_list_wf_sig()
+    ensures
+        wf_sig(list_sig()),
+{
+    let sig = list_sig();
+    let dt = sig.dt;
+    let rank = |d: Sym| 0nat;
+    assert(ctor_ranked(dt, rank, 0, 0));
+    assert(dt_well_founded(dt, rank));
+    assert forall|d: Sym, c: int| #![trigger dt.dts[d][c]]
+        dt.dts.contains_key(d) && 0 <= c < dt.dts[d].len() implies {
+            let decl = dt.dts[d][c];
+            &&& dt.funs.contains_key(decl.name)
+            &&& dt.funs[decl.name] == (DtFun::Ctor { dt: d, ctor: c as nat })
+            &&& dt.funs.contains_key(decl.tester)
+            &&& dt.funs[decl.tester] == (DtFun::Test { dt: d, ctor: c as nat })
+            &&& decl.selectors.len() == decl.fields.len()
+            &&& forall|j: int| #![trigger decl.selectors[j]]
+                0 <= j < decl.selectors.len() ==> {
+                    &&& dt.funs.contains_key(decl.selectors[j])
+                    &&& dt.funs[decl.selectors[j]] == (DtFun::Sel {
+                        dt: d,
+                        ctor: c as nat,
+                        field: j as nat,
+                    })
+                }
+        } by {
+        assert(d == 0);
+        if c == 1 {
+            let decl = dt.dts[d][c];
+            assert forall|j: int| #![trigger decl.selectors[j]] 0 <= j < decl.selectors.len()
+                implies dt.funs.contains_key(decl.selectors[j]) && dt.funs[decl.selectors[j]]
+                == (DtFun::Sel { dt: d, ctor: c as nat, field: j as nat }) by {
+                assert(j == 0 || j == 1);
+            }
+        }
+    }
+    assert forall|d: Sym, c: int, j: int| #![trigger dt.dts[d][c].fields[j]]
+        dt.dts.contains_key(d) && 0 <= c < dt.dts[d].len() && 0 <= j < dt.dts[d][c].fields.len()
+        implies wf_sort(sig, dt.dts[d][c].fields[j]) by {
+        assert(d == 0 && c == 1);
+        assert(j == 0 || j == 1);
+    }
+}
+
+} // verus!
