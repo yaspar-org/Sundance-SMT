@@ -1,0 +1,403 @@
+// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The yaspar-ir trust layer (P1.3, in progress).
+//!
+//! Everything here is **trusted**: Verus takes these specifications on faith. Each item is
+//! listed in `VERIFICATION_PLAN.md` ("Trusted assumptions"), and every change here must be
+//! reviewed there too (P0.5b).
+//!
+//! Design (see the plan, P1.3):
+//! * Hash-consed handles (`Term`, `Sort`, `Str`), the `Context`, `Substitution`, attributes,
+//!   match arms, and dashu numbers are **opaque** to Verus.
+//! * The raw AST data types (`ATerm`, `Constant`, `Identifier`, `Index`,
+//!   `QualifiedIdentifier`, `Local`, `VarBinding`, and the raw sort) are **transparent**, so
+//!   verified code can `match` on them. Transparent specs add no trust: Verus checks them
+//!   against the real definitions.
+//! * `repr_of` is the only connection between a handle and its contents. The trusted wrappers
+//!   below state, for each yaspar call that verified code uses, how its result relates to
+//!   `repr_of`.
+//! * The semantic view (`view`, to `sundance_spec::syntax::Term`) will be an *untrusted*,
+//!   open spec function over `repr_of`, written in verified code.
+//!
+//! The wrappers are `#[inline(always)]` one-liners around the yaspar call, so they have no
+//! run-time cost.
+
+use dashu::integer::UBig;
+#[cfg(verus_only)]
+use sundance_spec::syntax::Sig;
+use vstd::prelude::*;
+use yaspar_ir::ast::Sort as YSort;
+use yaspar_ir::ast::alg;
+use yaspar_ir::ast::{
+    Context, FetchSort, FreshVar, ObjectAllocatorExt, QualifiedIdentifier, Repr, Str, Substitute,
+    Substitution, Term, TermAllocator,
+};
+use yaspar_ir::ast::{RSort, RTerm};
+
+verus! {
+
+// ---------------------------------------------------------------------------
+// Type specifications
+// ---------------------------------------------------------------------------
+
+/// Hash-consed handle (`Term`, `Sort`, `Str`): opaque.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+#[verifier::reject_recursive_types(T)]
+pub struct ExHConsed<T>(hashconsing::HConsed<T>);
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExContext(Context);
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExRTerm(RTerm);
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExRSort(RSort);
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExUBig(UBig);
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExSubstitution(Substitution);
+
+/// Constants are opaque (a transparent spec would pull in dashu's float types); they are read
+/// through `const_view` (T-Y1).
+#[verifier::external_type_specification]
+#[verifier::external_body]
+#[verifier::reject_recursive_types(Str)]
+pub struct ExConstant<Str>(alg::Constant<Str>);
+
+#[verifier::external_type_specification]
+#[verifier::reject_recursive_types(Str)]
+pub struct ExIndex<Str>(alg::Index<Str>);
+
+#[verifier::external_type_specification]
+#[verifier::reject_recursive_types(Str)]
+pub struct ExIdentifier<Str>(alg::Identifier<Str>);
+
+#[verifier::external_type_specification]
+#[verifier::reject_recursive_types(Str)]
+#[verifier::reject_recursive_types(So)]
+pub struct ExQualifiedIdentifier<Str, So>(alg::QualifiedIdentifier<Str, So>);
+
+#[verifier::external_type_specification]
+#[verifier::reject_recursive_types(Str)]
+#[verifier::reject_recursive_types(So)]
+pub struct ExLocal<Str, So>(alg::Local<Str, So>);
+
+#[verifier::external_type_specification]
+#[verifier::reject_recursive_types(Str)]
+#[verifier::reject_recursive_types(T)]
+pub struct ExVarBinding<Str, T>(alg::VarBinding<Str, T>);
+
+/// The raw sort `(Identifier, parameters)`.
+#[verifier::external_type_specification]
+#[verifier::reject_recursive_types(Str)]
+#[verifier::reject_recursive_types(So)]
+pub struct ExRawSort<Str, So>(alg::Sort<Str, So>);
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
+#[verifier::reject_recursive_types(Str)]
+#[verifier::reject_recursive_types(T)]
+pub struct ExPatternArm<Str, T>(alg::PatternArm<Str, T>);
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
+#[verifier::reject_recursive_types(Str)]
+#[verifier::reject_recursive_types(T)]
+pub struct ExAttribute<Str, T>(alg::Attribute<Str, T>);
+
+/// The raw term enum: transparent, so verified code can match on it.
+#[verifier::external_type_specification]
+#[verifier::reject_recursive_types(Str)]
+#[verifier::reject_recursive_types(So)]
+#[verifier::reject_recursive_types(T)]
+pub struct ExATerm<Str, So, T>(alg::Term<Str, So, T>);
+
+/// yaspar-ir's `ATerm`, at the concrete instance Sundance uses.
+pub type ATerm = alg::Term<Str, YSort, Term>;
+
+/// yaspar-ir's raw sort, at the concrete instance Sundance uses.
+pub type ASort = alg::Sort<Str, YSort>;
+
+// ---------------------------------------------------------------------------
+// Trusted specifications
+// ---------------------------------------------------------------------------
+
+/// TRUSTED (T-Y1): the contents of a hash-consed term handle.
+pub uninterp spec fn repr_of(t: Term) -> ATerm;
+
+/// TRUSTED (T-Y1): the contents of a hash-consed sort handle.
+pub uninterp spec fn sort_repr_of(s: YSort) -> ASort;
+
+/// TRUSTED (T-Y1): the characters of an interned string.
+pub uninterp spec fn str_chars(s: Str) -> Seq<char>;
+
+/// What the view needs to know about a constant.
+pub enum ConstView {
+    Numeral(nat),
+    Bool(bool),
+    /// Decimal, string, binary, or hexadecimal: outside the fragment.
+    Other,
+}
+
+/// TRUSTED (T-Y1): `Constant::Numeral(n)` is `Numeral(ubig_val(n))`, `Constant::Bool(b)` is
+/// `Bool(b)`, and every other constant is `Other`.
+pub uninterp spec fn const_view(c: alg::Constant<Str>) -> ConstView;
+
+/// TRUSTED (T-D1): the value of a dashu natural number.
+pub uninterp spec fn ubig_val(n: UBig) -> nat;
+
+/// TRUSTED (T-Y4): the hash-consing uid of a term handle.
+pub uninterp spec fn uid_of(t: Term) -> u64;
+
+/// TRUSTED (T-Y4): within Sundance's single arena, a uid identifies its term.
+pub broadcast axiom fn axiom_uid_injective(a: Term, b: Term)
+    ensures
+        #[trigger] uid_of(a) == #[trigger] uid_of(b) ==> a == b;
+
+/// TRUSTED (T-Y4): hash-consing: equal contents means the same handle.
+pub broadcast axiom fn axiom_repr_injective(a: Term, b: Term)
+    ensures
+        #[trigger] repr_of(a) == #[trigger] repr_of(b) ==> a == b;
+
+/// The immediate subterms of a term (only the cases the view descends into).
+pub open spec fn children(a: ATerm) -> Seq<Term> {
+    match a {
+        ATerm::App(_, args, _) => args@,
+        ATerm::Eq(x, y) => seq![x, y],
+        ATerm::Distinct(ts) => ts@,
+        ATerm::And(ts) => ts@,
+        ATerm::Or(ts) => ts@,
+        ATerm::Xor(ts) => ts@,
+        ATerm::Implies(ts, c) => ts@.push(c),
+        ATerm::Not(x) => seq![x],
+        ATerm::Ite(c, x, y) => seq![c, x, y],
+        ATerm::Exists(_, body) => seq![body],
+        ATerm::Forall(_, body) => seq![body],
+        ATerm::Annotated(x, _) => seq![x],
+        _ => seq![],
+    }
+}
+
+/// TRUSTED (T-Y5): a measure that decreases from a term to its subterms (terms are finite
+/// DAGs). Used to define `view` recursively over opaque handles.
+pub uninterp spec fn depth(t: Term) -> nat;
+
+pub broadcast axiom fn axiom_depth(t: Term, i: int)
+    ensures
+        0 <= i < children(repr_of(t)).len() ==> depth(#[trigger] children(repr_of(t))[i]) < depth(
+            t,
+        );
+
+/// TRUSTED (T-Y6): the signature the `Context` declares: declared sorts, datatypes (with their
+/// constructors, selectors, and testers `(_ is C)`), and declared functions and constants.
+/// Theory symbols (`+`, `str.len`, ...) are *not* in it. Skolem constants are not declared in
+/// the `Context` either; the ghost signature tracks them (P0.6).
+pub uninterp spec fn ctx_sig(ctx: Context) -> Sig;
+
+/// TRUSTED (T-Y9): the strings interned in the `Context`'s arena. It only grows.
+pub uninterp spec fn interned(ctx: Context) -> Set<Seq<char>>;
+
+/// Allocation does not change the declared signature or the interned strings.
+pub open spec fn ctx_frame(old_ctx: Context, new_ctx: Context) -> bool {
+    &&& ctx_sig(new_ctx) == ctx_sig(old_ctx)
+    &&& interned(new_ctx) == interned(old_ctx)
+}
+
+/// TRUSTED (T-Y2): `Term::repr` returns the handle's contents.
+#[verifier::external_body]
+#[inline(always)]
+pub fn term_repr(t: &Term) -> (r: &ATerm)
+    ensures
+        *r == repr_of(*t),
+{
+    t.repr()
+}
+
+/// TRUSTED (T-Y3): allocating a term returns a handle whose contents are the allocated
+/// term. `Context::and` is `allocate_term(Term::And(ts))` (yaspar `allocator/mod.rs`,
+/// `gen_ctors!`); hash-consing may return an existing handle, but one with equal contents.
+#[verifier::external_body]
+#[inline(always)]
+pub fn mk_and(ctx: &mut Context, ts: Vec<Term>) -> (r: Term)
+    ensures
+        repr_of(r) == ATerm::And(ts),
+        ctx_frame(*old(ctx), *final(ctx)),
+{
+    ctx.allocate_term(alg::Term::And(ts))
+}
+
+/// TRUSTED (T-Y3), as for `mk_and`.
+#[verifier::external_body]
+#[inline(always)]
+pub fn mk_or(ctx: &mut Context, ts: Vec<Term>) -> (r: Term)
+    ensures
+        repr_of(r) == ATerm::Or(ts),
+        ctx_frame(*old(ctx), *final(ctx)),
+{
+    ctx.allocate_term(alg::Term::Or(ts))
+}
+
+/// TRUSTED (T-Y3), as for `mk_and`.
+#[verifier::external_body]
+#[inline(always)]
+pub fn mk_not(ctx: &mut Context, t: Term) -> (r: Term)
+    ensures
+        repr_of(r) == ATerm::Not(t),
+        ctx_frame(*old(ctx), *final(ctx)),
+{
+    ctx.allocate_term(alg::Term::Not(t))
+}
+
+/// TRUSTED (T-Y2): `Term::repr` for sorts.
+#[verifier::external_body]
+#[inline(always)]
+pub fn sort_repr(s: &YSort) -> (r: &ASort)
+    ensures
+        *r == sort_repr_of(*s),
+{
+    s.repr()
+}
+
+/// TRUSTED (T-Y4): `Term::uid`.
+#[verifier::external_body]
+#[inline(always)]
+pub fn term_uid(t: &Term) -> (r: u64)
+    ensures
+        r == uid_of(*t),
+{
+    t.uid()
+}
+
+/// TRUSTED (T-Y3), as for `mk_and`.
+#[verifier::external_body]
+#[inline(always)]
+pub fn mk_eq(ctx: &mut Context, a: Term, b: Term) -> (r: Term)
+    ensures
+        repr_of(r) == ATerm::Eq(a, b),
+        ctx_frame(*old(ctx), *final(ctx)),
+{
+    ctx.allocate_term(alg::Term::Eq(a, b))
+}
+
+/// TRUSTED (T-Y3), as for `mk_and`.
+#[verifier::external_body]
+#[inline(always)]
+pub fn mk_ite(ctx: &mut Context, c: Term, a: Term, b: Term) -> (r: Term)
+    ensures
+        repr_of(r) == ATerm::Ite(c, a, b),
+        ctx_frame(*old(ctx), *final(ctx)),
+{
+    ctx.allocate_term(alg::Term::Ite(c, a, b))
+}
+
+/// TRUSTED (T-Y3), as for `mk_and`.
+#[verifier::external_body]
+#[inline(always)]
+pub fn mk_app(
+    ctx: &mut Context,
+    f: QualifiedIdentifier,
+    args: Vec<Term>,
+    sort: Option<YSort>,
+) -> (r: Term)
+    ensures
+        repr_of(r) == ATerm::App(f, args, sort),
+        ctx_frame(*old(ctx), *final(ctx)),
+{
+    ctx.allocate_term(alg::Term::App(f, args, sort))
+}
+
+/// TRUSTED (T-Y3), as for `mk_and`.
+#[verifier::external_body]
+#[inline(always)]
+pub fn mk_global(ctx: &mut Context, f: QualifiedIdentifier, sort: Option<YSort>) -> (r: Term)
+    ensures
+        repr_of(r) == ATerm::Global(f, sort),
+        ctx_frame(*old(ctx), *final(ctx)),
+{
+    ctx.allocate_term(alg::Term::Global(f, sort))
+}
+
+/// TRUSTED (T-Y3): `Context::bool` (`get_true` / `get_false`) allocates `Constant(Bool(b))`
+/// with the `Bool` sort.
+#[verifier::external_body]
+#[inline(always)]
+pub fn mk_bool(ctx: &mut Context, b: bool) -> (r: Term)
+    ensures
+        repr_of(r) matches ATerm::Constant(c, _) && const_view(c) == ConstView::Bool(b),
+        ctx_frame(*old(ctx), *final(ctx)),
+{
+    ctx.bool(b)
+}
+
+/// TRUSTED (T-Y7): `get_sort` returns the sort the typechecker assigned, which is the sort of
+/// the term's view. Stated only for closed, well-sorted terms in the fragment: for a term
+/// outside it (a `match`, a decimal), the view is a placeholder whose sort need not match, so
+/// the requirement is what keeps this consistent.
+#[verifier::external_body]
+#[inline(always)]
+pub fn term_sort(ctx: &mut Context, t: &Term) -> (r: YSort)
+    requires
+        crate::verified::view::in_fragment(*t),
+        sundance_spec::typing::sort_of(
+            ctx_sig(*old(ctx)),
+            Map::empty(),
+            crate::verified::view::view(ctx_sig(*old(ctx)), *t),
+        ) is Some,
+    ensures
+        sundance_spec::typing::sort_of(
+            ctx_sig(*final(ctx)),
+            Map::empty(),
+            crate::verified::view::view(ctx_sig(*final(ctx)), *t),
+        ) == Some(crate::verified::view::sort_view(ctx_sig(*final(ctx)), r)),
+        ctx_frame(*old(ctx), *final(ctx)),
+{
+    t.get_sort(ctx)
+}
+
+/// The view of a substitution: `LocalId` -> term.
+pub uninterp spec fn subst_map(s: Substitution) -> Map<nat, Term>;
+
+/// TRUSTED (T-Y10): `Term::subst` replaces free locals in `subst_map(s)` and renames every
+/// bound variable to a fresh one, i.e. it computes `sundance_spec::subst::subst` for some
+/// renaming `rho` satisfying `rename_ok`. Stated only when the substituted terms are closed
+/// (Sundance substitutes ground terms), which is when yaspar's renaming makes this hold.
+#[verifier::external_body]
+#[inline(always)]
+pub fn term_subst(ctx: &mut Context, t: &Term, s: &Substitution) -> (r: Term)
+    requires
+        forall|x: nat| #![trigger subst_map(*s)[x]]
+            subst_map(*s).contains_key(x) ==> sundance_spec::subst::closed(
+                crate::verified::view::view(ctx_sig(*old(ctx)), subst_map(*s)[x]),
+            ),
+    ensures
+        ctx_frame(*old(ctx), *final(ctx)),
+        exists|rho: Map<sundance_spec::syntax::Sym, sundance_spec::syntax::Sym>|
+            #[trigger] crate::verified::view::subst_result(ctx_sig(*final(ctx)), *t, *s, r, rho),
+{
+    t.subst(s, ctx)
+}
+
+/// TRUSTED (T-Y9): `fresh_var` returns a string that was not interned, and interns it
+/// (yaspar `raw/instance.rs`: it loops until `!self.string.contains(candidate)`).
+#[verifier::external_body]
+#[inline(always)]
+pub fn fresh_var(ctx: &mut Context, prefix: &str) -> (r: Str)
+    ensures
+        !interned(*old(ctx)).contains(str_chars(r)),
+        interned(*final(ctx)) == interned(*old(ctx)).insert(str_chars(r)),
+        ctx_sig(*final(ctx)) == ctx_sig(*old(ctx)),
+{
+    ctx.fresh_var(prefix)
+}
+
+} // verus!

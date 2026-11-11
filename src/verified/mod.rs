@@ -10,6 +10,13 @@
 //! The top-level specification lives in the `sundance-spec` crate
 //! (`verification/spec`).
 
+// The semantic view is spec-only (erased by `cargo build`), so it is compiled only under Verus.
+#[cfg(verus_only)]
+pub mod view;
+// The trust layer is not used by the solver yet (it is wired in from P1.6 on).
+#[allow(dead_code)]
+pub mod yaspar_spec;
+
 // Verus requires `vstd::prelude` to be imported by the crate it verifies.
 #[allow(unused_imports)]
 use vstd::prelude::*;

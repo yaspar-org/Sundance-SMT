@@ -36,6 +36,7 @@ z3 = { version = "0.21", optional = true, features = ["num"] }
 num = "0.4.3"
 rustc-hash = "2.0"
 bimap = "0.6.3"
+hashconsing = "1"
 # Verus spec of the solver (ghost code only; erased by `cargo build`).
 sundance-spec = { path = "verification/spec" }
 vstd = "=0.0.0-2026-11-01-0251"

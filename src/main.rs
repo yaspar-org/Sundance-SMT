@@ -9,7 +9,9 @@ use sundance_smt::cnf::CNFConversion;
 use sundance_smt::config::Args;
 use sundance_smt::preprocess::check_for_function_bool;
 use sundance_smt::solver_state::SolverState;
-use sundance_smt::theory_check::{NonlinearityCheck, reject_unsupported_theories};
+use sundance_smt::theory_check::{
+    NonlinearityCheck, reject_outside_verified_fragment, reject_unsupported_theories,
+};
 use sundance_smt::{debug_println, log};
 use yaspar_ir::ast::alg::{self};
 use yaspar_ir::ast::{Context, LetElim, ObjectAllocatorExt, Repr, Term, Typecheck};
@@ -61,6 +63,10 @@ fn main() -> Result<(), String> {
     let typed_commands = commands
         .type_check(&mut context)
         .map_err(|e| format!("Error checking typed commands: {e}"))?;
+
+    if args.verified_fragment {
+        reject_outside_verified_fragment(&typed_commands)?;
+    }
 
     let mut assertions: Vec<Term> = typed_commands
         .iter()

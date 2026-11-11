@@ -28,16 +28,23 @@ pub proof fn lemma_euclid(a: int, b: int)
     }
 }
 
+/// Distinct abstract symbols for the examples below. `Sym::Local` is used only
+/// because distinctness is then immediate for the solver; any distinct symbols
+/// would do.
+pub open spec fn nsym(n: nat) -> Sym {
+    Sym::Local(n)
+}
+
 pub open spec fn empty_sig() -> Sig {
     Sig {
         dt: DtSig { dts: Map::empty(), funs: Map::empty() },
         usorts: Set::empty(),
-        funs: Map::empty().insert(0nat, FunDecl { args: seq![], ret: Sort::Bool }),
+        funs: Map::empty().insert(nsym(0), FunDecl { args: seq![], ret: Sort::Bool }),
     }
 }
 
 pub open spec fn p() -> Term {
-    Term::App(0, seq![])
+    Term::App(nsym(0), seq![])
 }
 
 /// `(and p (not p))` is unsatisfiable.
@@ -107,27 +114,27 @@ pub proof fn sanity_well_sorted()
 }
 
 /// `(declare-datatype List ((nil) (cons (head Int) (tail List))))`, with the symbols
-/// List = 0, nil = 1, is-nil = 2, cons = 3, is-cons = 4, head = 5, tail = 6.
+/// List = `nsym(0)`, nil = 1, is-nil = 2, cons = 3, is-cons = 4, head = 5, tail = 6.
 pub open spec fn list_sig() -> Sig {
-    let nil = CtorDecl { name: 1, tester: 2, selectors: seq![], fields: seq![] };
+    let nil = CtorDecl { name: nsym(1), tester: nsym(2), selectors: seq![], fields: seq![] };
     let cons = CtorDecl {
-        name: 3,
-        tester: 4,
-        selectors: seq![5nat, 6nat],
-        fields: seq![Sort::Int, Sort::Datatype(0)],
+        name: nsym(3),
+        tester: nsym(4),
+        selectors: seq![nsym(5), nsym(6)],
+        fields: seq![Sort::Int, Sort::Datatype(nsym(0))],
     };
     Sig {
         dt: DtSig {
-            dts: Map::empty().insert(0nat, seq![nil, cons]),
-            funs: Map::empty().insert(1nat, DtFun::Ctor { dt: 0, ctor: 0 }).insert(
-                2nat,
-                DtFun::Test { dt: 0, ctor: 0 },
-            ).insert(3nat, DtFun::Ctor { dt: 0, ctor: 1 }).insert(
-                4nat,
-                DtFun::Test { dt: 0, ctor: 1 },
-            ).insert(5nat, DtFun::Sel { dt: 0, ctor: 1, field: 0 }).insert(
-                6nat,
-                DtFun::Sel { dt: 0, ctor: 1, field: 1 },
+            dts: Map::empty().insert(nsym(0), seq![nil, cons]),
+            funs: Map::empty().insert(nsym(1), DtFun::Ctor { dt: nsym(0), ctor: 0 }).insert(
+                nsym(2),
+                DtFun::Test { dt: nsym(0), ctor: 0 },
+            ).insert(nsym(3), DtFun::Ctor { dt: nsym(0), ctor: 1 }).insert(
+                nsym(4),
+                DtFun::Test { dt: nsym(0), ctor: 1 },
+            ).insert(nsym(5), DtFun::Sel { dt: nsym(0), ctor: 1, field: 0 }).insert(
+                nsym(6),
+                DtFun::Sel { dt: nsym(0), ctor: 1, field: 1 },
             ),
         },
         usorts: Set::empty(),
@@ -144,7 +151,7 @@ pub proof fn sanity_list_wf_sig()
     let sig = list_sig();
     let dt = sig.dt;
     let rank = |d: Sym| 0nat;
-    assert(ctor_ranked(dt, rank, 0, 0));
+    assert(ctor_ranked(dt, rank, nsym(0), 0));
     assert(dt_well_founded(dt, rank));
     assert forall|d: Sym, c: int| #![trigger dt.dts[d][c]]
         dt.dts.contains_key(d) && 0 <= c < dt.dts[d].len() implies {
@@ -164,7 +171,7 @@ pub proof fn sanity_list_wf_sig()
                     })
                 }
         } by {
-        assert(d == 0);
+        assert(d == nsym(0));
         if c == 1 {
             let decl = dt.dts[d][c];
             assert forall|j: int| #![trigger decl.selectors[j]] 0 <= j < decl.selectors.len()
@@ -177,7 +184,7 @@ pub proof fn sanity_list_wf_sig()
     assert forall|d: Sym, c: int, j: int| #![trigger dt.dts[d][c].fields[j]]
         dt.dts.contains_key(d) && 0 <= c < dt.dts[d].len() && 0 <= j < dt.dts[d][c].fields.len()
         implies wf_sort(sig, dt.dts[d][c].fields[j]) by {
-        assert(d == 0 && c == 1);
+        assert(d == nsym(0) && c == 1);
         assert(j == 0 || j == 1);
     }
 }

@@ -35,6 +35,10 @@ pub struct Args {
     #[cfg_attr(feature = "z3-solver", arg(long, default_value_t = ArithSolver::Z3Incremental, value_enum))]
     #[cfg_attr(not(feature = "z3-solver"), arg(long, default_value_t = ArithSolver::InternalIncremental, value_enum))]
     pub arithmetic: ArithSolver,
+    /// Reject inputs outside the fragment covered by the Verus soundness proof
+    /// (currently: parametric datatypes and sorts). See VERIFICATION_PLAN.md.
+    #[arg(long, default_value_t = false)]
+    pub verified_fragment: bool,
     /// Turns on lazy datatype instantiation for certain axioms
     #[arg(long, default_value_t = true)]
     pub lazy_dt: bool,

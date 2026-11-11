@@ -12,6 +12,7 @@ pub mod sanity;
 pub mod semantics;
 pub mod skolem;
 pub mod soundness;
+pub mod subst;
 pub mod syntax;
 pub mod top;
 pub mod typing;

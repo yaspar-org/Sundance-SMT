@@ -6,14 +6,34 @@
 //! This is the *spec-level* view of a `yaspar_ir::ast::Term` after
 //! let-elimination and `define-fun` inlining (both trusted). Annotations
 //! (`:pattern`, `:named`, ...) are semantically irrelevant and are dropped by the
-//! view. Identifiers are abstracted to `Sym = nat`; the view is required to map
-//! distinct identifiers to distinct symbols.
+//! view.
+//!
+//! Symbols mirror yaspar-ir identifiers *structurally* (P1.3): a global
+//! identifier is its symbol's characters plus its indices, for example
+//! `(_ is Cons)` is `Id("is", [Sym("Cons")])`. A bound variable is its yaspar
+//! `LocalId`. So distinct identifiers are distinct symbols by construction, and
+//! no trusted encoding is needed. Sort qualifications (`(as nil L)`) are not
+//! part of the symbol, which is sound only because parametric datatypes are
+//! outside the verified fragment.
 
 use vstd::prelude::*;
 
 verus! {
 
-pub type Sym = nat;
+/// An identifier index (yaspar `alg::Index`).
+pub enum IndexV {
+    Num(nat),
+    Sym(Seq<char>),
+    Hex(Seq<u8>, nat),
+}
+
+pub enum Sym {
+    /// A global identifier (function, constant, constructor, selector, tester,
+    /// or sort name): its symbol's characters and its indices.
+    Id(Seq<char>, Seq<IndexV>),
+    /// A variable bound by a quantifier, identified by its yaspar `LocalId`.
+    Local(nat),
+}
 
 /// Sorts of the supported fragment. `Real`, bit-vectors, arrays, strings, ...
 /// are rejected up front (`theory_check.rs`) and therefore have no counterpart.

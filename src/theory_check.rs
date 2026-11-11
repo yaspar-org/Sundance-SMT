@@ -14,11 +14,17 @@
 //! turns any panic crossing that FFI boundary into `abort()`, a SIGABRT and a core dump instead of
 //! an error message. Unlike the sort check, that one runs a little later (after let and `define-fun`
 //! inlining) and is necessarily incomplete; see [`NonlinearityCheck`].
+//!
+//! These checks also delimit the fragment covered by the Verus soundness proof
+//! (`VERIFICATION_PLAN.md`, "Trusted assumptions"): the proof assumes, without verifying this
+//! module, that every input reaching the solver lies in that fragment. `Real` and `match` are
+//! rejected for that reason. [`reject_outside_verified_fragment`] adds the restrictions that only
+//! the verified configuration (`--verified-fragment`) imposes.
 
 use crate::utils::{FastDeterministicHashMap, FastDeterministicHashSet};
 use yaspar_ir::ast::alg::Constant;
-use yaspar_ir::ast::{ATerm, Context, FetchSort, Repr, Term};
-use yaspar_ir::statics::{ARRAY, BITVEC, REGLAN, SET, STRING};
+use yaspar_ir::ast::{ATerm, Command, Context, FetchSort, Repr, Term, alg};
+use yaspar_ir::statics::{ARRAY, BITVEC, REAL, REGLAN, SET, STRING};
 
 /// The theory name for a sort Sundance has no decision procedure for, or `None` if the sort is
 /// supported.
@@ -29,6 +35,8 @@ fn unsupported_theory(sort_name: &str) -> Option<&'static str> {
         REGLAN => Some("regular expressions"),
         ARRAY => Some("arrays"),
         SET => Some("sets"),
+        // The arithmetic backends only handle `Int` (see `register_arithmetic_and_quantifier`).
+        REAL => Some("real arithmetic"),
         _ => None,
     }
 }
@@ -63,9 +71,45 @@ pub fn reject_unsupported_theories(
             ));
         }
 
+        // `match` is not supported by the egraph (`SolverState::extract_op`), and is outside the
+        // fragment of the soundness proof.
+        if let ATerm::Matching(..) = term.repr() {
+            return Err(format!("match expressions are not supported: `{term}`."));
+        }
+
         stack.extend(term.repr().sub_terms());
     }
 
+    Ok(())
+}
+
+/// Reject inputs that Sundance supports but that lie outside the fragment covered by the Verus
+/// soundness proof. Only called under `--verified-fragment`.
+///
+/// Currently this rejects parametric (`par`) datatypes and uninterpreted sorts with parameters
+/// (`declare-sort S n` with `n > 0`): the proof's view keys sorts and datatype symbols by name
+/// only, so it cannot tell apart, e.g., `head` on `(List Int)` and on `(List Bool)`, or
+/// `(S Int)` and `(S Bool)`.
+pub fn reject_outside_verified_fragment(commands: &[Command]) -> Result<(), String> {
+    for command in commands {
+        let parametric = match command.repr() {
+            alg::Command::DeclareDatatype(name, dec) => {
+                (!dec.params.is_empty()).then(|| name.to_string())
+            }
+            alg::Command::DeclareDatatypes(defs) => defs
+                .iter()
+                .find(|def| !def.dec.params.is_empty())
+                .map(|def| def.name.to_string()),
+            alg::Command::DeclareSort(name, arity) if *arity > 0 => Some(name.to_string()),
+            _ => None,
+        };
+        if let Some(name) = parametric {
+            return Err(format!(
+                "parametric sort `{name}` is outside the verified fragment \
+                 (--verified-fragment)."
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -230,6 +274,46 @@ mod tests {
             "(declare-const x Int)\n(declare-const y Int)\n(declare-const z Int)\n\
              (assert (= {term} 0))\n(check-sat)\n"
         )
+    }
+
+    #[test]
+    fn rejects_real_arithmetic() {
+        let input = "(declare-const r Real)\n(assert (> r 0.5))\n(check-sat)\n";
+        let err = check(input).expect_err("Real should be rejected");
+        assert!(err.contains("real arithmetic"), "{err}");
+    }
+
+    #[test]
+    fn rejects_match() {
+        let input = "(declare-datatypes ((L 0)) (((nil) (cons (hd Int) (tl L)))))\n\
+                     (declare-const l L)\n\
+                     (assert (= 0 (match l ((nil 0) ((cons h t) h)))))\n(check-sat)\n";
+        let err = check(input).expect_err("match should be rejected");
+        assert!(err.contains("match"), "{err}");
+    }
+
+    /// Parse and typecheck `input`, then run the verified-fragment check on its commands.
+    fn check_verified_fragment(input: &str) -> Result<(), String> {
+        let commands = UntypedAst.parse_script_str(input).expect("parse failed");
+        let mut context = Context::new();
+        let typed = commands.type_check(&mut context).expect("typecheck failed");
+        reject_outside_verified_fragment(&typed)
+    }
+
+    #[test]
+    fn verified_fragment_rejects_parametric_datatypes() {
+        let par = "(declare-datatypes ((List 1)) ((par (T) ((Nil) (Cons (head T) (tail (List T)))))))\n\
+                   (check-sat)\n";
+        let err = check_verified_fragment(par).expect_err("par should be rejected");
+        assert!(err.contains("List"), "{err}");
+        let single = "(declare-datatype Opt (par (T) ((None) (Some (val T)))))\n(check-sat)\n";
+        assert!(check_verified_fragment(single).is_err());
+        let mono = "(declare-datatypes ((L 0)) (((nil) (cons (hd Int) (tl L)))))\n(check-sat)\n";
+        assert!(check_verified_fragment(mono).is_ok());
+        let sort1 = "(declare-sort S 1)\n(check-sat)\n";
+        assert!(check_verified_fragment(sort1).is_err());
+        let sort0 = "(declare-sort S 0)\n(check-sat)\n";
+        assert!(check_verified_fragment(sort0).is_ok());
     }
 
     #[test]
