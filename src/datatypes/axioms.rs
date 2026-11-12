@@ -255,7 +255,7 @@ pub fn learn_exactly_one_tester_clause(
     vector.extend(tester_cnf);
 
     for uid in base_case_uids {
-        if let Some(&lit) = solver_state.cnf_cache.var_map.get(&uid) {
+        if let Some(lit) = solver_state.cnf_cache.lookup_uid(uid) {
             solver_state.base_case_tester_lits.push(lit);
         }
     }

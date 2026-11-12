@@ -186,6 +186,8 @@ impl SolverState {
     ) -> Self {
         let egraph = Egraph::new();
         let datatype_info = DatatypeInfo::from_context(&context);
+        // Fixes the cache's ghost signatures to the declared signature (P1.8).
+        let cnf_cache = CNFCache::new_for(&context);
 
         SolverState {
             context,
@@ -203,7 +205,7 @@ impl SolverState {
             nelson_oppen_ineq_literals: HashSet::new(),
             datatype_axioms_applied: HashSet::new(),
             arithmetic_terms: vec![],
-            cnf_cache: Default::default(),
+            cnf_cache,
             lazy_dt,
             ddsmt,
             eager_skolem,
@@ -228,9 +230,9 @@ impl SolverState {
     }
 
     pub fn get_u64_from_lit_with_polarity(&self, lit: i32) -> (u64, bool) {
-        if let Some(num) = self.cnf_cache.var_map_reverse.get(&lit) {
+        if let Some(num) = self.cnf_cache.reverse(lit).as_ref() {
             (*num, true)
-        } else if let Some(num) = self.cnf_cache.var_map_reverse.get(&-lit) {
+        } else if let Some(num) = self.cnf_cache.reverse(-lit).as_ref() {
             (*num, false)
         } else {
             panic!("Term {} not found in cnf_cache", lit);
@@ -238,26 +240,26 @@ impl SolverState {
     }
 
     pub fn get_lit_from_u64(&self, num: u64) -> i32 {
-        *self.cnf_cache.var_map.get(&num).unwrap()
+        self.cnf_cache.lookup_uid(num).unwrap()
     }
 
     pub fn get_lit_from_u64_safe(&self, num: u64) -> Option<i32> {
-        self.cnf_cache.var_map.get(&num).cloned()
+        self.cnf_cache.lookup_uid(num)
     }
 
     pub fn get_term_from_lit(&mut self, lit: i32) -> Term {
-        if let Some(num) = self.cnf_cache.var_map_reverse.get(&lit) {
+        if let Some(num) = self.cnf_cache.reverse(lit).as_ref() {
             self.get_term(*num)
         } else {
-            let num = self.cnf_cache.var_map_reverse.get(&-lit).unwrap();
+            let num = &self.cnf_cache.reverse(-lit).unwrap();
             self.context.not(self.get_term(*num))
         }
     }
 
     pub fn get_term_from_lit_safe(&mut self, lit: i32) -> Option<Term> {
-        if let Some(num) = self.cnf_cache.var_map_reverse.get(&lit) {
+        if let Some(num) = self.cnf_cache.reverse(lit).as_ref() {
             Some(self.get_term(*num))
-        } else if let Some(num) = self.cnf_cache.var_map_reverse.get(&-lit) {
+        } else if let Some(num) = self.cnf_cache.reverse(-lit).as_ref() {
             Some(self.context.not(self.get_term(*num)))
         } else {
             None
@@ -266,12 +268,12 @@ impl SolverState {
 
     pub fn get_lit_from_term(&self, term: &Term) -> i32 {
         let num = term.uid();
-        *self.cnf_cache.var_map.get(&num).unwrap()
+        self.cnf_cache.lookup_uid(num).unwrap()
     }
 
     pub fn get_lit_from_term_safe(&self, term: &Term) -> Option<i32> {
         let num = term.uid();
-        self.cnf_cache.var_map.get(&num).copied()
+        self.cnf_cache.lookup_uid(num)
     }
 
     pub fn get_or_allocate_lit_for_term(&mut self, term: &Term) -> i32 {
@@ -301,16 +303,13 @@ impl SolverState {
         } else {
             // Reuse an existing lit under either orientation: user asserts
             // may register `(= a b)` while congruence merges produce `(= b a)`.
+            // The lookup is verified (`CNFCache::eq_lit`).
             let sx = self.to_solver_uid(x);
             let sy = self.to_solver_uid(y);
             let tx = self.get_term(sx);
             let ty = self.get_term(sy);
-            let eq_xy = self.context.eq(tx.clone(), ty.clone());
-            if let Some(lit) = self.cnf_cache.var_map.get(&eq_xy.uid()).copied() {
-                return lit;
-            }
-            let eq_yx = self.context.eq(ty, tx);
-            if let Some(lit) = self.cnf_cache.var_map.get(&eq_yx.uid()).copied() {
+            let (found, eq_xy) = self.cnf_cache.eq_lit(&mut self.context, tx, ty);
+            if let Some(lit) = found {
                 return lit;
             }
             self.insert_predecessor(&eq_xy, None, None, true);
@@ -705,7 +704,7 @@ pub fn process_assignment(
     let true_egraph_id = solver_state.to_egraph_id(solver_state.true_uid);
     let false_egraph_id = solver_state.to_egraph_id(solver_state.false_uid);
 
-    if let Some(t) = solver_state.cnf_cache.var_map_reverse.get(&lit) {
+    if let Some(t) = solver_state.cnf_cache.reverse(lit).as_ref() {
         let egraph_t = solver_state.to_egraph_id(*t);
         debug_println!(
             16,
@@ -729,7 +728,7 @@ pub fn process_assignment(
         }
     }
 
-    if let Some(t) = solver_state.cnf_cache.var_map_reverse.get(&-lit) {
+    if let Some(t) = solver_state.cnf_cache.reverse(-lit).as_ref() {
         let egraph_t = solver_state.to_egraph_id(*t);
         debug_println!(
             16,

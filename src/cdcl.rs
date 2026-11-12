@@ -15,6 +15,9 @@ use crate::proof::{SMTProofTracer, Theory};
 use crate::solver_state::SolverState;
 use crate::stats::SolverStats;
 use crate::utils::DeterministicHashSet;
+use crate::verified::cadical_spec;
+use crate::verified::cnf_cache::CNFCache;
+use crate::verified::glue::Glue;
 use cadical_sys::{CaDiCal, Status, Terminator};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -22,7 +25,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
-use yaspar_ir::ast::{FunctionMeta, Sig, SortDef, Str};
+use yaspar_ir::ast::{FunctionMeta, Sig, SortDef, Str, Term};
 
 struct DeadlineTerminator {
     deadline: Instant,
@@ -50,10 +53,16 @@ enum Backend {
 
 /// Main CDCL decision loop
 ///
+/// `assertions` are the input assertions after let-elimination and `define-fun` inlining. With
+/// the CaDiCaL backend, an `UNSATISFIABLE` result is produced only by the verified exit
+/// `Glue::unsat`, whose postcondition is that `assertions` are unsatisfiable
+/// (`VERIFICATION_PLAN.md`, P1.8).
+///
 /// todo: reduce the number of arguments
 #[allow(clippy::too_many_arguments)]
 pub fn cdcl_decision_procedure(
     solver_state: &mut SolverState,
+    assertions: &[Term],
     clauses: Vec<Vec<i32>>,
     boolean_dt_constraints: Vec<Vec<i32>>,
     proof_file: Option<PathBuf>,
@@ -82,7 +91,7 @@ pub fn cdcl_decision_procedure(
     let mut solver = match sat_backend {
         SatBackend::Cadical => {
             // Boxed so the propagator's pointer stays valid when `solver` moves.
-            let mut cadical = Box::new(CaDiCal::new());
+            let mut cadical = Box::new(cadical_spec::new());
             assert!(
                 cadical.set("elevate".to_string(), elevate),
                 "CaDiCaL option 'elevate' is unavailable; Sundance requires CaDiCaL >= 3.0.1 for lazy quantifier instantiation"
@@ -150,10 +159,13 @@ pub fn cdcl_decision_procedure(
         .incremental_arithmetic(incremental_backend.is_some());
     let arith_translator = incremental_backend.map(ArithTranslator::new);
 
+    // The verified entry point (P1.8): the clause queue and the ghost state of the proof.
+    let glue = Glue::new(&solver_state.context, &solver_state.cnf_cache, assertions);
+
     let mut propagator = CustomExternalPropagator {
         decision_level: 0,
         solver_state,
-        disequalities: RefCell::new(vec![]),
+        glue,
         fixed_literals: DeterministicHashSet::default(),
         proof_tracer: Rc::clone(&proof_tracer),
         assignments: vec![0, 0],
@@ -195,12 +207,26 @@ pub fn cdcl_decision_procedure(
     // Add all clauses to the solver
     for (i, clause) in clauses.iter().enumerate() {
         debug_println!(11, 2, "Adding clause #{}: {:?}", i + 1, clause);
-        add_clause_to_proof_and_solver(clause, &mut solver, &proof_tracer, None);
+        add_clause_to_proof_and_solver(
+            clause,
+            &mut solver,
+            &mut propagator.glue,
+            &propagator.solver_state.cnf_cache,
+            &proof_tracer,
+            None,
+        );
     }
 
-    // adding this into disequalities instead so that it appears as a theory lemma
+    // added as theory lemmas so that they appear as such in the proof
     for clause in &boolean_dt_constraints {
-        add_clause_to_proof_and_solver(clause, &mut solver, &proof_tracer, Some(Theory::Datatypes));
+        add_clause_to_proof_and_solver(
+            clause,
+            &mut solver,
+            &mut propagator.glue,
+            &propagator.solver_state.cnf_cache,
+            &proof_tracer,
+            Some(Theory::Datatypes),
+        );
     }
 
     // Observe all known CNF variables at startup
@@ -218,7 +244,15 @@ pub fn cdcl_decision_procedure(
 
     let result = match &mut solver {
         Backend::Cadical(cadical) => {
-            let result = cadical.solve();
+            let status = cadical_spec::solve(cadical);
+            // The verified `unsat` exit: `unsat` is answered only if `Glue::unsat` proves it.
+            let result = if propagator.glue.unsat(cadical) {
+                Status::UNSATISFIABLE
+            } else if status == Status::UNSATISFIABLE {
+                unreachable!("CaDiCaL's status() disagrees with solve()")
+            } else {
+                status
+            };
             // Disconnect the proof tracer before dropping the propagator
             cadical.disconnect_proof_tracer1();
             result
@@ -333,10 +367,12 @@ fn write_partial_proof(path: &std::path::Path, result: Status, proof_tracer: &SM
 }
 
 /// Records a clause before the SAT solver can synchronously simplify or delete it.
-/// A missing `theory` denotes an original CNF clause.
+/// A missing `theory` denotes an original CNF clause; `Some` a side constraint.
 fn add_clause_to_proof_and_solver(
     clause: &[i32],
     solver: &mut Backend,
+    glue: &mut Glue,
+    cache: &CNFCache,
     proof_tracer: &RefCell<SMTProofTracer>,
     theory: Option<Theory>,
 ) {
@@ -351,8 +387,15 @@ fn add_clause_to_proof_and_solver(
     }
 
     match solver {
-        Backend::Cadical(cadical) => cadical.clause6(clause), // TODO `clause1()`, `clause2()`, etc. might be more efficient
+        // TODO `clause1()`, `clause2()`, etc. might be more efficient
+        Backend::Cadical(cadical) if theory.is_none() => {
+            glue.add_input_clause(cadical, cache, clause)
+        }
+        Backend::Cadical(cadical) => glue.add_side_clause(cadical, cache, clause),
         #[cfg(feature = "minisat")]
-        Backend::Minisat(minisat) => minisat.add_clause(clause),
+        Backend::Minisat(minisat) => {
+            let _ = (glue, cache);
+            minisat.add_clause(clause)
+        }
     }
 }

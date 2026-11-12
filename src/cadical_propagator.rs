@@ -18,6 +18,7 @@ use crate::quantifiers::quantifier::{
 use crate::solver_state::{SolverState, process_assignment};
 use crate::stats::SolverStats;
 use crate::utils::{DeterministicHashMap, DeterministicHashSet};
+use crate::verified::glue::Glue;
 use cadical_sys::{CaDiCal, ExternalPropagator};
 use dashu::integer::IBig;
 use std::cell::RefCell;
@@ -89,7 +90,9 @@ pub enum ObservedSink {
 pub struct CustomExternalPropagator<'a> {
     pub decision_level: usize,
     pub solver_state: &'a mut SolverState,
-    pub disequalities: RefCell<Vec<Vec<i32>>>, // might be paying a bit of overhead for RefCell
+    /// External clauses waiting for CaDiCaL, with the ghost state of the soundness proof
+    /// (verified, `src/verified/glue.rs`). Every external clause is queued through it.
+    pub glue: Glue,
     pub fixed_literals: DeterministicHashSet<i32>,
     pub proof_tracer: Rc<RefCell<SMTProofTracer>>,
     pub assignments: Vec<i32>, // maps abs(literal) -> (decision level assigned + 1) * sgn(literal)
@@ -185,14 +188,14 @@ impl<'a> CustomExternalPropagator<'a> {
 
     /// Register any new CNF variables created since the last sync.
     pub fn sync_new_vars(&mut self) {
-        let next = self.solver_state.cnf_cache.next_var;
+        let next = self.solver_state.cnf_cache.next_var();
         if next <= self.last_observed_var {
             return;
         }
         let start = self.last_observed_var;
         self.last_observed_var = next;
         for var in start..next {
-            if let Some(&uid) = self.solver_state.cnf_cache.var_map_reverse.get(&var) {
+            if let Some(&uid) = self.solver_state.cnf_cache.reverse(var).as_ref() {
                 // Only observe vars whose term has an egraph node: `process_assignment`
                 // maps every observed assignment into the egraph. A term can sit in
                 // `terms_list` without one, e.g. a ground quantifier body stored as
@@ -224,7 +227,7 @@ impl<'a> CustomExternalPropagator<'a> {
             self.solver_state.get_term_from_lit(lit).uid()
         );
 
-        if let Some(id) = self.solver_state.cnf_cache.var_map_reverse.get(&lit) {
+        if let Some(id) = self.solver_state.cnf_cache.reverse(lit).as_ref() {
             if self.solver_state.get_term_safe(*id).is_none() {
                 return;
             }
@@ -232,7 +235,7 @@ impl<'a> CustomExternalPropagator<'a> {
             self.proof_tracer
                 .borrow_mut()
                 .register_term(lit, &term, true);
-        } else if let Some(id) = self.solver_state.cnf_cache.var_map_reverse.get(&-lit) {
+        } else if let Some(id) = self.solver_state.cnf_cache.reverse(-lit).as_ref() {
             if self.solver_state.get_term_safe(*id).is_none() {
                 return;
             }
@@ -312,24 +315,18 @@ impl<'a> CustomExternalPropagator<'a> {
         }
     }
 
-    /// Queues a clause whose proof step has already been recorded.
-    fn queue_external_clause(&self, clause: Vec<i32>) {
-        self.proof_tracer
-            .borrow_mut()
-            .register_clause_for_cadical_callback(&clause);
-        self.disequalities.borrow_mut().push(clause);
-    }
-
-    fn queue_theory_clause(&self, clause: Vec<i32>, theory: Theory) {
-        self.proof_tracer
-            .borrow_mut()
-            .add_theory_clause(&clause, theory);
-        self.queue_external_clause(clause);
+    /// The theory-lemma choke point: records the lemma's proof step and queues it.
+    fn queue_theory_clause(&mut self, clause: Vec<i32>, theory: Theory) {
+        let mut proof_tracer = self.proof_tracer.borrow_mut();
+        proof_tracer.add_theory_clause(&clause, theory);
+        proof_tracer.register_clause_for_cadical_callback(&clause);
+        drop(proof_tracer);
+        self.glue.push_theory(&self.solver_state.cnf_cache, clause);
     }
 
     pub fn sync_external_stats(&mut self) {
         self.stats.egraph_merges = self.solver_state.egraph.stats.merges;
-        self.stats.bool_vars = (self.solver_state.cnf_cache.next_var - 1) as u64;
+        self.stats.bool_vars = (self.solver_state.cnf_cache.next_var() - 1) as u64;
         self.stats.deleted_clauses = self.proof_tracer.borrow().deleted_clauses;
         self.stats.dt_accessor_ax = self.solver_state.stat_dt_accessor_ax;
         self.stats.dt_constructor_ax = self.solver_state.stat_dt_constructor_ax;
@@ -340,16 +337,25 @@ impl<'a> CustomExternalPropagator<'a> {
         &mut self,
         instances: &[crate::quantifiers::quantifier::QuantifierInstance],
     ) {
+        // The proof steps of instance clauses were recorded by `materialize_next`.
         for inst in instances {
-            let clauses = match inst {
+            let (clauses, skolem) = match inst {
                 Instantiation { clauses } => {
                     self.stats.instantiations += 1;
-                    clauses
+                    (clauses, false)
                 }
-                Skolemization { clauses } => clauses,
+                Skolemization { clauses } => (clauses, true),
             };
             for clause in clauses {
-                self.queue_external_clause(clause.clone());
+                self.proof_tracer
+                    .borrow_mut()
+                    .register_clause_for_cadical_callback(clause);
+                let cache = &self.solver_state.cnf_cache;
+                if skolem {
+                    self.glue.push_skolem(cache, clause.clone());
+                } else {
+                    self.glue.push_instance(cache, clause.clone());
+                }
             }
         }
         // Materializing an instance can enqueue arithmetic merges (via
@@ -417,7 +423,7 @@ impl<'a> CustomExternalPropagator<'a> {
     /// configured per-level eager mode. Skolemization remains a complete-model
     /// operation.
     fn eagerly_instantiate_quantifiers(&mut self) {
-        if self.materializing_quantifiers || !self.disequalities.borrow().is_empty() {
+        if self.materializing_quantifiers || !self.glue.is_empty() {
             return;
         }
 
@@ -549,8 +555,8 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
                     debug_println!(
                         14 - 3,
                         0,
-                        "In case 1 currently disequalities: {:?}",
-                        self.disequalities.borrow()
+                        "In case 1 currently queued clauses: {:?}",
+                        self.glue
                     );
 
                     // let theory_reason = format!("congruence_closure_level_{}", self.decision_level);
@@ -558,8 +564,8 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
                     debug_println!(
                         14 - 3,
                         0,
-                        "We have the following disequalities: {:?}",
-                        self.disequalities.borrow()
+                        "We have the following queued clauses: {:?}",
+                        self.glue
                     );
                 }
             }
@@ -670,11 +676,11 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
                 .collect::<Vec<_>>(),
         );
 
-        if !self.disequalities.borrow_mut().is_empty() {
+        if !self.glue.is_empty() {
             debug_println!(
                 24,
                 0,
-                "Trying to check model when the disequalities are not empty"
+                "Trying to check model when the clause queue is not empty"
             );
             self.stats.conflicts += 1;
             return false;
@@ -892,7 +898,7 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
             ArithResult::Unknown => self.arith_incomplete = true,
         }
 
-        if !self.disequalities.borrow().is_empty() {
+        if !self.glue.is_empty() {
             self.stats.conflicts += 1;
             return false;
         }
@@ -923,7 +929,7 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
         debug_println!(11, 0, "Starting quantifier instantiations");
         if !self.start_quantifier_instantiation_round(true) {
             debug_println!(10, 0, "{}", self.solver_state.egraph);
-            assert!(self.disequalities.borrow().is_empty());
+            assert!(self.glue.is_empty());
             return true;
         }
 
@@ -983,12 +989,12 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
             is_forgettable
         );
         // For now, no external clauses
-        if (*self.disequalities.borrow_mut()).is_empty() {
+        if self.glue.is_empty() {
             false
         } else {
             // this is basically saying that the clause is not forgettable; cvc5 also does false
             *is_forgettable = false;
-            let clause_len = self.disequalities.borrow().last().map_or(0, |c| c.len());
+            let clause_len = self.glue.next_len();
             match clause_len {
                 0 | 1 => {} // don't count unit or empty clauses
                 2 => self.stats.binary_clauses += 1,
@@ -997,27 +1003,17 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
             debug_println!(
                 4,
                 0,
-                "In cb_has_external_clause: We have the following disequalities: {:?}",
-                self.disequalities.borrow()[0]
+                "In cb_has_external_clause: the next clause is {:?}",
+                self.glue.pending().last()
             );
             true
         }
     }
 
     fn cb_add_external_clause_lit(&mut self) -> i32 {
-        // For now, no external clauses
-        let mut v = self.disequalities.borrow_mut();
-        assert!(!v.is_empty());
-        debug_println!(4, 0, "We start with the following disequalities: {:?}", v);
-        let last_index = v.len() - 1;
-        debug_println!(11, 0, "We have the next clause {:?}", v[last_index]);
-        let literal = if v[last_index].is_empty() {
-            v.pop();
-            0
-        } else {
-            v[last_index].pop().unwrap()
-        };
-        drop(v);
+        debug_println!(4, 0, "Queued external clauses: {:?}", self.glue);
+        // Verified: the literals returned, split at `0`, are the queued clauses (reversed).
+        let literal = self.glue.next_lit();
         if literal != 0 {
             self.add_lit_to_proof_tracer(literal);
         }

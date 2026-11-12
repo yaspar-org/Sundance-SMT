@@ -88,3 +88,118 @@ pub open spec fn entailed_clause(sig: Sig, F: Seq<Term>, lits: LitMap, c: Clause
 }
 
 } // verus!
+
+verus! {
+
+/// Every literal of `c` occurs in `d`, so `c` implies `d` (and `d` is at most as strong).
+pub open spec fn clause_subset(c: Clause, d: Clause) -> bool {
+    forall|i: int| #![trigger c[i]] 0 <= i < c.len() ==> d.contains(c[i])
+}
+
+/// Every clause of `db2` is implied by some clause of `db1`: any assignment that
+/// satisfies `db1` satisfies `db2`. For example, `db2` holds the clauses of `db1`
+/// with their literals reordered (CaDiCaL's external-clause callback delivers a
+/// clause in reverse), or `db2` is a sub-multiset of `db1`.
+pub open spec fn db_implies(db1: Seq<Clause>, db2: Seq<Clause>) -> bool {
+    forall|j: int| #![trigger db2[j]] 0 <= j < db2.len() ==> implied_by(db1, db2[j])
+}
+
+/// Some clause of `db` implies `d`.
+pub open spec fn implied_by(db: Seq<Clause>, d: Clause) -> bool {
+    exists|k: int| #![trigger db[k]] 0 <= k < db.len() && clause_subset(db[k], d)
+}
+
+pub proof fn lemma_clause_subset_sat(a: Assignment, c: Clause, d: Clause)
+    requires
+        clause_subset(c, d),
+        clause_sat(a, c),
+    ensures
+        clause_sat(a, d),
+{
+    let i = choose|i: int| #![trigger c[i]] 0 <= i < c.len() && lit_true(a, c[i]);
+    assert(d.contains(c[i]));
+    let k = choose|k: int| 0 <= k < d.len() && d[k] == c[i];
+    assert(lit_true(a, d[k]));
+}
+
+/// Weakening: if `db1` implies `db2` and `db2` is propositionally unsatisfiable, so is
+/// `db1`. This is how CaDiCaL's verdict on the clauses it *received* transfers to the
+/// clauses Sundance *queued*, and from those to the ghost database.
+pub proof fn lemma_prop_unsat_weaken(db1: Seq<Clause>, db2: Seq<Clause>)
+    requires
+        db_implies(db1, db2),
+        prop_unsat(db2),
+    ensures
+        prop_unsat(db1),
+{
+    assert forall|a: Assignment| !cnf_sat(a, db1) by {
+        if cnf_sat(a, db1) {
+            assert forall|j: int| #![trigger db2[j]] 0 <= j < db2.len() implies clause_sat(
+                a,
+                db2[j],
+            ) by {
+                let k = choose|k: int| #![trigger db1[k]]
+                    0 <= k < db1.len() && clause_subset(db1[k], db2[j]);
+                lemma_clause_subset_sat(a, db1[k], db2[j]);
+            }
+            assert(cnf_sat(a, db2));
+        }
+    }
+}
+
+pub proof fn lemma_clause_subset_refl(c: Clause)
+    ensures
+        clause_subset(c, c),
+{
+    assert forall|i: int| #![trigger c[i]] 0 <= i < c.len() implies c.contains(c[i]) by {}
+}
+
+/// Every clause of `db2` occurs in `db1` (for example, `db1` is the ghost database and
+/// `db2` the clauses queued for CaDiCaL).
+pub open spec fn db_includes(db1: Seq<Clause>, db2: Seq<Clause>) -> bool {
+    forall|j: int| #![trigger db2[j]] 0 <= j < db2.len() ==> db1.contains(db2[j])
+}
+
+pub proof fn lemma_db_includes_implies(db1: Seq<Clause>, db2: Seq<Clause>)
+    requires
+        db_includes(db1, db2),
+    ensures
+        db_implies(db1, db2),
+{
+    assert forall|j: int| #![trigger db2[j]] 0 <= j < db2.len() implies implied_by(
+        db1,
+        db2[j],
+    ) by {
+        assert(db1.contains(db2[j]));
+        let k = choose|k: int| 0 <= k < db1.len() && db1[k] == db2[j];
+        lemma_clause_subset_refl(db2[j]);
+        assert(clause_subset(db1[k], db2[j]));
+    }
+}
+
+/// `db_implies` is compatible with prefixing both sides by the same clauses.
+pub proof fn lemma_db_implies_append(base: Seq<Clause>, db1: Seq<Clause>, db2: Seq<Clause>)
+    requires
+        db_implies(db1, db2),
+    ensures
+        db_implies(base + db1, base + db2),
+{
+    let l = base + db1;
+    let r = base + db2;
+    assert forall|j: int| #![trigger r[j]] 0 <= j < r.len() implies implied_by(l, r[j]) by {
+        if j < base.len() {
+            assert(r[j] == base[j] && l[j] == base[j]);
+            lemma_clause_subset_refl(base[j]);
+            assert(clause_subset(l[j], r[j]));
+        } else {
+            let j2 = j - base.len();
+            assert(r[j] == db2[j2]);
+            let k = choose|k: int| #![trigger db1[k]]
+                0 <= k < db1.len() && clause_subset(db1[k], db2[j2]);
+            assert(l[base.len() + k] == db1[k]);
+            assert(clause_subset(l[base.len() + k], r[j]));
+        }
+    }
+}
+
+} // verus!

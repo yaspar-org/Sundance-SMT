@@ -1,7 +1,6 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::utils::FastDeterministicHashMap as HashMap;
 use sat_interface::{Clause, Formula};
 use yaspar_ir::ast::alg::CheckIdentifier;
 use yaspar_ir::ast::{
@@ -19,31 +18,8 @@ pub trait CNFConversion<Env> {
     fn nnf(&self, env: &mut Env) -> Self;
 }
 
-/// Cache structure for CNF and NNF transformations
-/// Reuses yaspar-ir's caching structure for compatibility
-pub struct CNFCache {
-    pub var_map: HashMap<u64, i32>,
-    pub var_map_reverse: HashMap<i32, u64>,
-    pub next_var: i32,
-    pub nnf_cache: HashMap<u64, [Option<Term>; 2]>,
-}
-
-impl Default for CNFCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CNFCache {
-    pub(crate) fn new() -> Self {
-        Self {
-            var_map: HashMap::default(),
-            var_map_reverse: HashMap::default(),
-            next_var: 1,
-            nnf_cache: HashMap::default(),
-        }
-    }
-}
+/// Cache structure for CNF and NNF transformations (verified, `src/verified/cnf_cache.rs`).
+pub use crate::verified::cnf_cache::CNFCache;
 
 pub(crate) struct CNFEnv<'a> {
     pub(crate) context: &'a mut Context,
@@ -51,13 +27,9 @@ pub(crate) struct CNFEnv<'a> {
 }
 
 impl CNFEnv<'_> {
-    fn new_var(&mut self) -> i32 {
-        let v = self.cache.next_var;
-        if v == i32::MAX {
-            panic!("Too many boolean variables; reached i32::MAX!");
-        }
-        self.cache.next_var += 1;
-        v
+    /// A fresh variable standing for `t`.
+    fn new_var(&mut self, t: &Term) -> i32 {
+        self.cache.new_var(t)
     }
 
     /// If the term has not yet received a literal in the `CNFCache`,
@@ -67,15 +39,7 @@ impl CNFEnv<'_> {
     /// Note: Only for use by the eDRAT proof system.
     /// Consider simplifying your terms with `nnf()` or `cnf_tseitin()` instead.
     pub fn new_var_for_term(&mut self, term: &Term) -> i32 {
-        let uid = term.uid();
-        if let Some(&lit) = self.cache.var_map.get(&uid) {
-            lit
-        } else {
-            let v = self.new_var();
-            self.cache.var_map.insert(uid, v);
-            self.cache.var_map_reverse.insert(v, uid);
-            v
-        }
+        self.cache.new_var_for_term(term)
     }
 }
 
@@ -277,13 +241,13 @@ impl CNFConversionHelper<CNFEnv<'_>> for Term {
     /// Implements Tseitin transformation (bidirectional encoding)
     fn cnf_nnf_tseitin(&self, env: &mut CNFEnv, formula: &mut Formula) -> i32 {
         // Cache lookup
-        if let Some(i) = env.cache.var_map.get(&self.uid()) {
-            return *i;
+        if let Some(i) = env.cache.lookup(self) {
+            return i;
         }
 
         let v = match self.repr() {
             ATerm::Constant(AConstant::Bool(b), _) => {
-                let v = env.new_var();
+                let v = env.new_var(self);
                 if !*b {
                     // the CNF of false is the negation of the false literal
                     formula.add(Clause::single(-v));
@@ -294,7 +258,7 @@ impl CNFConversionHelper<CNFEnv<'_>> for Term {
                 0 => env.context.get_true().cnf_nnf_tseitin(env, formula),
                 // 1 => ts[0].sundance_cnf_nnf_tseitin(env, formula),
                 _ => {
-                    let nv = env.new_var();
+                    let nv = env.new_var(self);
                     let vs: Vec<_> = ts.iter().map(|t| t.cnf_nnf_tseitin(env, formula)).collect();
                     // Forward direction: x -> (a1 ∧ a2 ∧ ... ∧ an)
                     for v in vs.clone() {
@@ -311,7 +275,7 @@ impl CNFConversionHelper<CNFEnv<'_>> for Term {
                 0 => env.context.get_false().cnf_nnf_tseitin(env, formula),
                 // 1 => ts[0].sundance_cnf_nnf_tseitin(env, formula),
                 _ => {
-                    let nv = env.new_var();
+                    let nv = env.new_var(self);
                     let vs: Vec<_> = ts.iter().map(|t| t.cnf_nnf_tseitin(env, formula)).collect();
                     // Forward direction: x -> (a1 ∨ a2 ∨ ... ∨ an)
                     let mut forward_clause = vs.clone();
@@ -325,11 +289,10 @@ impl CNFConversionHelper<CNFEnv<'_>> for Term {
                 }
             },
             ATerm::Not(t) => -t.cnf_nnf_tseitin(env, formula),
-            _ => env.new_var(),
+            _ => env.new_var(self),
         };
 
-        env.cache.var_map.insert(self.uid(), v);
-        env.cache.var_map_reverse.insert(v, self.uid());
+        env.cache.insert(self, v);
         v
     }
 }
@@ -461,8 +424,8 @@ mod tests {
         assert_eq!(formula.0.len(), 4);
 
         // Verify variables exist in cache
-        assert!(env.cache.var_map.contains_key(&a.uid()));
-        assert!(env.cache.var_map.contains_key(&b.uid()));
-        assert!(env.cache.var_map.contains_key(&and_term.uid()));
+        assert!(env.cache.var_map().contains_key(&a.uid()));
+        assert!(env.cache.var_map().contains_key(&b.uid()));
+        assert!(env.cache.var_map().contains_key(&and_term.uid()));
     }
 }

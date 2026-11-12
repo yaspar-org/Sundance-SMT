@@ -120,7 +120,7 @@ fn main() -> Result<(), String> {
         .map(|a| a.let_elim(&mut solver_state.context))
         .collect();
     let expanded_terms = let_free.gsubst_all(&mut solver_state.context);
-    for (assert, expanded_term) in assertions.iter().zip(expanded_terms) {
+    for (assert, expanded_term) in assertions.iter().zip(expanded_terms.iter().cloned()) {
         debug_println!(22, 0, "We have the assertion {} [{}]", assert, assert.uid());
         debug_println!(10, 0, "Expanded form: {}", expanded_term);
 
@@ -170,7 +170,7 @@ fn main() -> Result<(), String> {
         6,
         0,
         "before BOOL: We have the var_map {:?}",
-        solver_state.cnf_cache.var_map
+        solver_state.cnf_cache.var_map()
     );
 
     let mut boolean_dt_constraints = vec![];
@@ -208,6 +208,7 @@ fn main() -> Result<(), String> {
 
     let (return_value, stats) = cdcl_decision_procedure(
         &mut solver_state,
+        &expanded_terms,
         prop_skeleton,
         boolean_dt_constraints,
         args.proof,

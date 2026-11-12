@@ -54,7 +54,7 @@ pub fn check_for_function_bool(
             "term {} is a bool, checking if it is in the cnf cache",
             term
         );
-        if !solver_state.cnf_cache.var_map.contains_key(&term.uid()) {
+        if solver_state.cnf_cache.lookup(term).is_none() {
             let nnf_term = term.nnf(solver_state);
             let cnf_formula = term.cnf_tseitin(solver_state).into_iter().map(|x| x.0);
 
@@ -73,22 +73,16 @@ pub fn check_for_function_bool(
             let vector_lit = vector.pop().unwrap();
             // might not have term in context because of simplifications done in flat_and/flat_or
             // see tests/regression/smt_files/edge_cases/tseitin.smt2 for an example
-            if let Some(l) = solver_state.cnf_cache.var_map.get(&term.uid()) {
-                assert!(vector_lit.len() == 1 && (vector_lit[0] == *l));
+            if let Some(l) = solver_state.cnf_cache.lookup(term) {
+                assert!(vector_lit.len() == 1 && (vector_lit[0] == l));
             } else {
                 // For terms like ite/implies, cnf_tseitin converts to NNF first, so only the NNF
                 // term's UID ends up in var_map. Register the original term's UID here so
                 // downstream code can find its literal.
                 assert!(vector_lit.len() == 1);
                 if vector_lit.len() == 1 {
-                    solver_state
-                        .cnf_cache
-                        .var_map
-                        .insert(term.uid(), vector_lit[0]);
-                    solver_state
-                        .cnf_cache
-                        .var_map_reverse
-                        .insert(vector_lit[0], term.uid());
+                    // Proof obligation (P2.1/P2.3): the literal of NNF(term) denotes term.
+                    solver_state.cnf_cache.insert(term, vector_lit[0]);
                 }
             }
         }

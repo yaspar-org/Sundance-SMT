@@ -278,6 +278,17 @@ pub fn term_uid(t: &Term) -> (r: u64)
     t.uid()
 }
 
+/// TRUSTED (T-Y4): cloning a handle gives the same handle (`HConsed` is a reference-counted
+/// pointer).
+#[verifier::external_body]
+#[inline(always)]
+pub fn term_clone(t: &Term) -> (r: Term)
+    ensures
+        r == *t,
+{
+    t.clone()
+}
+
 /// TRUSTED (T-Y3), as for `mk_and`.
 #[verifier::external_body]
 #[inline(always)]

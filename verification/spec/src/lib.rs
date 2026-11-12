@@ -8,6 +8,7 @@
 #![cfg_attr(not(verus_only), allow(unused_imports))]
 
 pub mod clauses;
+pub mod denote;
 pub mod sanity;
 pub mod semantics;
 pub mod skolem;

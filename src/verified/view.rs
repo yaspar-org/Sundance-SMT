@@ -330,6 +330,18 @@ pub proof fn lemma_view_and(sig: Sig, r: Term, ts: Vec<Term>)
     assert(view_seq(sig, ts@, ts@.len() as int, depth(r)) =~= view_all(sig, ts@));
 }
 
+/// The view of an allocated `(= a b)` (used by `make_eq`, P1.6).
+pub proof fn lemma_view_eq(sig: Sig, r: Term, a: Term, b: Term)
+    requires
+        repr_of(r) == ATerm::Eq(a, b),
+    ensures
+        view(sig, r) == STerm::Eq(Box::new(view(sig, a)), Box::new(view(sig, b))),
+{
+    assert(children(repr_of(r)) == seq![a, b]);
+    lemma_view_child(sig, r, 0);
+    lemma_view_child(sig, r, 1);
+}
+
 /// P0.6 bridge: a name that is not interned is fresh for the declared signature, so a
 /// `fresh_var` result (T-Y9) can serve as a Skolem symbol in `lemma_skolem_sig`, with
 /// `S = sig.funs.dom() + sig.dt.funs.dom()`.

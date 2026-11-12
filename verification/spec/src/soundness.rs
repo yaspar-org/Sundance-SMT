@@ -251,3 +251,53 @@ pub proof fn theorem_cdcl_t_unsat_sound(
 }
 
 } // verus!
+
+verus! {
+
+/// Soundness only depends on which clauses the database contains: dropping or reordering
+/// clauses keeps it. (Used to reorder `added ++ queued` when either part grows.)
+pub proof fn lemma_db_sound_sub(
+    sig0: Sig,
+    F: Seq<Term>,
+    sig: Sig,
+    lits: LitMap,
+    db: Seq<Clause>,
+    db2: Seq<Clause>,
+)
+    requires
+        db_sound(sig0, F, sig, lits, db),
+        db_includes(db, db2),
+    ensures
+        db_sound(sig0, F, sig, lits, db2),
+{
+    assert forall|j: int| 0 <= j < db2.len() implies clause_mapped(lits, #[trigger] db2[j]) by {
+        assert(db.contains(db2[j]));
+        let k = choose|k: int| 0 <= k < db.len() && db[k] == db2[j];
+        assert(clause_mapped(lits, db[k]));
+    }
+    assert forall|I: Interp| wf_interp(sig0, I) && models(sig0, I, F) implies exists|I2: Interp|
+        #![trigger induced(sig.dt, I2, lits)]
+        {
+            &&& wf_interp(sig, I2)
+            &&& agrees_on(sig0, I, I2)
+            &&& models(sig, I2, F)
+            &&& cnf_sat(induced(sig.dt, I2, lits), db2)
+        } by {
+        let I2 = choose|I2: Interp|
+            #![trigger induced(sig.dt, I2, lits)]
+            {
+                &&& wf_interp(sig, I2)
+                &&& agrees_on(sig0, I, I2)
+                &&& models(sig, I2, F)
+                &&& cnf_sat(induced(sig.dt, I2, lits), db)
+            };
+        let a = induced(sig.dt, I2, lits);
+        assert forall|j: int| 0 <= j < db2.len() implies clause_sat(a, #[trigger] db2[j]) by {
+            assert(db.contains(db2[j]));
+            let k = choose|k: int| 0 <= k < db.len() && db[k] == db2[j];
+            assert(clause_sat(a, db[k]));
+        }
+    }
+}
+
+} // verus!
