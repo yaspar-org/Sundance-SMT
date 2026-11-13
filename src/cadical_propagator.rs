@@ -350,14 +350,17 @@ impl<'a> CustomExternalPropagator<'a> {
                         self.glue.push_buffered(cache, clauses, j);
                     }
                 }
-                Skolemization { clauses } => {
-                    for clause in clauses {
+                Skolemization { batch } => {
+                    self.proof_tracer
+                        .borrow_mut()
+                        .register_clause_for_cadical_callback(&batch.top());
+                    for j in 0..batch.rest_len() {
                         self.proof_tracer
                             .borrow_mut()
-                            .register_clause_for_cadical_callback(clause);
-                        let cache = &self.solver_state.cnf_cache;
-                        self.glue.push_skolem(cache, clause.clone());
+                            .register_clause_for_cadical_callback(batch.rest_ref(j));
                     }
+                    let cache = &self.solver_state.cnf_cache;
+                    self.glue.push_skolem_batch(cache, batch);
                 }
             }
         }

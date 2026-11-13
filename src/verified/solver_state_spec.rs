@@ -137,6 +137,24 @@ pub fn ss_datatype_axioms(
     }
 }
 
+/// The side constraints as the unverified traversal computes them
+/// (`preprocess::check_for_function_bool`). Not trusted: `--ddsmt` is outside the verified
+/// configuration, so verified code calls this only on a path its precondition `!ddsmt` excludes.
+#[verifier::external_body]
+#[inline(always)]
+pub fn ss_unverified_side(
+    ss: &mut SolverState,
+    t: &Term,
+    from_quantifier: bool,
+    ddsmt: bool,
+    lazy_dt: bool,
+) -> (r: Vec<Vec<i32>>)
+    requires
+        false,
+{
+    crate::preprocess::check_for_function_bool(t, ss, from_quantifier, ddsmt, lazy_dt)
+}
+
 /// The `--ddsmt` constraints of a quantifier (`preprocess::ddsmt_quantifier_constraints`). Not
 /// trusted: `--ddsmt` is outside the verified configuration, so verified code calls this only
 /// on a path its precondition `!ddsmt` excludes.

@@ -31,6 +31,7 @@ use crate::solver_state::SolverState;
 use crate::verified::clause_buf::ClauseBuf;
 #[cfg(verus_only)]
 use crate::verified::clause_queue::clause_of;
+use crate::verified::cnf_cache::CNFCache;
 use crate::verified::glue::Glue;
 use crate::verified::nnf::nnf;
 #[cfg(verus_only)]
@@ -48,6 +49,8 @@ use sundance_spec::instance::*;
 use sundance_spec::semantics::*;
 #[cfg(verus_only)]
 use sundance_spec::subst::*;
+#[cfg(verus_only)]
+use sundance_spec::syntax::sig_extends;
 use sundance_spec::syntax::{Sig, Sym, Term as STerm};
 #[cfg(verus_only)]
 use sundance_spec::tseitin::lemma_lits_extend_trans;
@@ -124,6 +127,11 @@ pub proof fn lemma_view_quant(vsig: Sig, q: Term)
 /// The obligation at the unverified caller of [`Instance::new`]: `q` is a closed, well-sorted
 /// quantifier in the fragment whose body is capture-free, and `s` maps (some of) its binders to
 /// closed terms in the fragment of the binders' sorts, covering the free variables of the body.
+///
+/// It says nothing about which *kind* of quantifier `q` is: [`Instance::new`] reads the kind off
+/// the term, and the clause is valid for either kind (negated body and the opposite guard sign
+/// for an `exists`). So the caller's choice of instantiating `q` rather than skolemizing it is a
+/// heuristic with no soundness obligation attached.
 pub open spec fn inst_pre(vsig: Sig, q: Term, s: Substitution) -> bool {
     &&& is_quant(q)
     &&& fwf(vsig, q)
@@ -173,15 +181,30 @@ impl Instance {
     }
 
     /// Substitute `s` into the body of the quantifier `q` (`Term::subst`).
-    pub fn new(ctx: &mut Context, q: &Term, s: &Substitution) -> (r: Instance)
+    ///
+    /// `cache` is read only for its viewing signature, which is the one the `Context` declares
+    /// plus the Skolem constants introduced so far.
+    pub fn new(ctx: &mut Context, cache: &CNFCache, q: &Term, s: &Substitution) -> (r: Instance)
         requires
-            inst_pre(ctx_sig(*old(ctx)), *q, *s),
+            cache.inv(),
+            sig_extends(ctx_sig(*old(ctx)), cache.vsig()),
+            inst_pre(cache.vsig(), *q, *s),
         ensures
             r.wf(),
-            r.vsig() == ctx_sig(*old(ctx)),
+            r.vsig() == cache.vsig(),
             ctx_frame(*old(ctx), *final(ctx)),
     {
-        let ghost vsig = ctx_sig(*ctx);
+        let _ = cache;
+        let ghost vsig = cache.vsig();
+        let ghost csig = ctx_sig(*ctx);
+        proof {
+            // The matched terms are closed under the signature the `Context` declares too: the
+            // view does not depend on the Skolem constants.
+            assert forall|x: nat| #![trigger subst_map(*s)[x]]
+                subst_map(*s).contains_key(x) implies closed(view(csig, subst_map(*s)[x])) by {
+                lemma_view_dt(vsig, csig, subst_map(*s)[x]);
+            }
+        }
         let (m, is_exists) = match term_repr(q) {
             ATerm::Forall(_, m) => (m, false),
             ATerm::Exists(_, m) => (m, true),
@@ -202,6 +225,14 @@ impl Instance {
             assert(in_fragment(*q));
         }
         let term = term_subst(ctx, &body, s);
+        proof {
+            // Move the substitution's postcondition to the viewing signature.
+            lemma_view_dt(csig, vsig, body);
+            lemma_view_dt(csig, vsig, term);
+            lemma_subst_view_dt(csig, vsig, *s);
+            let rho0 = choose|rho: Map<Sym, Sym>| #[trigger] subst_result(csig, body, *s, term, rho);
+            assert(subst_result(vsig, body, *s, term, rho0));
+        }
         let ghost rho = choose|rho: Map<Sym, Sym>| #[trigger] subst_result(vsig, body, *s, term, rho);
         Instance {
             quant: term_clone(q),
@@ -211,6 +242,51 @@ impl Instance {
             sigma: Ghost(subst_view(vsig, *s)),
             rho: Ghost(rho),
         }
+    }
+}
+
+/// An instance, read under a signature that extends the one it was built under. Views do not
+/// change when the signature grows by Skolem constants (`lemma_view_dt`), and well-sortedness is
+/// preserved by any extension, so everything the instance clause needs still holds. This is what
+/// lets a Skolemization come between the matching round that built the instance and the point
+/// where its clauses are materialized.
+proof fn lemma_inst_extend(inst: &Instance, vsig2: Sig)
+    requires
+        inst.wf(),
+        sig_extends(inst.vsig(), vsig2),
+    ensures
+        view(vsig2, inst.quant) == view(inst.vsig(), inst.quant),
+        view(vsig2, qbody(inst.quant)) == view(inst.vsig(), qbody(inst.quant)),
+        view(vsig2, inst.term) == view(inst.vsig(), inst.term),
+        qvars(vsig2, inst.quant) == qvars(inst.vsig(), inst.quant),
+        wf_formula(vsig2, view(vsig2, inst.quant)),
+        inst_ok(vsig2, qvars(vsig2, inst.quant), view(vsig2, qbody(inst.quant)), inst.sigma@),
+{
+    let vsig = inst.vsig@;
+    let q = inst.quant;
+    lemma_view_dt(vsig, vsig2, q);
+    lemma_view_dt(vsig, vsig2, qbody(q));
+    lemma_view_dt(vsig, vsig2, inst.term);
+    match repr_of(q) {
+        ATerm::Forall(vbs, _) => {
+            lemma_binders_view_dt(vsig, vsig2, vbs@);
+        },
+        ATerm::Exists(vbs, _) => {
+            lemma_binders_view_dt(vsig, vsig2, vbs@);
+        },
+        _ => {},
+    }
+    lemma_sort_of_extends(vsig, vsig2, Map::empty(), view(vsig, q));
+    let vars = qvars(vsig, q);
+    assert forall|i: int|
+        #![trigger vars[i]]
+        0 <= i < vars.len() && inst.sigma@.contains_key(vars[i].0) implies well_sorted(
+        vsig2,
+        Map::empty(),
+        inst.sigma@[vars[i].0],
+        vars[i].1,
+    ) by {
+        lemma_sort_of_extends(vsig, vsig2, Map::empty(), inst.sigma@[vars[i].0]);
     }
 }
 
@@ -264,15 +340,15 @@ pub fn instance_clauses(glue: &Glue, ss: &mut SolverState, inst: &Instance, out:
     requires
         glue.inv(),
         glue.tracks(&ss_cache(*old(ss))),
-        ss_cache(*old(ss)).vsig() == ctx_sig(ss_ctx(*old(ss))),
+        crate::verified::side::ss_ok(*old(ss)),
         inst.wf(),
-        inst.vsig() == ss_cache(*old(ss)).vsig(),
+        sig_extends(inst.vsig(), ss_cache(*old(ss)).vsig()),
         old(out).wf(),
         old(out).tracks(&ss_cache(*old(ss))),
         old(out).hyps() == Seq::<STerm>::empty(),
     ensures
         ss_grows(*old(ss), *final(ss)),
-        ss_cache(*final(ss)).vsig() == ctx_sig(ss_ctx(*final(ss))),
+        crate::verified::side::ss_ok(*final(ss)),
         final(out).wf(),
         final(out).tracks(&ss_cache(*final(ss))),
         final(out).extends(old(out)),
@@ -282,7 +358,7 @@ pub fn instance_clauses(glue: &Glue, ss: &mut SolverState, inst: &Instance, out:
 {
     let _ = glue;
     let ghost s0 = *ss;
-    let ghost vsig = inst.vsig@;
+    let ghost vsig = ss_cache(s0).vsig();
     let ghost sig = ss_cache(s0).sig();
     let ghost q = inst.quant;
     let ghost vars = qvars(vsig, q);
@@ -292,6 +368,7 @@ pub fn instance_clauses(glue: &Glue, ss: &mut SolverState, inst: &Instance, out:
         glue.lemma_wf_sig();
         ss_cache(s0).lemma_vsig_extends();
         ss_cache(s0).lemma_grows_refl();
+        lemma_inst_extend(inst, vsig);
         lemma_view_quant(vsig, q);
         // The instance is a well-sorted formula.
         lemma_instance_sort(vsig, vars, b, inst.sigma@, inst.rho@);
@@ -410,8 +487,7 @@ pub fn instance_clauses(glue: &Glue, ss: &mut SolverState, inst: &Instance, out:
 /// quantifier), into `out`.
 pub fn instance_side(ss: &mut SolverState, terms: &InstanceTerms, lazy_dt: bool, out: &mut ClauseBuf)
     requires
-        ss_cache(*old(ss)).inv(),
-        ss_cache(*old(ss)).vsig() == ctx_sig(ss_ctx(*old(ss))),
+        crate::verified::side::ss_ok(*old(ss)),
         terms.wf(),
         terms.vsig() == ss_cache(*old(ss)).vsig(),
         old(out).wf(),

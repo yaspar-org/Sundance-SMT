@@ -352,10 +352,11 @@ pub proof fn lemma_abs_axiom(
 // ---------------------------------------------------------------------------
 
 /// The solver state is set up for the front end: the cache's viewing signature is the one the
-/// `Context` declares.
+/// `Context` declares, possibly extended by Skolem constants (which the `Context` does not
+/// declare).
 pub open spec fn ss_ok(ss: SolverState) -> bool {
     &&& ss_cache(ss).inv()
-    &&& ss_cache(ss).vsig() == ctx_sig(ss_ctx(ss))
+    &&& sundance_spec::syntax::sig_extends(ctx_sig(ss_ctx(ss)), ss_cache(ss).vsig())
 }
 
 pub open spec fn side_post(old_ss: SolverState, new_ss: SolverState, old_out: ClauseBuf, new_out: ClauseBuf) -> bool {
@@ -588,7 +589,7 @@ fn bool_subterm(ss: &mut SolverState, t: &Term, from_quantifier: bool, out: &mut
     let ghost vsig = ss_cache(*ss).vsig();
     let ghost s0 = *ss;
     let (ctx, cache) = ss_parts(ss);
-    let sort = term_sort(ctx, t);
+    let sort = term_sort(ctx, t, Ghost(vsig));
     let bs = mk_bool_sort(ctx);
     // checking if term is a bool
     if sort_eq(&sort, &bs) {

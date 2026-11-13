@@ -38,7 +38,7 @@ use sundance_spec::syntax::Sig;
 #[cfg(verus_only)]
 use sundance_spec::syntax::Term as STerm;
 #[cfg(verus_only)]
-use sundance_spec::typing::wf_formula;
+use sundance_spec::typing::{lemma_sort_of_extends, wf_formula};
 use vstd::prelude::*;
 use yaspar_ir::ast::{Context, Term};
 
@@ -283,33 +283,46 @@ impl CNFCache {
         r
     }
 
-    /// Grow the signature by Skolem constants. No run-time effect.
-    #[inline(always)]
+    /// Grow the signature by Skolem constants.
+    ///
+    /// The viewing signature grows with it. That is harmless because `view` reads only the
+    /// datatype part of a signature, which the extension leaves unchanged (`lemma_view_dt`), so
+    /// every term's view is literally the same afterwards.
+    ///
+    /// The NNF cache is dropped. Each of its entries says the stored result is a correct
+    /// negation normal form *of a term that is well-sorted under the signature the entry was
+    /// made under*, and that claim does not carry over to a larger signature: a term may be
+    /// well-sorted under the extension and not under the original. Dropping the entries costs
+    /// only recomputation -- the NNF is a function of the term -- and this runs once per
+    /// Skolemization.
     pub fn extend_sig(&mut self, sig2: Ghost<Sig>)
         requires
             old(self).inv(),
             sundance_spec::syntax::sig_extends(old(self).sig(), sig2@),
-            lits_wf(sig2@, old(self).lits()),
         ensures
             final(self).inv(),
             final(self).sig() == sig2@,
-            final(self).vsig() == old(self).vsig(),
+            final(self).vsig() == sig2@,
             final(self).lits() == old(self).lits(),
             final(self).next_var_spec() == old(self).next_var_spec(),
+            lits_extend(old(self).lits(), final(self).lits()),
     {
         let ghost sig = self.sig@;
         let ghost lits = self.lits@;
         let ghost vsig = self.vsig@;
+        self.nnf_cache = HashMap::default();
         self.sig = sig2;
+        self.vsig = sig2;
         proof {
-            assert(vsig.funs.submap_of(sig2@.funs)) by {
-                assert(sundance_spec::syntax::sig_extends(vsig, sig));
-                assert forall|k| #[trigger] vsig.funs.contains_key(k) implies sig2@.funs.contains_key(k)
-                    && sig2@.funs[k] == vsig.funs[k] by {
-                    assert(vsig.funs.dom().contains(k));
-                    assert(sig.funs.contains_key(k) && sig.funs[k] == vsig.funs[k]);
-                    assert(sig.funs.dom().contains(k));
-                    assert(sig2@.funs.contains_key(k) && sig2@.funs[k] == sig.funs[k]);
+            assert(sundance_spec::syntax::sig_extends(sig2@, sig2@)) by {
+                assert(sig2@.funs.submap_of(sig2@.funs));
+            }
+            assert(lits_wf(sig2@, lits)) by {
+                assert forall|v: nat| #[trigger] lits.contains_key(v) implies wf_formula(
+                    sig2@,
+                    lits[v],
+                ) by {
+                    lemma_sort_of_extends(sig, sig2@, Map::empty(), lits[v]);
                 }
             }
             assert forall|t: Term| #[trigger]
@@ -317,6 +330,7 @@ impl CNFCache {
                 self.var_map@[uid_of(t)] as int,
                 t,
             ) by {
+                lemma_view_dt(vsig, sig2@, t);
                 lemma_denotes_extend(sig, sig2@, lits, lits, self.var_map@[uid_of(t)] as int, view(vsig, t));
             }
             assert forall|k: i32| #[trigger]
@@ -325,9 +339,11 @@ impl CNFCache {
                 self.var_map_reverse@[k],
             ) by {
                 assert forall|t: Term| #[trigger] uid_of(t) == self.var_map_reverse@[k] implies self.denotes(k as int, t) by {
+                    lemma_view_dt(vsig, sig2@, t);
                     lemma_denotes_extend(sig, sig2@, lits, lits, k as int, view(vsig, t));
                 }
             }
+            assert(self.nnf_cache@ == Map::<u64, (Option<Term>, Option<Term>)>::empty());
         }
     }
 

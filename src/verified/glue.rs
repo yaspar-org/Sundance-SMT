@@ -7,9 +7,10 @@
 //! clause that reaches CaDiCaL passes through one of its methods:
 //! * input clauses (before `solve()`): `main` buffers the input CNF ([`Glue::encode_input`]) and the side constraints ([`Glue::side_constraints`]), and `cdcl.rs` gives
 //!   them to CaDiCaL with [`Glue::add_buffered`], which calls `cadical_spec::add_clause`;
-//! * external clauses (the propagator, during `solve()`): [`Glue::push_valid`] and the
+//! * external clauses (the propagator, during `solve()`): [`Glue::push_valid`] and
 //!   [`Glue::push_buffered`] (quantifier instances, `instance.rs`), and the admitted choke
-//!   points [`Glue::push_theory`] and [`Glue::push_skolem`]. CaDiCaL pulls them with [`Glue::next_lit`].
+//!   points [`Glue::push_theory`] and [`Glue::push_buffered`], and the Skolemization batch
+//!   [`Glue::push_skolem_batch`]. CaDiCaL pulls them with [`Glue::next_lit`].
 //!
 //! The `unsat` answer comes from [`Glue::unsat`], whose postcondition is the top-level
 //! theorem: `unsat_sound(sig0, F, Unsat)`, where [`Glue::new`] fixes `sig0 = ctx_sig(ctx)`
@@ -40,6 +41,7 @@ use crate::verified::clause_buf::ClauseBuf;
 use crate::verified::clause_queue::*;
 use crate::verified::cnf_cache::CNFCache;
 use crate::verified::nnf::nnf;
+use crate::verified::skolem::SkolemBatch;
 use crate::verified::solver_state_spec::*;
 use crate::verified::tseitin::tseitin;
 #[cfg(verus_only)]
@@ -53,7 +55,11 @@ use sundance_spec::denote::lemma_wf_interp_mono;
 #[cfg(verus_only)]
 use sundance_spec::semantics::*;
 #[cfg(verus_only)]
+use sundance_spec::skolem::*;
+#[cfg(verus_only)]
 use sundance_spec::soundness::*;
+#[cfg(verus_only)]
+use sundance_spec::syntax::sig_extends;
 use sundance_spec::syntax::{Sig, Term as STerm};
 #[cfg(verus_only)]
 use sundance_spec::top::*;
@@ -139,11 +145,13 @@ impl Glue {
         &&& self.buf_ok(&self.side)
     }
 
-    /// `b` collects clauses entailed by the input, under an older snapshot of the cache.
+    /// `b` collects clauses entailed by the input, under an older snapshot of the cache. The
+    /// buffers are filled and drained before `solve()`, so their signature is the input one, not
+    /// the current one (which Skolemization grows).
     pub open spec fn buf_ok(&self, b: &ClauseBuf) -> bool {
         &&& b.wf()
         &&& b.hyps() == self.inputs()
-        &&& b.sig() == self.sig()
+        &&& b.sig() == self.sig0()
         &&& lits_extend(b.lits(), self.lits())
     }
 
@@ -165,7 +173,7 @@ impl Glue {
     pub open spec fn tracks(&self, cache: &CNFCache) -> bool {
         &&& cache.inv()
         &&& cache.sig() == self.sig()
-        &&& cache.vsig() == self.sig0()
+        &&& cache.vsig() == self.sig()
         &&& lits_extend(self.lits(), cache.lits())
     }
 
@@ -279,12 +287,12 @@ impl Glue {
             old(self).tracks(cache),
             old(self).input.wf(),
             old(self).input.hyps() == old(self).inputs(),
-            old(self).input.sig() == old(self).sig(),
+            old(self).input.sig() == old(self).sig0(),
             old(self).input.tracks(cache),
             old(self).input.proved_from(0),
             old(self).side.wf(),
             old(self).side.hyps() == old(self).inputs(),
-            old(self).side.sig() == old(self).sig(),
+            old(self).side.sig() == old(self).sig0(),
             old(self).side.tracks(cache),
         ensures
             final(self).inv(),
@@ -318,7 +326,8 @@ impl Glue {
         requires
             old(self).inv(),
             old(self).tracks(old(cache)),
-            old(cache).vsig() == ctx_sig(*old(ctx)),
+            old(self).sig() == old(self).sig0(),
+            sig_extends(ctx_sig(*old(ctx)), old(cache).vsig()),
             i < old(self).num_inputs_spec(),
         ensures
             final(self).inv(),
@@ -335,13 +344,17 @@ impl Glue {
         proof {
             cache.lemma_vsig_extends();
             lemma_lits_extend_trans(self.input.lits(), self.lits@, cache.lits());
+            // The view does not change when the signature grows by Skolem constants.
+            lemma_view_dt(sig0, sig, self.assertions@[i as int]);
             assert(F[i as int] == view(sig0, self.assertions@[i as int]));
             assert(in_fragment(self.assertions@[i as int]));
             assert(fwf(sig0, self.assertions@[i as int]));
+            lemma_sort_of_extends(sig0, sig, Map::empty(), view(sig0, self.assertions@[i as int]));
+            assert(fwf(sig, self.assertions@[i as int]));
         }
         let n = nnf(ctx, cache, &self.assertions[i], true);
         proof {
-            lemma_sort_of_extends(sig0, sig, Map::empty(), view(sig0, n));
+            lemma_view_dt(sig0, sig, n);
         }
         let ghost c0 = *cache;
         let v = tseitin(ctx, cache, &n, &mut self.input);
@@ -422,7 +435,8 @@ impl Glue {
         requires
             old(self).inv(),
             old(self).tracks(&ss_cache(*old(ss))),
-            ss_cache(*old(ss)).vsig() == ctx_sig(ss_ctx(*old(ss))),
+            old(self).sig() == old(self).sig0(),
+            crate::verified::side::ss_ok(*old(ss)),
             i < old(self).num_inputs_spec(),
             !ddsmt,
         ensures
@@ -436,9 +450,12 @@ impl Glue {
         let ghost sig0 = self.sig0@;
         let ghost s0 = *ss;
         proof {
+            lemma_view_dt(sig0, self.sig@, self.assertions@[i as int]);
             assert(self.inputs@[i as int] == view(sig0, self.assertions@[i as int]));
             assert(in_fragment(self.assertions@[i as int]));
             assert(fwf(sig0, self.assertions@[i as int]));
+            lemma_sort_of_extends(sig0, self.sig@, Map::empty(), view(sig0, self.assertions@[i as int]));
+            assert(fwf(self.sig@, self.assertions@[i as int]));
             lemma_lits_extend_trans(self.side.lits(), self.lits@, ss_cache(s0).lits());
             lemma_lits_extend_trans(self.input.lits(), self.lits@, ss_cache(s0).lits());
         }
@@ -448,7 +465,8 @@ impl Glue {
         proof {
             ss_cache(s0).lemma_grows_refl();
             assert(ss_cache(s0).grows_to(&ss_cache(s1)));
-            assert(closed_term(sig0, n));
+            lemma_view_dt(sig0, self.sig@, n);
+            assert(closed_term(ss_cache(s1).vsig(), n));
         }
         crate::verified::side::side_constraints(ss, &n, false, ddsmt, lazy_dt, &mut self.side);
         proof {
@@ -474,6 +492,7 @@ impl Glue {
         requires
             old(self).inv(),
             old(self).tracks(cache),
+            old(self).sig() == old(self).sig0(),
             added(*old(s)) == old(self).base(),
             j < (if side { old(self).side_buf().view().len() } else { old(self).input_buf().view().len() }),
         ensures
@@ -536,6 +555,8 @@ impl Glue {
             final(self).same_top(*old(self)),
             final(self).tracks(cache),
             final(self).base() == old(self).base(),
+            final(self).lits() == old(self).lits(),
+            final(self).db() == old(self).db().push(clause_of(c@)),
     {
         let _ = cache;
         let ghost db = self.db();
@@ -633,26 +654,173 @@ impl Glue {
     {
     }
 
-    /// A clause of a Skolemization (`quantifiers/skolem.rs`). Skolem clauses are not valid;
-    /// they keep the database sound once the signature is extended by the Skolem constants
-    /// (`lemma_add_skolem`). Until then the step itself is admitted.
-    pub fn push_skolem(&mut self, cache: &CNFCache, c: Vec<i32>)
+    /// Queue a clause whose soundness the database already covers (it belongs to a batch that
+    /// `lemma_add_skolem` has already been applied to).
+    #[allow(unused_variables)]
+    fn push_covered(&mut self, cache: &CNFCache, c: Vec<i32>, cs: Ghost<Seq<Clause>>)
         requires
             old(self).inv(),
             old(self).tracks(cache),
+            old(self).lits() == cache.lits(),
+            clause_mapped(cache.lits(), clause_of(c@)),
+            cs@.contains(clause_of(c@)),
+            db_sound(
+                old(self).sig0(),
+                old(self).inputs(),
+                old(self).sig(),
+                cache.lits(),
+                old(self).db() + cs@,
+            ),
         ensures
             final(self).inv(),
             final(self).same_top(*old(self)),
             final(self).tracks(cache),
             final(self).base() == old(self).base(),
+            final(self).lits() == old(self).lits(),
+            db_sound(
+                final(self).sig0(),
+                final(self).inputs(),
+                final(self).sig(),
+                cache.lits(),
+                final(self).db() + cs@,
+            ),
     {
-        self.sync(cache);
+        let ghost db = self.db();
+        let ghost cl = clause_of(c@);
         proof {
-            // ADMIT (A5): the Skolemization step keeps the database sound.
-            assume(clause_mapped(self.lits@, clause_of(c@)));
-            assume(db_sound(self.sig0@, self.inputs@, self.sig@, self.lits@, self.db().push(clause_of(c@))));
+            lemma_sub_covered(self.sig0@, self.inputs@, self.sig@, self.lits@, db, cs@, cl);
         }
         self.push_sound(cache, c);
+        proof {
+            assert(self.db() =~= db.push(cl));
+            lemma_covered_push(self.sig0@, self.inputs@, self.sig@, self.lits@, db, cs@, cl);
+        }
+    }
+
+    /// The Skolemization choke point. A Skolemization extends the signature by fresh constants
+    /// and adds, in one batch, the guarded clause that makes them witnesses of the quantifier
+    /// together with the definitional clauses of the skolemized body. `lemma_add_skolem` takes
+    /// the whole batch at once, because the witnesses are chosen when the batch goes in; the
+    /// clauses are then queued one at a time, which only ever shrinks the database
+    /// (`lemma_db_sound_sub`).
+    ///
+    /// `batch` must have been built from the solver state this `Glue` tracks, with the cache
+    /// already carrying the extended signature (`skolem::skolem_clauses`).
+    pub fn push_skolem_batch(&mut self, cache: &CNFCache, batch: &SkolemBatch)
+        requires
+            old(self).inv(),
+            cache.inv(),
+            cache.sig() == batch.sig2(),
+            cache.vsig() == batch.sig2(),
+            lits_extend(old(self).lits(), cache.lits()),
+            lits_extend(batch.lits(), cache.lits()),
+            batch.wf(),
+            old(self).sig() == batch.sig_before(),
+        ensures
+            final(self).inv(),
+            final(self).tracks(cache),
+            final(self).sig() == batch.sig2(),
+            final(self).sig0() == old(self).sig0(),
+            final(self).inputs() == old(self).inputs(),
+            final(self).num_inputs_spec() == old(self).num_inputs_spec(),
+            final(self).base() == old(self).base(),
+    {
+        let ghost sig_b = self.sig@;
+        let ghost sig2 = batch.sig2();
+        let ghost lits2 = cache.lits();
+        let ghost db = self.db();
+        let ghost cs = batch.clauses_spec();
+        proof {
+            cache.lemma_inv_lits_wf();
+            batch.lemma_step_facts();
+            batch.lemma_clauses_index();
+            assert forall|k: int| #![trigger cs[k]]
+                0 <= k < cs.len() implies skolem_cond_clause(
+                sig2,
+                batch.vq(),
+                batch.ks(),
+                lits2,
+                cs[k],
+            ) by {
+                if k == 0 {
+                    batch.lemma_top(lits2);
+                } else if batch.rest_proved(k - 1) {
+                    batch.lemma_rest(lits2, k - 1);
+                } else {
+                    // ADMIT (A2): the unproved side constraints (datatype axioms) are valid.
+                    assume(valid_clause(sig2, lits2, cs[k]));
+                    lemma_valid_skolem_cond(sig2, batch.vq(), batch.ks(), lits2, cs[k]);
+                }
+            }
+            lemma_skolem_batch_ok(sig2, batch.vq(), batch.ks(), lits2, cs);
+            lemma_add_skolem(
+                self.sig0@,
+                self.inputs@,
+                sig_b,
+                self.lits@,
+                db,
+                batch.vq(),
+                batch.ks(),
+                sig2,
+                lits2,
+                cs,
+            );
+        }
+        self.sig = Ghost(sig2);
+        self.lits = Ghost(lits2);
+        self.strs = Ghost(batch.strs2());
+        proof {
+            // The buffered input clauses are unchanged; they are read only before `solve()`.
+            lemma_lits_extend_trans(self.input.lits(), old(self).lits@, lits2);
+            lemma_lits_extend_trans(self.side.lits(), old(self).lits@, lits2);
+            assert(db_includes(db + cs, db)) by {
+                assert forall|k: int| #![trigger db[k]] 0 <= k < db.len() implies (db + cs).contains(
+                    db[k],
+                ) by {
+                    assert((db + cs)[k] == db[k]);
+                }
+            }
+            lemma_db_sound_sub(self.sig0@, self.inputs@, sig2, lits2, db + cs, db);
+            assert(cs[0] == clause_of(batch.top_clause()));
+            assert(cs.contains(clause_of(batch.top_clause())));
+        }
+        self.push_covered(cache, batch.top(), Ghost(cs));
+        let n = batch.rest_len();
+        let mut j: usize = 0;
+        while j < n
+            invariant
+                j <= n,
+                n == batch.rest_clauses().len(),
+                cs == batch.clauses_spec(),
+                batch.wf(),
+                lits_extend(batch.lits(), lits2),
+                cache.lits() == lits2,
+                cache.sig() == sig2,
+                cache.vsig() == sig2,
+                forall|k: int| #![trigger cs[k]]
+                    0 <= k < cs.len() ==> skolem_cond_clause(sig2, batch.vq(), batch.ks(), lits2, cs[k]),
+                cs.len() == 1 + n,
+                forall|k: int| #![trigger batch.rest_clauses()[k]]
+                    0 <= k < n ==> cs[1 + k] == clause_of(batch.rest_clauses()[k]),
+                self.inv(),
+                self.tracks(cache),
+                self.lits() == lits2,
+                self.sig() == sig2,
+                self.sig0() == old(self).sig0(),
+                self.inputs() == old(self).inputs(),
+                self.num_inputs_spec() == old(self).num_inputs_spec(),
+                self.base() == old(self).base(),
+                db_sound(self.sig0(), self.inputs(), sig2, lits2, self.db() + cs),
+            decreases n - j,
+        {
+            let c = batch.rest_clause(j);
+            proof {
+                assert(cs[1 + j as int] == clause_of(c@));
+                assert(cs.contains(clause_of(c@)));
+            }
+            self.push_covered(cache, c, Ghost(cs));
+            j = j + 1;
+        }
     }
 
     /// Whether no external clause is waiting (`cb_has_external_clause`).
@@ -713,6 +881,103 @@ impl Glue {
         }
         r
     }
+}
+
+/// A batch whose every clause holds under any choice of Skolem witnesses is what the
+/// Skolemization step lemma needs.
+proof fn lemma_skolem_batch_ok(
+    sig2: Sig,
+    vq: STerm,
+    ks: Seq<sundance_spec::syntax::Sym>,
+    lits2: LitMap,
+    cs: Seq<Clause>,
+)
+    requires
+        forall|k: int| #![trigger cs[k]]
+            0 <= k < cs.len() ==> skolem_cond_clause(sig2, vq, ks, lits2, cs[k]),
+    ensures
+        db_mapped(lits2, cs),
+        forall|I: Interp| #![trigger induced(sig2.dt, I, lits2)]
+            wf_interp(sig2, I) && skolem_chosen(sig2.dt, I, vq, ks) ==> cnf_sat(
+                induced(sig2.dt, I, lits2),
+                cs,
+            ),
+{
+    assert forall|I: Interp| #![trigger induced(sig2.dt, I, lits2)]
+        wf_interp(sig2, I) && skolem_chosen(sig2.dt, I, vq, ks) implies cnf_sat(
+        induced(sig2.dt, I, lits2),
+        cs,
+    ) by {
+        assert forall|k: int| #![trigger cs[k]] 0 <= k < cs.len() implies clause_sat(
+            induced(sig2.dt, I, lits2),
+            cs[k],
+        ) by {
+        }
+    }
+}
+
+/// Soundness of the database together with a pending batch, restricted to the database plus one
+/// clause of that batch.
+proof fn lemma_sub_covered(
+    sig0: Sig,
+    F: Seq<STerm>,
+    sig: Sig,
+    lits: LitMap,
+    db: Seq<Clause>,
+    cs: Seq<Clause>,
+    cl: Clause,
+)
+    requires
+        db_sound(sig0, F, sig, lits, db + cs),
+        cs.contains(cl),
+    ensures
+        db_sound(sig0, F, sig, lits, db.push(cl)),
+{
+    let d1 = db + cs;
+    let d2 = db.push(cl);
+    assert forall|j: int| #![trigger d2[j]] 0 <= j < d2.len() implies d1.contains(d2[j]) by {
+        if j < db.len() {
+            assert(d2[j] == db[j] && d1[j] == db[j]);
+        } else {
+            let k = choose|k: int| 0 <= k < cs.len() && cs[k] == cl;
+            assert(d1[db.len() + k] == cs[k]);
+            assert(d2[j] == cl);
+        }
+    }
+    lemma_db_sound_sub(sig0, F, sig, lits, d1, d2);
+}
+
+/// ... and the same once that clause has moved into the database.
+proof fn lemma_covered_push(
+    sig0: Sig,
+    F: Seq<STerm>,
+    sig: Sig,
+    lits: LitMap,
+    db: Seq<Clause>,
+    cs: Seq<Clause>,
+    cl: Clause,
+)
+    requires
+        db_sound(sig0, F, sig, lits, db + cs),
+        cs.contains(cl),
+    ensures
+        db_sound(sig0, F, sig, lits, db.push(cl) + cs),
+{
+    let d1 = db + cs;
+    let d2 = db.push(cl) + cs;
+    assert forall|j: int| #![trigger d2[j]] 0 <= j < d2.len() implies d1.contains(d2[j]) by {
+        let na = db.len() as int;
+        if j < na {
+            assert(d2[j] == db[j] && d1[j] == db[j]);
+        } else if j == na {
+            let k = choose|k: int| 0 <= k < cs.len() && cs[k] == cl;
+            assert(d1[na + k] == cs[k]);
+            assert(d2[j] == cl);
+        } else {
+            assert(d2[j] == cs[j - na - 1] && d1[j - 1] == cs[j - na - 1]);
+        }
+    }
+    lemma_db_sound_sub(sig0, F, sig, lits, d1, d2);
 }
 
 /// A clause over allocated variables is one CaDiCaL accepts.

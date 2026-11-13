@@ -7,30 +7,28 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use crate::cnf::{CNFConversion, push_literal_if_not_tautology};
 use crate::egraphs::EgraphTrait;
 use crate::preprocess::check_for_function_bool;
 use crate::proof::{ProofStepType, SMTProofTracer, Theory};
-use crate::quantifiers::skolem::skolemize;
 use crate::solver_state::SolverState;
 use crate::solver_types::Polarity;
 use crate::utils::{DeterministicHashMap, DeterministicHashSet};
 use crate::verified::clause_buf::ClauseBuf;
 use crate::verified::glue::Glue;
 use crate::verified::instance::{Instance, instance_clauses, instance_side};
+use crate::verified::skolem::{SkolemBatch, Skolemization, skolem_clauses};
 
 use crate::debug_println;
-use yaspar_ir::ast::{ATerm, LetElim, Local, Repr, Sort, Str, Substitution, Term};
+use yaspar_ir::ast::{ATerm, Local, Repr, Substitution, Term};
 
 pub(crate) enum QuantifierInstance {
     /// The clauses of an instance (verified, `verified/instance.rs`): its Tseitin definitions,
     /// the guarded top clause, and its side constraints.
-    Instantiation {
-        clauses: ClauseBuf,
-    },
-    Skolemization {
-        clauses: Vec<Vec<i32>>,
-    },
+    Instantiation { clauses: ClauseBuf },
+    /// The clauses of a Skolemization (verified, `verified/skolem.rs`): the guarded clause that
+    /// makes the fresh constants witnesses of the quantifier, then the definitions of the
+    /// skolemized body, each guarded by the body's own literal.
+    Skolemization { batch: SkolemBatch },
 }
 
 struct DeferredInstantiation {
@@ -39,10 +37,7 @@ struct DeferredInstantiation {
 }
 
 struct DeferredSkolemization {
-    skolem: Term,
-    skolem_vars: Vec<(Str, Sort)>,
-    is_exists: bool,
-    literal: i32,
+    skolem: Skolemization,
 }
 
 pub(crate) struct PendingInstantiations {
@@ -116,8 +111,17 @@ pub(crate) fn instantiate_quantifiers(
             continue;
         }
 
-        // if an odd number of these is true (i.e., XOR true) -> skolemize
-        // if an even number of these is true (i.e., XOR false) -> instantiate
+        // Which mode the quantifier is treated in: skolemize it if it has existential force
+        // under the current assignment, instantiate it otherwise. An odd number of these true
+        // (i.e., XOR true) -> skolemize; an even number (XOR false) -> instantiate.
+        //
+        // This choice is a *heuristic* and carries no soundness obligation. Both producers are
+        // proved for either kind of quantifier (`instance::lemma_instance_clause`,
+        // `skolem::lemma_skolem_clause`), each reads the quantifier's kind off the term rather
+        // than from `quantifier.polarity`, and each signs its guard with the literal the CNF
+        // cache holds for that very term. So picking the wrong mode -- or skolemizing a
+        // quantifier that is already instantiated, as `--eager-skolem` does -- costs
+        // completeness and search time, never soundness.
         let quantifier_is_exists = quantifier.polarity == Polarity::Existential;
         let quantifier_polarity =
             (quantifier_assignment > 0) ^ (quantifier_literal > 0) ^ quantifier_is_exists;
@@ -126,16 +130,15 @@ pub(crate) fn instantiate_quantifiers(
         if allow_skolemization && (quantifier_polarity || eager_skolem) && !quantifier.skolemized {
             skolemized_quantifier_idxs.push(i);
 
+            // Verified (`Skolemization::new`): one fresh constant per bound variable,
+            // substituted into the body (negated for a `forall`). Its precondition `skolem_pre`
+            // (the quantifier is a closed, well-sorted formula in the fragment with capture-free
+            // body and distinct binders) is an obligation here, unchecked by Verus. It says
+            // nothing about the kind of quantifier, which the verified code reads off the term.
             let term = solver_state.get_term(quantifier.id);
-            let (skolem, skolem_vars) =
-                skolemize(&term, &mut solver_state.context, quantifier_is_exists);
-
-            deferred_skolemizations.push_back(DeferredSkolemization {
-                skolem,
-                skolem_vars,
-                is_exists: quantifier_is_exists,
-                literal: quantifier_literal,
-            });
+            let skolem =
+                Skolemization::new(&mut solver_state.context, &solver_state.cnf_cache, &term);
+            deferred_skolemizations.push_back(DeferredSkolemization { skolem });
         }
 
         // if this was a skolemization case, we don't want to instantiate
@@ -193,7 +196,12 @@ pub(crate) fn instantiate_quantifiers(
                 // well-formed) is an obligation here, unchecked by Verus.
                 let quant = solver_state.get_term(quantifier.id);
                 let substitution = Substitution::new(subs);
-                let instance = Instance::new(&mut solver_state.context, &quant, &substitution);
+                let instance = Instance::new(
+                    &mut solver_state.context,
+                    &solver_state.cnf_cache,
+                    &quant,
+                    &substitution,
+                );
                 deferred_instantiations.push_back(DeferredInstantiation {
                     instance,
                     quantifier_id: quantifier.id,
@@ -228,6 +236,7 @@ pub(crate) fn materialize_next(
             vec![deferred],
             solver_state,
             proof_tracer,
+            glue,
             ddsmt,
             lazy_dt,
         );
@@ -254,78 +263,42 @@ fn process_deferred_skolemizations(
     deferred_skolemizations: Vec<DeferredSkolemization>,
     solver_state: &mut SolverState,
     proof_tracer: &Rc<RefCell<SMTProofTracer>>,
+    glue: &Glue,
     ddsmt: bool,
     lazy_dt: bool,
 ) -> Vec<QuantifierInstance> {
     let mut results = vec![];
-    for DeferredSkolemization {
-        skolem,
-        skolem_vars,
-        is_exists,
-        literal,
-    } in deferred_skolemizations
-    {
-        let reduced_skolem: Term = skolem.let_elim(&mut solver_state.context);
-        let reduced_skolem = reduced_skolem.nnf(solver_state);
-        let additional_constraints =
-            check_for_function_bool(&reduced_skolem, solver_state, true, ddsmt, lazy_dt);
+    for DeferredSkolemization { skolem } in deferred_skolemizations {
+        // Verified (`skolem_clauses`): grow the signature by the fresh constants, then the NNF of
+        // the skolemized body, its side constraints, its registration, its Tseitin definitions,
+        // and the guarded clause. Every definitional clause is gated on the body's own literal,
+        // as the unverified code did.
+        let batch = skolem_clauses(glue, solver_state, &skolem, ddsmt, lazy_dt);
+        let (skolem_term, nnf_term) = batch.terms();
 
-        solver_state.insert_predecessor(&reduced_skolem, None, None, true);
-
-        // Must do Tseitin *before* allocating the skolem literal — see comment on instantiation path
-        let clauses = reduced_skolem.cnf_tseitin(solver_state);
-
-        debug_println!(26, 0, "(assert {})", reduced_skolem);
-
-        let quantifier_dimacs_literal = if is_exists { literal } else { -literal };
-        let reduced_skolem_literal = solver_state.get_lit_from_term(&reduced_skolem);
-        // Must happen *after* `cnf_tseitin` so Tseitin literals are registered first
-        let skolem_literal = if skolem.uid() != reduced_skolem.uid() {
-            solver_state.get_or_allocate_lit_for_term(&skolem)
-        } else {
-            0
-        };
+        debug_println!(26, 0, "(assert {})", nnf_term.clone());
 
         proof_tracer
             .borrow_mut()
             .push_skolem_or_instantiation_derivation(
-                quantifier_dimacs_literal,
-                skolem_literal,
-                &skolem,
-                reduced_skolem_literal,
-                &reduced_skolem,
+                batch.quantifier,
+                batch.skolem_lit,
+                skolem_term,
+                batch.nnf_lit,
+                nnf_term,
                 ProofStepType::Skolemization {
-                    parent_term: literal,
-                    skolem_vars,
+                    parent_term: batch.quantifier_lit,
+                    skolem_vars: skolem.into_vars(),
                 },
             );
 
-        let skolem_imp = vec![-quantifier_dimacs_literal, reduced_skolem_literal];
-        let mut skolem_clauses = vec![skolem_imp];
-
-        for clause in clauses {
-            let mut c = clause.0;
-            if push_literal_if_not_tautology(&mut c, -reduced_skolem_literal) {
-                proof_tracer
-                    .borrow_mut()
-                    .add_theory_clause(&c, Theory::Boolean);
-                skolem_clauses.push(c);
-            }
+        for j in 0..batch.rest_len() {
+            proof_tracer
+                .borrow_mut()
+                .add_theory_clause(batch.rest_ref(j), Theory::Boolean);
         }
 
-        for clause in additional_constraints {
-            let mut c = clause;
-            if push_literal_if_not_tautology(&mut c, -reduced_skolem_literal) {
-                proof_tracer
-                    .borrow_mut()
-                    .add_theory_clause(&c, Theory::Boolean);
-                skolem_clauses.push(c);
-            }
-        }
-
-        results.push(QuantifierInstance::Skolemization {
-            clauses: skolem_clauses,
-        });
+        results.push(QuantifierInstance::Skolemization { batch });
     }
     results
 }

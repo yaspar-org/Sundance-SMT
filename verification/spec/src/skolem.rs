@@ -27,8 +27,11 @@
 //!.
 
 use crate::clauses::*;
+use crate::denote::*;
+use crate::instance::*;
 use crate::semantics::*;
 use crate::soundness::*;
+use crate::subst::*;
 use crate::syntax::*;
 use crate::typing::*;
 use vstd::prelude::*;
@@ -477,6 +480,226 @@ pub proof fn lemma_add_skolem(
                 assert(db2[j] == cs[j - db.len()]);
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The clauses a Skolemization adds
+// ---------------------------------------------------------------------------
+
+/// A Skolem constant is a closed, well-sorted term of its binder's sort. This is what the
+/// instantiation machinery needs of the terms it substitutes for the binders (`inst_ok`).
+pub proof fn lemma_skolem_const_sort(
+    sig: Sig,
+    sig2: Sig,
+    ks: Seq<Sym>,
+    vars: Seq<(Sym, Sort)>,
+    i: int,
+)
+    requires
+        wf_sig(sig2),
+        skolem_extends(sig, sig2, ks, vars),
+        0 <= i < ks.len(),
+    ensures
+        well_sorted(sig2, Map::empty(), Term::App(ks[i], seq![]), vars[i].1),
+{
+    let k = ks[i];
+    let os = sort_seq(sig2, Map::<Sym, Sort>::empty(), seq![], 0);
+    assert(os =~= Seq::<Option<Sort>>::empty());
+    // A Skolem constant is declared in `funs`, and (by `wf_sig`) is therefore not a
+    // datatype symbol, so `app_sort` reads its declaration.
+    assert(!sig2.dt.funs.contains_key(k));
+    assert(sig2.funs[k] == (FunDecl { args: seq![], ret: vars[i].1 }));
+    assert(sorts_are(os, sig2.funs[k].args));
+    assert(sort_of(sig2, Map::empty(), Term::App(k, seq![])) == app_sort(sig2, k, os));
+}
+
+/// The clause a Skolemization adds: the body's literal, guarded by the quantifier's.
+pub open spec fn skolem_clause(is_exists: bool, lq: Lit, lv: Lit) -> Clause {
+    seq![if is_exists { -lq } else { lq }, lv]
+}
+
+/// `c` holds in every well-formed interpretation in which `ks` are witnesses of `q`. This is
+/// the per-clause form of what `lemma_add_skolem` requires of a Skolem batch.
+pub open spec fn skolem_cond_clause(sig: Sig, q: Term, ks: Seq<Sym>, lits: LitMap, c: Clause) -> bool {
+    &&& clause_mapped(lits, c)
+    &&& forall|I: Interp| #![trigger induced(sig.dt, I, lits)]
+        wf_interp(sig, I) && skolem_chosen(sig.dt, I, q, ks) ==> clause_sat(
+            induced(sig.dt, I, lits),
+            c,
+        )
+}
+
+/// **The guarded Skolem clause.** Sundance skolemizes a quantifier `q` whose literal is
+/// assigned so that `q` has existential force, and adds the clause `(not lq) or lv` for an
+/// `exists` (`lq or lv` for a `forall`), where `lv` stands for a formula with the truth value
+/// of the skolemized body (`exists`) or of its negation (`forall`). That clause holds in every
+/// interpretation in which the Skolem constants are witnesses of `q`, which is exactly what
+/// `lemma_add_skolem` assumes of the clauses it is given.
+///
+/// `sigma` maps each binder to its Skolem constant, so the instance of the body under `sigma`
+/// *is* the skolemized body, and the instantiation lemma turns its truth value into that of
+/// the body with the binders bound to the constants' values. Those values are `skolem_vals`,
+/// which is what `skolem_chosen` speaks about -- provided no Skolem symbol is also a datatype
+/// symbol, since a datatype symbol is interpreted structurally rather than by `I.fun`.
+pub proof fn lemma_skolem_clause(
+    sig: Sig,
+    lits: LitMap,
+    is_exists: bool,
+    vars: Seq<(Sym, Sort)>,
+    body: Term,
+    sigma: Map<Sym, Term>,
+    rho: Map<Sym, Sym>,
+    ks: Seq<Sym>,
+    lq: Lit,
+    lv: Lit,
+    psi: Term,
+)
+    requires
+        wf_sig(sig),
+        wf_formula(sig, quant(is_exists, vars, body)),
+        inst_ok(sig, vars, body, sigma),
+        rename_ok(body, sigma, rho),
+        no_capture(body),
+        ks.len() == vars.len(),
+        forall|i: int| #![trigger ks[i]] 0 <= i < ks.len() ==> !sig.dt.funs.contains_key(ks[i]),
+        forall|i: int| #![trigger vars[i]]
+            0 <= i < vars.len() ==> sigma.contains_key(vars[i].0) && sigma[vars[i].0] == Term::App(
+                ks[i],
+                seq![],
+            ),
+        forall|i: int, j: int| #![trigger vars[i], vars[j]]
+            0 <= i < vars.len() && 0 <= j < vars.len() && vars[i].0 == vars[j].0 ==> i == j,
+        lit_denotes(sig, lits, lq, quant(is_exists, vars, body)),
+        lit_denotes(sig, lits, lv, psi),
+        forall|I: Interp| #![trigger holds(sig.dt, I, psi)]
+            wf_interp(sig, I) ==> holds(sig.dt, I, psi) == (holds(
+                sig.dt,
+                I,
+                subst(body, sigma, rho),
+            ) == is_exists),
+    ensures
+        skolem_cond_clause(
+            sig,
+            quant(is_exists, vars, body),
+            ks,
+            lits,
+            skolem_clause(is_exists, lq, lv),
+        ),
+{
+    let dt = sig.dt;
+    let q = quant(is_exists, vars, body);
+    let c = skolem_clause(is_exists, lq, lv);
+    let empty = Map::<Sym, Value>::empty();
+    let inst = subst(body, sigma, rho);
+
+    assert(quant_vars(q) == vars);
+    assert(quant_body(q) == body);
+    assert(q is Exists == is_exists);
+    assert(wf_sorts(sig, vars));
+    assert(clause_mapped(lits, c)) by {
+        assert(c[0] == (if is_exists { -lq } else { lq }));
+        assert(c[1] == lv);
+        assert(var_of(-lq) == var_of(lq));
+    }
+
+    assert forall|I: Interp| #![trigger induced(dt, I, lits)]
+        wf_interp(sig, I) && skolem_chosen(dt, I, q, ks) implies clause_sat(
+        induced(dt, I, lits),
+        c,
+    ) by {
+        let a = induced(dt, I, lits);
+        let vals = inst_vals(sig, I, vars, sigma);
+        lemma_instance(sig, I, vars, body, sigma, rho);
+
+        // Each binder is substituted by its Skolem constant, so the values the instance
+        // gives the binders are the values the interpretation gives the constants.
+        assert(vals =~= skolem_vals(I, ks)) by {
+            assert(vals.len() == vars.len());
+            assert(skolem_vals(I, ks).len() == ks.len());
+            assert forall|i: int| 0 <= i < vals.len() implies vals[i] == skolem_vals(I, ks)[i] by {
+                let k = ks[i];
+                assert(vals[i] == inst_val(sig, I, sigma, vars[i]));
+                assert(sigma[vars[i].0] == Term::App(k, seq![]));
+                assert(eval_seq(dt, I, empty, seq![], 0) =~= Seq::<Value>::empty());
+                assert(!dt.funs.contains_key(k));
+                assert(eval(dt, I, empty, Term::App(k, seq![])) == (I.fun)(k, seq![]));
+                assert(skolem_vals(I, ks)[i] == (I.fun)(k, seq![]));
+            }
+        }
+
+        assert(lit_true(a, lq) == holds(dt, I, q));
+        assert(lit_true(a, lv) == holds(dt, I, psi));
+        assert(holds(dt, I, psi) == (holds(dt, I, inst) == is_exists));
+        if lit_true(a, c[0]) {
+            assert(clause_sat(a, c));
+        } else {
+            // The guard is false, so `q` has existential force and the constants witness it.
+            assert(holds(dt, I, q) == (q is Exists));
+            assert(as_bool(eval(dt, I, bind(empty, vars, skolem_vals(I, ks)), body)) == is_exists);
+            assert(holds(dt, I, inst) == is_exists);
+            assert(lit_true(a, c[1]));
+            assert(clause_sat(a, c));
+        }
+    }
+}
+
+/// A conditional Skolem clause stays one when the literal map grows: the clause's variables
+/// keep their terms.
+pub proof fn lemma_skolem_cond_extend(
+    sig: Sig,
+    q: Term,
+    ks: Seq<Sym>,
+    lits: LitMap,
+    lits2: LitMap,
+    c: Clause,
+)
+    requires
+        lits_extend(lits, lits2),
+        skolem_cond_clause(sig, q, ks, lits, c),
+    ensures
+        skolem_cond_clause(sig, q, ks, lits2, c),
+{
+    assert forall|i: int| #![trigger c[i]] 0 <= i < c.len() implies c[i] != 0 && lits2.contains_key(
+        var_of(c[i]),
+    ) by {
+        assert(lits.contains_key(var_of(c[i])));
+    }
+    assert forall|I: Interp| #![trigger induced(sig.dt, I, lits2)]
+        wf_interp(sig, I) && skolem_chosen(sig.dt, I, q, ks) implies clause_sat(
+        induced(sig.dt, I, lits2),
+        c,
+    ) by {
+        assert(clause_sat(induced(sig.dt, I, lits), c));
+        lemma_clause_sat_lits_agree(sig.dt, I, lits, lits2, c);
+    }
+}
+
+/// A valid clause holds under any Skolem choice.
+pub proof fn lemma_valid_skolem_cond(sig: Sig, q: Term, ks: Seq<Sym>, lits: LitMap, c: Clause)
+    requires
+        valid_clause(sig, lits, c),
+    ensures
+        skolem_cond_clause(sig, q, ks, lits, c),
+{
+}
+
+/// Adding a literal to a valid clause keeps it valid. The guarded Skolem clause of a
+/// quantifier that is itself a tautology is an instance of this.
+pub proof fn lemma_valid_weaken(sig: Sig, lits: LitMap, c: Clause, d: Clause)
+    requires
+        valid_clause(sig, lits, c),
+        clause_mapped(lits, d),
+        clause_subset(c, d),
+    ensures
+        valid_clause(sig, lits, d),
+{
+    assert forall|I: Interp| #![trigger induced(sig.dt, I, lits)] wf_interp(sig, I) implies clause_sat(
+        induced(sig.dt, I, lits),
+        d,
+    ) by {
+        assert(clause_sat(induced(sig.dt, I, lits), c));
+        lemma_clause_subset_sat(induced(sig.dt, I, lits), c, d);
     }
 }
 

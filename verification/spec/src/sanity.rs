@@ -4,8 +4,11 @@
 //! Sanity checks on the semantics: they are not vacuous, and the interpreted
 //! operators mean what SMT-LIB says.
 
+use crate::clauses::*;
+use crate::denote::*;
 use crate::instance::*;
 use crate::semantics::*;
+use crate::skolem::*;
 use crate::subst::*;
 use crate::syntax::*;
 use crate::typing::*;
@@ -241,6 +244,80 @@ pub proof fn sanity_instance(I: Interp)
         seq![(z, Sort::Int)],
         Box::new(Term::Eq(Box::new(Term::Var(z)), Box::new(Term::IntLit(3)))),
     ));
+}
+
+/// The preconditions of the guarded Skolem clause lemma are satisfiable: skolemizing
+/// `(exists ((x Int)) (= x 3))` with the one fresh constant `k`, where literal 1 stands for
+/// the quantifier and literal 2 for the skolemized body `(= k 3)`. The clause the lemma then
+/// yields is `(or -1 2)`.
+pub proof fn sanity_skolem() {
+    let (x, k) = (nsym(1), nsym(3));
+    let fresh = set![nsym(0)];
+    let vars = seq![(x, Sort::Int)];
+    let body = Term::Eq(Box::new(Term::Var(x)), Box::new(Term::IntLit(3)));
+    let ks = seq![k];
+    let sig = skolem_sig(empty_sig(), ks, vars);
+    let q = quant(true, vars, body);
+    let kterm = Term::App(k, seq![]);
+    let sigma = map![x => kterm];
+    let rho = Map::<Sym, Sym>::empty();
+    let psi = Term::Eq(Box::new(kterm), Box::new(Term::IntLit(3)));
+    let lits = Map::<nat, Term>::empty().insert(1, q).insert(2, psi);
+    reveal_with_fuel(free_vars, 3);
+    reveal_with_fuel(bound_vars, 3);
+    reveal_with_fuel(subst, 3);
+    reveal_with_fuel(sort_seq, 2);
+    reveal_with_fuel(sort_of, 3);
+    reveal_with_fuel(bind_sorts, 2);
+
+    // The Skolem constant is fresh, so it extends the signature, and the extension is
+    // still well formed.
+    assert(vars[0] == (x, Sort::Int));
+    assert(ks[0] == k);
+    assert(sig_syms_in(empty_sig(), fresh));
+    assert(fresh_for(fresh, ks));
+    lemma_skolem_sig(empty_sig(), fresh, ks, vars);
+    let rank = |d: Sym| 0nat;
+    assert(dt_well_founded(sig.dt, rank));
+    assert(wf_sig(sig));
+    lemma_skolem_const_sort(empty_sig(), sig, ks, vars, 0);
+
+    // The quantifier is a closed formula, and `sigma` instantiates its only binder with the
+    // Skolem constant.
+    let senv = Map::<Sym, Sort>::empty().insert(x, Sort::Int);
+    assert(bind_sorts(Map::empty(), vars) == senv) by {
+        assert(vars.drop_first().len() == 0);
+    }
+    assert(sort_of(sig, senv, body) == Some(Sort::Bool));
+    assert(wf_formula(sig, q));
+    assert(binder_syms(vars) =~= set![x]) by {
+        assert forall|s: Sym| binder_syms(vars).contains(s) == (s == x) by {
+            lemma_binder_syms(vars, s);
+        }
+    }
+    assert(free_vars(kterm) =~= Set::<Sym>::empty());
+    assert(free_vars(body) =~= set![x]);
+    assert(bound_vars(body) =~= Set::<Sym>::empty());
+    assert(sigma.dom() =~= set![x]);
+    assert(inst_ok(sig, vars, body, sigma));
+    assert(rename_ok(body, sigma, rho));
+    assert(no_capture(body));
+
+    // Both literals stand for the formulas they should, and the skolemized body is the
+    // instance of the body under `sigma`.
+    assert(lits[1nat] == q && lits[2nat] == psi);
+    lemma_denotes_var(sig, lits, 1);
+    lemma_denotes_var(sig, lits, 2);
+    assert(subst(body, sigma, rho) == psi);
+    assert forall|I: Interp| #![trigger holds(sig.dt, I, psi)]
+        wf_interp(sig, I) implies holds(sig.dt, I, psi) == (holds(
+        sig.dt,
+        I,
+        subst(body, sigma, rho),
+    ) == true) by {}
+
+    lemma_skolem_clause(sig, lits, true, vars, body, sigma, rho, ks, 1, 2, psi);
+    assert(skolem_cond_clause(sig, q, ks, lits, seq![-1int, 2int]));
 }
 
 } // verus!

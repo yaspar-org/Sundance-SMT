@@ -31,6 +31,8 @@ use sundance_spec::semantics::*;
 use sundance_spec::syntax::Sig;
 use sundance_spec::syntax::Term as STerm;
 #[cfg(verus_only)]
+use sundance_spec::syntax::sig_extends;
+#[cfg(verus_only)]
 use sundance_spec::tseitin::*;
 #[cfg(verus_only)]
 use sundance_spec::typing::*;
@@ -380,7 +382,7 @@ fn tseitin_andor(
 pub fn cnf_valid(ctx: &mut Context, cache: &mut CNFCache, t: &Term, out: &mut ClauseBuf)
     requires
         old(cache).inv(),
-        old(cache).vsig() == ctx_sig(*old(ctx)),
+        sig_extends(ctx_sig(*old(ctx)), old(cache).vsig()),
         fwf(old(cache).vsig(), *t),
         forall|I: Interp| #![trigger holds(old(cache).vsig().dt, I, view(old(cache).vsig(), *t))]
             wf_interp(old(cache).vsig(), I) ==> holds(old(cache).vsig().dt, I, view(old(cache).vsig(), *t)),

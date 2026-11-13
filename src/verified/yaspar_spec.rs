@@ -24,7 +24,6 @@
 //! run-time cost.
 
 use dashu::integer::UBig;
-#[cfg(verus_only)]
 use sundance_spec::syntax::Sig;
 use vstd::prelude::*;
 use yaspar_ir::ast::Sort as YSort;
@@ -356,22 +355,43 @@ pub fn mk_bool(ctx: &mut Context, b: bool) -> (r: Term)
 /// the condition is what keeps this consistent. (The condition is part of the postcondition
 /// rather than a precondition, so that verified code may call `get_sort` on any term, as the
 /// NNF does, and use the result only where the condition is known.)
+///
+/// The claim is made against any signature `sig` that extends the declared one by symbols that
+/// are not datatype symbols -- in practice the Skolem constants, which are not declared in the
+/// `Context`. That is sound because `get_sort` is a structural computation: a `Global` or `App`
+/// node carries its sort annotation, and a declared symbol is looked up in the `Context`;
+/// neither reading depends on the extra symbols, and `sort_view` reads only the datatype part
+/// of the signature, which the extension leaves unchanged.
 #[verifier::external_body]
 #[inline(always)]
-pub fn term_sort(ctx: &mut Context, t: &Term) -> (r: YSort)
+pub fn term_sort(ctx: &mut Context, t: &Term, sig: Ghost<Sig>) -> (r: YSort)
+    requires
+        sundance_spec::syntax::sig_extends(ctx_sig(*old(ctx)), sig@),
     ensures
         crate::verified::view::in_fragment(*t) && sundance_spec::typing::sort_of(
-            ctx_sig(*old(ctx)),
+            sig@,
             Map::empty(),
-            crate::verified::view::view(ctx_sig(*old(ctx)), *t),
+            crate::verified::view::view(sig@, *t),
         ) is Some ==> sundance_spec::typing::sort_of(
-            ctx_sig(*final(ctx)),
+            sig@,
             Map::empty(),
-            crate::verified::view::view(ctx_sig(*final(ctx)), *t),
-        ) == Some(crate::verified::view::sort_view(ctx_sig(*final(ctx)), r)),
+            crate::verified::view::view(sig@, *t),
+        ) == Some(crate::verified::view::sort_view(sig@, r)),
         ctx_frame(*old(ctx), *final(ctx)),
 {
+    let _ = sig;
     t.get_sort(ctx)
+}
+
+/// TRUSTED (T-Y4): cloning an interned string handle gives the same handle (`HConsed` is a
+/// reference-counted pointer).
+#[verifier::external_body]
+#[inline(always)]
+pub fn str_clone(s: &Str) -> (r: Str)
+    ensures
+        r == *s,
+{
+    s.clone()
 }
 
 /// The view of a substitution: `LocalId` -> term.
@@ -401,6 +421,41 @@ pub fn term_subst(ctx: &mut Context, t: &Term, s: &Substitution) -> (r: Term)
             ==> crate::verified::view::in_fragment(r),
 {
     t.subst(s, ctx)
+}
+
+/// TRUSTED (T-Y3), as for `mk_and`: a Skolem constant is `Context::global` of the unindexed,
+/// unqualified name `name`, annotated with `sort`.
+#[verifier::external_body]
+#[inline(always)]
+pub fn mk_skolem_const(ctx: &mut Context, name: Str, sort: YSort) -> (r: Term)
+    ensures
+        repr_of(r) matches ATerm::Global(f, _) && f.0.indices@.len() == 0 && str_chars(f.0.symbol)
+            == str_chars(name),
+        ctx_frame(*old(ctx), *final(ctx)),
+{
+    ctx.allocate_term(alg::Term::Global(QualifiedIdentifier::simple(name), Some(sort)))
+}
+
+/// TRUSTED (T-Y10): `Substitution::empty` maps nothing.
+#[verifier::external_body]
+#[inline(always)]
+pub fn subst_empty() -> (r: Substitution)
+    ensures
+        subst_map(r) == Map::<nat, Term>::empty(),
+{
+    Substitution::empty()
+}
+
+/// TRUSTED (T-Y10): `Substitution::push` adds one binding, keyed on the bound variable's
+/// `LocalId` (`Substitution` is a `HashMap<LocalId, Term>`, and `Local::from(VarBinding)` keeps
+/// the id). Pushing the same id twice overwrites, which `insert` also does.
+#[verifier::external_body]
+#[inline(always)]
+pub fn subst_push(s: &mut Substitution, vb: &alg::VarBinding<Str, YSort>, t: Term)
+    ensures
+        subst_map(*final(s)) == subst_map(*old(s)).insert(vb.1 as nat, t),
+{
+    s.push(vb.clone().into(), t)
 }
 
 /// TRUSTED (T-Y9): `fresh_var` returns a string that was not interned, and interns it

@@ -371,6 +371,171 @@ pub proof fn lemma_view_eq(sig: Sig, r: Term, a: Term, b: Term)
     lemma_view_child(sig, r, 1);
 }
 
+/// Sorts are read off the signature's datatype declarations only.
+pub proof fn lemma_sort_view_dt(s1: Sig, s2: Sig, s: YSort)
+    requires
+        s1.dt == s2.dt,
+    ensures
+        sort_view(s1, s) == sort_view(s2, s),
+{
+}
+
+/// Binder sorts, likewise.
+pub proof fn lemma_binders_view_dt(s1: Sig, s2: Sig, vbs: Seq<alg::VarBinding<Str, YSort>>)
+    requires
+        s1.dt == s2.dt,
+    ensures
+        binders_view(s1, vbs) == binders_view(s2, vbs),
+{
+    assert forall|i: int| 0 <= i < vbs.len() implies binders_view(s1, vbs)[i] == binders_view(
+        s2,
+        vbs,
+    )[i] by {
+        lemma_sort_view_dt(s1, s2, vbs[i].2);
+    }
+    assert(binders_view(s1, vbs) =~= binders_view(s2, vbs));
+}
+
+/// The sequence companion of `lemma_view_dt`, for the subterms `ts` of `t`.
+proof fn lemma_view_seq_dt(s1: Sig, s2: Sig, t: Term, ts: Seq<Term>, n: int)
+    requires
+        s1.dt == s2.dt,
+        ts.len() <= children(repr_of(t)).len(),
+        forall|i: int| 0 <= i < ts.len() ==> #[trigger] ts[i] == children(repr_of(t))[i],
+        0 <= n <= ts.len(),
+    ensures
+        view_seq(s1, ts, n, depth(t)) == view_seq(s2, ts, n, depth(t)),
+    decreases depth(t), 0nat, n,
+{
+    broadcast use axiom_depth;
+
+    if n > 0 {
+        lemma_view_seq_dt(s1, s2, t, ts, n - 1);
+        assert(ts[n - 1] == children(repr_of(t))[n - 1]);
+        lemma_view_child(s1, t, n - 1);
+        lemma_view_child(s2, t, n - 1);
+        lemma_view_dt(s1, s2, ts[n - 1]);
+    }
+}
+
+/// The view depends only on the datatype part of the signature, so extending the signature
+/// with Skolem constants does not change it.
+pub proof fn lemma_view_dt(s1: Sig, s2: Sig, t: Term)
+    requires
+        s1.dt == s2.dt,
+    ensures
+        view(s1, t) == view(s2, t),
+    decreases depth(t), 1nat, 0nat,
+{
+    broadcast use axiom_depth;
+
+    match repr_of(t) {
+        ATerm::App(_, args, _) => {
+            assert(children(repr_of(t)) == args@);
+            lemma_view_seq_dt(s1, s2, t, args@, args@.len() as int);
+        },
+        ATerm::Eq(a, b) => {
+            assert(children(repr_of(t)) == seq![a, b]);
+            lemma_view_child(s1, t, 0);
+            lemma_view_child(s2, t, 0);
+            lemma_view_child(s1, t, 1);
+            lemma_view_child(s2, t, 1);
+            lemma_view_dt(s1, s2, a);
+            lemma_view_dt(s1, s2, b);
+        },
+        ATerm::Distinct(ts) => {
+            assert(children(repr_of(t)) == ts@);
+            lemma_view_seq_dt(s1, s2, t, ts@, ts@.len() as int);
+        },
+        ATerm::And(ts) => {
+            assert(children(repr_of(t)) == ts@);
+            lemma_view_seq_dt(s1, s2, t, ts@, ts@.len() as int);
+        },
+        ATerm::Or(ts) => {
+            assert(children(repr_of(t)) == ts@);
+            lemma_view_seq_dt(s1, s2, t, ts@, ts@.len() as int);
+        },
+        ATerm::Xor(ts) => {
+            assert(children(repr_of(t)) == ts@);
+            lemma_view_seq_dt(s1, s2, t, ts@, ts@.len() as int);
+        },
+        ATerm::Implies(ts, c) => {
+            assert(children(repr_of(t)) == ts@.push(c));
+            lemma_view_seq_dt(s1, s2, t, ts@, ts@.len() as int);
+            lemma_view_child(s1, t, ts@.len() as int);
+            lemma_view_child(s2, t, ts@.len() as int);
+            lemma_view_dt(s1, s2, c);
+        },
+        ATerm::Not(a) => {
+            assert(children(repr_of(t)) == seq![a]);
+            lemma_view_child(s1, t, 0);
+            lemma_view_child(s2, t, 0);
+            lemma_view_dt(s1, s2, a);
+        },
+        ATerm::Ite(c, a, b) => {
+            assert(children(repr_of(t)) == seq![c, a, b]);
+            lemma_view_child(s1, t, 0);
+            lemma_view_child(s2, t, 0);
+            lemma_view_child(s1, t, 1);
+            lemma_view_child(s2, t, 1);
+            lemma_view_child(s1, t, 2);
+            lemma_view_child(s2, t, 2);
+            lemma_view_dt(s1, s2, c);
+            lemma_view_dt(s1, s2, a);
+            lemma_view_dt(s1, s2, b);
+        },
+        ATerm::Exists(vbs, body) => {
+            assert(children(repr_of(t)) == seq![body]);
+            lemma_binders_view_dt(s1, s2, vbs@);
+            lemma_view_child(s1, t, 0);
+            lemma_view_child(s2, t, 0);
+            lemma_view_dt(s1, s2, body);
+        },
+        ATerm::Forall(vbs, body) => {
+            assert(children(repr_of(t)) == seq![body]);
+            lemma_binders_view_dt(s1, s2, vbs@);
+            lemma_view_child(s1, t, 0);
+            lemma_view_child(s2, t, 0);
+            lemma_view_dt(s1, s2, body);
+        },
+        ATerm::Annotated(a, _) => {
+            assert(children(repr_of(t)) == seq![a]);
+            lemma_view_child(s1, t, 0);
+            lemma_view_child(s2, t, 0);
+            lemma_view_dt(s1, s2, a);
+        },
+        // `Constant`, `Global`, `Local`, `Let` and `Matching` do not read the signature.
+        _ => {},
+    }
+}
+
+/// `lemma_view_dt`, lifted to a sequence of terms.
+pub proof fn lemma_view_all_dt(s1: Sig, s2: Sig, ts: Seq<Term>)
+    requires
+        s1.dt == s2.dt,
+    ensures
+        view_all(s1, ts) == view_all(s2, ts),
+{
+    assert forall|i: int| 0 <= i < ts.len() implies view_all(s1, ts)[i] == view_all(s2, ts)[i] by {
+        lemma_view_dt(s1, s2, ts[i]);
+    }
+    assert(view_all(s1, ts) =~= view_all(s2, ts));
+}
+
+/// `lemma_view_dt`, lifted to a substitution.
+pub proof fn lemma_subst_view_dt(s1: Sig, s2: Sig, s: Substitution)
+    requires
+        s1.dt == s2.dt,
+    ensures
+        subst_view(s1, s) == subst_view(s2, s),
+{
+    assert forall|x: Sym| subst_view(s1, s).dom().contains(x) implies subst_view(s1, s)[x]
+        == subst_view(s2, s)[x] by {
+        lemma_view_dt(s1, s2, subst_map(s)[x->Local_0]);
+    }
+    assert(subst_view(s1, s) =~= subst_view(s2, s));
+}
+
 /// Skolem freshness bridge: a name that is not interned is fresh for the declared signature, so a
 /// `fresh_var` result (T-Y9) can serve as a Skolem symbol in `lemma_skolem_sig`, with
 /// `S = sig.funs.dom() + sig.dt.funs.dom()`.

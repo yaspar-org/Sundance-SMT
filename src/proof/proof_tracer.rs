@@ -716,7 +716,8 @@ enum ProofItem<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quantifiers::skolem::skolemize;
+    use crate::verified::cnf_cache::CNFCache;
+    use crate::verified::skolem::Skolemization;
     use cadical_sys::ProofTracer;
     use yaspar_ir::ast::{ACommand, Context, Typecheck};
     use yaspar_ir::untyped::UntypedAst;
@@ -891,7 +892,10 @@ mod tests {
         let script = "(assert (exists ((x Int)) (> x 0)))";
         let (mut context, assertions) = parse_assertions(script);
         let parent = &assertions[0];
-        let (child, skolem_vars) = skolemize(parent, &mut context, true);
+        let cache = CNFCache::new_for(&context);
+        let skolemization = Skolemization::new(&mut context, &cache, parent);
+        let child = skolemization.term().clone();
+        let skolem_vars = skolemization.into_vars();
         let skolem_name = skolem_vars[0].0.to_string();
 
         let mut tracer = tracer_for(&context);

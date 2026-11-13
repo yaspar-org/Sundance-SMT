@@ -24,7 +24,7 @@ use crate::verified::{cnf_cache::CNFCache, yaspar_spec::*};
 #[cfg(verus_only)]
 use sundance_spec::semantics::*;
 #[cfg(verus_only)]
-use sundance_spec::syntax::{ArithOp, Sig, Sort as SSort, Term as STerm};
+use sundance_spec::syntax::{ArithOp, Sig, Sort as SSort, Term as STerm, sig_extends};
 #[cfg(verus_only)]
 use sundance_spec::tseitin::{lemma_holds_andor, lemma_wf_andor, mk_andor};
 #[cfg(verus_only)]
@@ -1118,7 +1118,7 @@ fn atom(ctx: &mut Context, t: &Term, pol: bool) -> (r: Term)
 pub fn nnf(ctx: &mut Context, cache: &mut CNFCache, t: &Term, pol: bool) -> (r: Term)
     requires
         old(cache).inv(),
-        old(cache).vsig() == ctx_sig(*old(ctx)),
+        sig_extends(ctx_sig(*old(ctx)), old(cache).vsig()),
     ensures
         final(cache).inv(),
         final(cache).same_lits(old(cache)),
@@ -1142,7 +1142,7 @@ pub fn nnf(ctx: &mut Context, cache: &mut CNFCache, t: &Term, pol: bool) -> (r: 
         ATerm::Eq(a, b) => {
             // Check if it's comparing two booleans
             let bs = mk_bool_sort(ctx);
-            let sa = term_sort(ctx, a);
+            let sa = term_sort(ctx, a, Ghost(sig));
             if !sort_eq(&sa, &bs) {
                 // If not, then we regard a = b as an atom
                 let r = atom(ctx, t, pol);
@@ -1178,7 +1178,7 @@ pub fn nnf(ctx: &mut Context, cache: &mut CNFCache, t: &Term, pol: bool) -> (r: 
                 }
                 r
             } else {
-                let s = term_sort(ctx, &ts[0]);
+                let s = term_sort(ctx, &ts[0], Ghost(sig));
                 // Check if ts are booleans
                 if !sort_eq(&bs, &s) {
                     // If not, then this term is considered atomic
@@ -1449,7 +1449,7 @@ pub fn nnf(ctx: &mut Context, cache: &mut CNFCache, t: &Term, pol: bool) -> (r: 
 fn nnf_args(ctx: &mut Context, cache: &mut CNFCache, ts: &Vec<Term>, pol: bool) -> (r: Vec<Term>)
     requires
         old(cache).inv(),
-        old(cache).vsig() == ctx_sig(*old(ctx)),
+        sig_extends(ctx_sig(*old(ctx)), old(cache).vsig()),
     ensures
         final(cache).inv(),
         final(cache).same_lits(old(cache)),
@@ -1466,7 +1466,7 @@ fn nnf_args(ctx: &mut Context, cache: &mut CNFCache, ts: &Vec<Term>, pol: bool) 
             cache.inv(),
             cache.same_lits(old(cache)),
             ctx_frame(*old(ctx), *ctx),
-            cache.vsig() == ctx_sig(*ctx),
+            sig_extends(ctx_sig(*ctx), cache.vsig()),
             forall|j: int| 0 <= j < k ==> nnf_rel(old(cache).vsig(), #[trigger] ts@[j], nts@[j], pol),
         decreases ts.len() - k,
     {
