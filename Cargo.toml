@@ -47,7 +47,7 @@ criterion = "0.5"
 
 [package.metadata.verus]
 # `cargo verus verify` checks the code inside `verus! {}` blocks. Everything else is
-# treated as trusted external code (see VERIFICATION_PLAN.md §5).
+# treated as trusted external code (see VERIFICATION_PLAN.md).
 verify = true
 
 [lints.rust]

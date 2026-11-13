@@ -8,7 +8,7 @@
 //! (`:pattern`, `:named`, ...) are semantically irrelevant and are dropped by the
 //! view.
 //!
-//! Symbols mirror yaspar-ir identifiers *structurally* (P1.3): a global
+//! Symbols mirror yaspar-ir identifiers *structurally*: a global
 //! identifier is its symbol's characters plus its indices, for example
 //! `(_ is Cons)` is `Id("is", [Sym("Cons")])`. A bound variable is its yaspar
 //! `LocalId`. So distinct identifiers are distinct symbols by construction, and

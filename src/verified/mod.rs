@@ -10,26 +10,59 @@
 //! The top-level specification lives in the `sundance-spec` crate
 //! (`verification/spec`).
 
+// Verified code is written in the subset of Rust that Verus supports and reasons about well
+// (explicit loops and matches, `x = x + 1`, `&Vec`), which these lints would rewrite.
+#![allow(
+    clippy::assign_op_pattern,
+    clippy::collapsible_if,
+    clippy::collapsible_match,
+    clippy::len_without_is_empty,
+    clippy::len_zero,
+    clippy::manual_map,
+    clippy::manual_unwrap_or_default,
+    clippy::match_like_matches_macro,
+    clippy::new_without_default,
+    clippy::ptr_arg
+)]
+
 // The semantic view is spec-only (erased by `cargo build`), so it is compiled only under Verus.
 #[cfg(verus_only)]
 pub mod view;
-// The CaDiCaL trust layer (P1.4). `cdcl.rs` creates the solver and solves through it; clauses
-// and the UNSAT certificate go through `glue` (P1.8).
+// The CaDiCaL trust layer. `cdcl.rs` creates the solver and solves through it; clauses
+// and the UNSAT certificate go through `glue`.
 #[allow(dead_code)]
 pub mod cadical_spec;
-// The verified CNF cache: SAT literal <-> term, with the ghost literal map (P1.6).
+// The verified CNF cache: SAT literal <-> term, with the ghost literal map.
 pub mod cnf_cache;
+// The verified negation normal form, the Tseitin encoding, and the buffer of
+// proved clauses they write to.
+pub mod clause_buf;
+#[allow(non_snake_case)]
+pub mod nnf;
+#[allow(non_snake_case)]
+pub mod tseitin;
+// The verified input side constraints, and the `SolverState` trust layer they use.
+#[allow(non_snake_case)]
+pub mod side;
+#[allow(dead_code)]
+pub mod solver_state_spec;
+// The verified term table (term uid -> term, uid <-> e-graph id).
+// `unused_braces`: Verus's `global size_of` expands to a braced constant in plain builds.
+#[allow(dead_code, unused_braces)]
+pub mod term_table;
+// The verified `make_eq` and literal -> term lookup.
+pub mod term_lits;
 // The verified glue to CaDiCaL: the clause choke points, the global ghost invariant and the
-// `unsat` exit (P1.6-P1.8).
+// `unsat` exit.
 pub mod glue;
-// The verified external-clause queue (P1.4), used by the propagator.
+// The verified external-clause queue, used by the propagator.
 pub mod clause_queue;
-// Specs for the collections verified code uses (P1.5), and verified smoke tests for them.
+// Specs for the collections verified code uses, and verified smoke tests for them.
 #[cfg(verus_only)]
 mod collections_check;
 #[allow(dead_code)]
 pub mod collections_spec;
-// The trust layer is not used by the solver yet (it is wired in from P1.6 on).
+// The yaspar-ir trust layer.
 #[allow(dead_code)]
 pub mod yaspar_spec;
 
@@ -40,8 +73,7 @@ use vstd::prelude::*;
 verus! {
 
 /// Link check: the solver crate can state and use the top-level theorem from
-/// `sundance-spec`. This becomes the `unsat` exit of `cdcl_decision_procedure`
-/// in P1.8.
+/// `sundance-spec` (the `unsat` exit itself is `Glue::unsat`).
 proof fn spec_link_check(
     sig0: sundance_spec::syntax::Sig,
     F: Seq<sundance_spec::syntax::Term>,

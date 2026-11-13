@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Skolemization preserves `db_sound` (P0.2).
+//! Skolemization preserves `db_sound`.
 //!
 //! Sundance skolemizes a closed quantifier `q` whose literal is assigned so that
 //! it has existential force: `(exists x̄. φ)` assigned true, or `(forall x̄. φ)`
@@ -14,7 +14,7 @@
 //! every well-formed interpretation of the extended signature in which the
 //! Skolem constants are witnesses of `q`, which `skolem_chosen` defines. This
 //! keeps the lemma independent of the term representation. At the call site
-//! (P3.3), the substitution lemma (P3.1) turns `eval(φ[k̄/x̄])` into
+//!, the substitution lemma turns `eval(φ[k̄/x̄])` into
 //! `eval(φ, x̄ := k̄)` and so discharges the precondition for the guarded
 //! clause. Tseitin definitions of the instance body also satisfy it, because
 //! they hold in every interpretation.
@@ -24,7 +24,7 @@
 //! in the input, mentions a symbol outside the old signature (symbol irrelevance,
 //! `lemma_eval_agree`). When `q` does not have existential force, the constants
 //! are given arbitrary values of their sorts, which exist by `lemma_sort_inhabited`
-//! (P0.4).
+//!.
 
 use crate::clauses::*;
 use crate::semantics::*;
@@ -45,7 +45,7 @@ pub open spec fn lits_wf(sig: Sig, lits: LitMap) -> bool {
 }
 
 /// The input assertions are closed, well-sorted formulas of `sig0` (from the
-/// trusted yaspar typechecker, P1.3).
+/// trusted yaspar typechecker).
 pub open spec fn inputs_wf(sig0: Sig, F: Seq<Term>) -> bool {
     forall|i: int| #![trigger F[i]] 0 <= i < F.len() ==> wf_formula(sig0, F[i])
 }
@@ -337,7 +337,7 @@ proof fn lemma_skolem_choice(sig: Sig, I: Interp, q: Term)
 // The step lemma
 // ---------------------------------------------------------------------------
 
-/// **Skolemization step (P0.2).** Extend the signature with fresh constants `ks`
+/// **Skolemization step.** Extend the signature with fresh constants `ks`
 /// for the bound variables of the closed quantifier `q`, extend the literal map
 /// to `lits2` (for example, with the Tseitin variables of the instance body), and
 /// add clauses `cs` that hold whenever the constants are witnesses of `q`. This
@@ -481,13 +481,13 @@ pub proof fn lemma_add_skolem(
 }
 
 // ---------------------------------------------------------------------------
-// Freshness of Skolem symbols (P0.6)
+// Freshness of Skolem symbols
 // ---------------------------------------------------------------------------
 //
 // Naming decision. Skolem constants are named by yaspar-ir's
 // `Context::fresh_var("skolem-variable")`, which returns a string that is not yet
 // in the arena's string table and then interns it. Skolem names go through the
-// same injective symbol view (`Str -> Sym`, P1.3) as every other identifier, so
+// same injective symbol view (`Str -> Sym`) as every other identifier, so
 // no special encoding is needed. Skolems are *not* declared in the `Context`
 // symbol table (`skolem.rs` builds the term with `context.global(id, Some(sort))`),
 // so the ghost signature `SolverGhost.sig` is the source of truth for them, not
@@ -495,7 +495,7 @@ pub proof fn lemma_add_skolem(
 //
 // Freshness is a ghost invariant: every symbol of the ghost signature is the
 // view of an interned string (`sig_syms_in(sig, interned)`). The trusted spec of
-// `fresh_var` (P1.3) says the result is not in `interned`, and that the new
+// `fresh_var` says the result is not in `interned`, and that the new
 // `interned` contains it. A sequence of `fresh_var` calls therefore yields
 // symbols that are `fresh_for(interned, ks)`, and `lemma_skolem_sig` turns that
 // into the `skolem_extends` precondition of `lemma_add_skolem`.

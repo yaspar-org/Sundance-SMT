@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The CNF cache: SAT literal <-> term (P1.6, verified).
+//! The CNF cache: SAT literal <-> term (verified).
 //!
 //! Every SAT variable stands for a Boolean term. The ghost literal map `lits()` records,
 //! for each variable allocated so far, the view of the term it was allocated for. It only
@@ -14,8 +14,7 @@
 //!
 //! The maps are private, so every change goes through the verified methods below, and
 //! `inv()` holds for every `CNFCache` value they produce. Unverified callers do not check
-//! the preconditions yet; they become proof obligations once the callers are verified
-//! (Tseitin: P2.2; preprocessing: P2.3/P2.4).
+//! the preconditions yet; they become proof obligations once the callers are verified.
 //!
 //! Ghost state:
 //! * `lits()`: variable -> the view of the term it was allocated for;
@@ -45,6 +44,12 @@ use yaspar_ir::ast::{Context, Term};
 
 verus! {
 
+/// What an NNF cache entry of `t` may hold.
+pub open spec fn nnf_entry_ok(vsig: Sig, t: Term, e: (Option<Term>, Option<Term>)) -> bool {
+    &&& (e.0 matches Some(r) ==> nnf_rel(vsig, t, r, false))
+    &&& (e.1 matches Some(r) ==> nnf_rel(vsig, t, r, true))
+}
+
 /// `l` is a non-zero literal over an allocated variable.
 pub open spec fn lit_mapped(lits: LitMap, l: int) -> bool {
     l != 0 && lits.contains_key(var_of(l))
@@ -57,6 +62,8 @@ broadcast use {
 };
 
 /// Cache structure for CNF and NNF transformations.
+// The ghost fields are erased by `cargo build`.
+#[allow(dead_code)]
 pub struct CNFCache {
     /// Term uid -> its literal (negative for a term `(not t)` that shares `t`'s variable).
     var_map: HashMap<u64, i32>,
@@ -64,8 +71,8 @@ pub struct CNFCache {
     var_map_reverse: HashMap<i32, u64>,
     /// The next fresh SAT variable.
     next_var: i32,
-    /// NNF results per term uid and polarity (its invariant is P2.1).
-    pub nnf_cache: HashMap<u64, [Option<Term>; 2]>,
+    /// NNF results per term uid: `(polarity false, polarity true)`.
+    nnf_cache: HashMap<u64, (Option<Term>, Option<Term>)>,
     lits: Ghost<LitMap>,
     sig: Ghost<Sig>,
     vsig: Ghost<Sig>,
@@ -117,6 +124,106 @@ impl CNFCache {
                 k as int,
                 self.var_map_reverse@[k],
             )
+        &&& sundance_spec::syntax::sig_extends(self.vsig@, self.sig@)
+        &&& forall|t: Term| #[trigger]
+            self.nnf_cache@.contains_key(uid_of(t)) ==> nnf_entry_ok(
+                self.vsig@,
+                t,
+                self.nnf_cache@[uid_of(t)],
+            )
+    }
+
+    /// Only the NNF cache changed (or nothing did).
+    pub open spec fn same_lits(&self, other: &CNFCache) -> bool {
+        &&& self.sig() == other.sig()
+        &&& self.vsig() == other.vsig()
+        &&& self.lits() == other.lits()
+        &&& self.next_var_spec() == other.next_var_spec()
+    }
+
+    /// The cache has only grown from `self` to `other`: the signatures are unchanged and the
+    /// literal map only got new entries. Every `&mut` method except `extend_sig` ensures this.
+    pub open spec fn grows_to(&self, other: &CNFCache) -> bool {
+        &&& other.inv()
+        &&& other.sig() == self.sig()
+        &&& other.vsig() == self.vsig()
+        &&& lits_extend(self.lits(), other.lits())
+    }
+
+    /// The cached NNF of `t` with polarity `pol`, if any.
+    pub fn nnf_lookup(&self, t: &Term, pol: bool) -> (r: Option<Term>)
+        requires
+            self.inv(),
+        ensures
+            r matches Some(x) ==> nnf_rel(self.vsig(), *t, x, pol),
+    {
+        let u = term_uid(t);
+        match self.nnf_cache.get(&u) {
+            Some(e) => {
+                proof {
+                    assert(self.nnf_cache@.contains_key(uid_of(*t)));
+                }
+                let slot = if pol { &e.1 } else { &e.0 };
+                match slot {
+                    Some(x) => Some(term_clone(x)),
+                    None => None,
+                }
+            },
+            None => None,
+        }
+    }
+
+    /// Set slot `pol` of the entry with uid `u`, keeping the other slot.
+    fn nnf_set(&mut self, u: u64, pol: bool, r: Term)
+        requires
+            old(self).inv(),
+            forall|t: Term| #[trigger] uid_of(t) == u ==> nnf_rel(old(self).vsig(), t, r, pol),
+        ensures
+            final(self).inv(),
+            final(self).same_lits(old(self)),
+    {
+        let e = match self.nnf_cache.remove(&u) {
+            Some(e) => e,
+            None => (None, None),
+        };
+        let e2 = if pol {
+            (e.0, Some(r))
+        } else {
+            (Some(r), e.1)
+        };
+        self.nnf_cache.insert(u, e2);
+        proof {
+            assert forall|t: Term| #[trigger]
+                self.nnf_cache@.contains_key(uid_of(t)) implies nnf_entry_ok(
+                self.vsig@,
+                t,
+                self.nnf_cache@[uid_of(t)],
+            ) by {
+                if uid_of(t) != u {
+                    assert(old(self).nnf_cache@.contains_key(uid_of(t)));
+                } else if old(self).nnf_cache@.contains_key(u) {
+                    assert(old(self).nnf_cache@.contains_key(uid_of(t)));
+                }
+            }
+        }
+    }
+
+    /// Record `r` as the NNF of `t` with polarity `pol`. For `pol`, also record `r` as its own
+    /// positive NNF (NNF is idempotent; this is always a correct entry).
+    pub fn nnf_store(&mut self, t: &Term, pol: bool, r: &Term)
+        requires
+            old(self).inv(),
+            nnf_rel(old(self).vsig(), *t, *r, pol),
+        ensures
+            final(self).inv(),
+            final(self).same_lits(old(self)),
+    {
+        let u = term_uid(t);
+        self.nnf_set(u, pol, term_clone(r));
+        if pol {
+            let ur = term_uid(r);
+            self.nnf_set(ur, true, term_clone(r));
+        }
     }
 
     pub fn new() -> (r: Self)
@@ -125,7 +232,7 @@ impl CNFCache {
             r.lits() == Map::<nat, STerm>::empty(),
             r.next_var_spec() == 1,
     {
-        CNFCache {
+        let r = CNFCache {
             var_map: HashMap::default(),
             var_map_reverse: HashMap::default(),
             next_var: 1,
@@ -133,12 +240,22 @@ impl CNFCache {
             lits: Ghost(Map::empty()),
             sig: Ghost(arbitrary()),
             vsig: Ghost(arbitrary()),
+        };
+        proof {
+            assert(r.vsig@ == r.sig@);
+            assert(sundance_spec::syntax::sig_extends(r.vsig@, r.sig@));
         }
+        proof {
+            assert(r.sig@.funs.submap_of(r.sig@.funs));
+            assert(r.nnf_cache@ == Map::<u64, (Option<Term>, Option<Term>)>::empty());
+            assert(r.var_map@ == Map::<u64, i32>::empty());
+        }
+        r
     }
 
     /// The solver's cache: empty, with both ghost signatures fixed to the signature the
     /// `Context` declares (`ctx_sig`, T-Y6). `SolverState::new` uses this. The verified entry
-    /// point (`Glue::new`, P1.8) needs `sig() == ctx_sig(ctx)`. No run-time cost beyond
+    /// point (`Glue::new`) needs `sig() == ctx_sig(ctx)`. No run-time cost beyond
     /// `new`.
     pub fn new_for(ctx: &Context) -> (r: Self)
         ensures
@@ -149,13 +266,24 @@ impl CNFCache {
             r.vsig() == ctx_sig(*ctx),
     {
         let _ = ctx;
-        let mut r = Self::new();
-        r.sig = Ghost(ctx_sig(*ctx));
-        r.vsig = Ghost(ctx_sig(*ctx));
+        let r = CNFCache {
+            var_map: HashMap::default(),
+            var_map_reverse: HashMap::default(),
+            next_var: 1,
+            nnf_cache: HashMap::default(),
+            lits: Ghost(Map::empty()),
+            sig: Ghost(ctx_sig(*ctx)),
+            vsig: Ghost(ctx_sig(*ctx)),
+        };
+        proof {
+            assert(r.sig@.funs.submap_of(r.sig@.funs));
+            assert(r.nnf_cache@ == Map::<u64, (Option<Term>, Option<Term>)>::empty());
+            assert(r.var_map@ == Map::<u64, i32>::empty());
+        }
         r
     }
 
-    /// Grow the signature by Skolem constants (P3.3). No run-time effect.
+    /// Grow the signature by Skolem constants. No run-time effect.
     #[inline(always)]
     pub fn extend_sig(&mut self, sig2: Ghost<Sig>)
         requires
@@ -174,6 +302,16 @@ impl CNFCache {
         let ghost vsig = self.vsig@;
         self.sig = sig2;
         proof {
+            assert(vsig.funs.submap_of(sig2@.funs)) by {
+                assert(sundance_spec::syntax::sig_extends(vsig, sig));
+                assert forall|k| #[trigger] vsig.funs.contains_key(k) implies sig2@.funs.contains_key(k)
+                    && sig2@.funs[k] == vsig.funs[k] by {
+                    assert(vsig.funs.dom().contains(k));
+                    assert(sig.funs.contains_key(k) && sig.funs[k] == vsig.funs[k]);
+                    assert(sig.funs.dom().contains(k));
+                    assert(sig2@.funs.contains_key(k) && sig2@.funs[k] == sig.funs[k]);
+                }
+            }
             assert forall|t: Term| #[trigger]
                 self.var_map@.contains_key(uid_of(t)) implies self.denotes(
                 self.var_map@[uid_of(t)] as int,
@@ -398,6 +536,37 @@ impl CNFCache {
     /// Read-only access for debug output and statistics.
     pub fn var_map_reverse(&self) -> &HashMap<i32, u64> {
         &self.var_map_reverse
+    }
+
+    /// The signature only grows from the viewing signature (by Skolem constants).
+    pub proof fn lemma_vsig_extends(&self)
+        requires
+            self.inv(),
+        ensures
+            sundance_spec::syntax::sig_extends(self.vsig(), self.sig()),
+    {
+    }
+
+    /// `grows_to` is reflexive and transitive.
+    pub proof fn lemma_grows_refl(&self)
+        requires
+            self.inv(),
+        ensures
+            self.grows_to(self),
+    {
+    }
+
+    pub proof fn lemma_grows_trans(&self, b: &CNFCache, c: &CNFCache)
+        requires
+            self.grows_to(b),
+            b.grows_to(c),
+        ensures
+            self.grows_to(c),
+    {
+        assert forall|v: nat| #[trigger] self.lits().contains_key(v) implies c.lits().contains_key(v)
+            && c.lits()[v] == self.lits()[v] by {
+            assert(b.lits().contains_key(v));
+        }
     }
 
     /// The invariant makes every variable stand for a closed, well-sorted formula

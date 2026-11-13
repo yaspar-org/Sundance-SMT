@@ -16,4 +16,5 @@ pub mod soundness;
 pub mod subst;
 pub mod syntax;
 pub mod top;
+pub mod tseitin;
 pub mod typing;

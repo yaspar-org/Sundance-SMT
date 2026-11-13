@@ -26,12 +26,12 @@ pub enum SolveResult {
     Unknown,
 }
 
-/// Phase 1 goal: `unsat` answers are correct.
+/// Main goal: `unsat` answers are correct.
 pub open spec fn unsat_sound(sig0: Sig, F: Seq<Term>, r: SolveResult) -> bool {
     r is Unsat ==> !satisfiable(sig0, F)
 }
 
-/// Full goal: `sat` answers are also correct (phase 2; needs a model witness).
+/// Full goal: `sat` answers are also correct (needs a model witness).
 pub open spec fn result_sound(sig0: Sig, F: Seq<Term>, r: SolveResult) -> bool {
     &&& unsat_sound(sig0, F, r)
     &&& (r is Sat ==> satisfiable(sig0, F))

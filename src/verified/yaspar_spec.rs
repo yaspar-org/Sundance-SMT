@@ -1,13 +1,13 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The yaspar-ir trust layer (P1.3, in progress).
+//! The yaspar-ir trust layer.
 //!
 //! Everything here is **trusted**: Verus takes these specifications on faith. Each item is
 //! listed in `VERIFICATION_PLAN.md` ("Trusted assumptions"), and every change here must be
-//! reviewed there too (P0.5b).
+//! reviewed there too.
 //!
-//! Design (see the plan, P1.3):
+//! Design:
 //! * Hash-consed handles (`Term`, `Sort`, `Str`), the `Context`, `Substitution`, attributes,
 //!   match arms, and dashu numbers are **opaque** to Verus.
 //! * The raw AST data types (`ATerm`, `Constant`, `Identifier`, `Index`,
@@ -201,7 +201,7 @@ pub broadcast axiom fn axiom_depth(t: Term, i: int)
 /// TRUSTED (T-Y6): the signature the `Context` declares: declared sorts, datatypes (with their
 /// constructors, selectors, and testers `(_ is C)`), and declared functions and constants.
 /// Theory symbols (`+`, `str.len`, ...) are *not* in it. Skolem constants are not declared in
-/// the `Context` either; the ghost signature tracks them (P0.6).
+/// the `Context` either; the ghost signature tracks them.
 pub uninterp spec fn ctx_sig(ctx: Context) -> Sig;
 
 /// TRUSTED (T-Y9): the strings interned in the `Context`'s arena. It only grows.
@@ -353,19 +353,18 @@ pub fn mk_bool(ctx: &mut Context, b: bool) -> (r: Term)
 /// TRUSTED (T-Y7): `get_sort` returns the sort the typechecker assigned, which is the sort of
 /// the term's view. Stated only for closed, well-sorted terms in the fragment: for a term
 /// outside it (a `match`, a decimal), the view is a placeholder whose sort need not match, so
-/// the requirement is what keeps this consistent.
+/// the condition is what keeps this consistent. (The condition is part of the postcondition
+/// rather than a precondition, so that verified code may call `get_sort` on any term, as the
+/// NNF does, and use the result only where the condition is known.)
 #[verifier::external_body]
 #[inline(always)]
 pub fn term_sort(ctx: &mut Context, t: &Term) -> (r: YSort)
-    requires
-        crate::verified::view::in_fragment(*t),
-        sundance_spec::typing::sort_of(
+    ensures
+        crate::verified::view::in_fragment(*t) && sundance_spec::typing::sort_of(
             ctx_sig(*old(ctx)),
             Map::empty(),
             crate::verified::view::view(ctx_sig(*old(ctx)), *t),
-        ) is Some,
-    ensures
-        sundance_spec::typing::sort_of(
+        ) is Some ==> sundance_spec::typing::sort_of(
             ctx_sig(*final(ctx)),
             Map::empty(),
             crate::verified::view::view(ctx_sig(*final(ctx)), *t),
@@ -409,6 +408,168 @@ pub fn fresh_var(ctx: &mut Context, prefix: &str) -> (r: Str)
         ctx_sig(*final(ctx)) == ctx_sig(*old(ctx)),
 {
     ctx.fresh_var(prefix)
+}
+
+// ---------------------------------------------------------------------------
+// The front end (NNF, Tseitin, side constraints)
+// ---------------------------------------------------------------------------
+
+/// TRUSTED (T-Y3), as for `mk_and`: `Context::implies`.
+#[verifier::external_body]
+#[inline(always)]
+pub fn mk_implies(ctx: &mut Context, ts: Vec<Term>, c: Term) -> (r: Term)
+    ensures
+        repr_of(r) == ATerm::Implies(ts, c),
+        ctx_frame(*old(ctx), *final(ctx)),
+{
+    ctx.allocate_term(alg::Term::Implies(ts, c))
+}
+
+/// The characters of the unindexed sort name `Bool`.
+pub open spec fn is_bool_sort_repr(s: YSort) -> bool {
+    &&& sort_repr_of(s).0.indices@.len() == 0
+    &&& str_chars(sort_repr_of(s).0.symbol) == seq!['B', 'o', 'o', 'l']
+}
+
+/// TRUSTED (T-Y3): `Context::bool_sort` is the sort `Bool` (`simple_sort("Bool")`). Interning
+/// `"Bool"` adds nothing: the `Context` interns the core theory's names when it is created.
+#[verifier::external_body]
+#[inline(always)]
+pub fn mk_bool_sort(ctx: &mut Context) -> (r: YSort)
+    ensures
+        is_bool_sort_repr(r),
+        ctx_frame(*old(ctx), *final(ctx)),
+{
+    ctx.bool_sort()
+}
+
+/// TRUSTED (T-Y3): `Context::int_sort`. Interning `"Int"` adds nothing (as for `Bool`). The
+/// result is only used as a sort annotation, which the view ignores.
+#[verifier::external_body]
+#[inline(always)]
+pub fn mk_int_sort(ctx: &mut Context) -> (r: YSort)
+    ensures
+        ctx_frame(*old(ctx), *final(ctx)),
+{
+    ctx.int_sort()
+}
+
+/// TRUSTED (T-Y4): equal sort handles are the same sort (`HConsed` equality).
+#[verifier::external_body]
+#[inline(always)]
+pub fn sort_eq(a: &YSort, b: &YSort) -> (r: bool)
+    ensures
+        r ==> *a == *b,
+{
+    a == b
+}
+
+/// TRUSTED (T-Y4): cloning a sort handle gives the same handle.
+#[verifier::external_body]
+#[inline(always)]
+pub fn sort_clone(s: &YSort) -> (r: YSort)
+    ensures
+        r == *s,
+{
+    s.clone()
+}
+
+/// TRUSTED (T-Y4): cloning a qualified identifier gives an equal one (its parts are
+/// hash-consed handles and a vector of indices).
+#[verifier::external_body]
+#[inline(always)]
+pub fn qid_clone(f: &QualifiedIdentifier) -> (r: QualifiedIdentifier)
+    ensures
+        r == *f,
+{
+    f.clone()
+}
+
+/// TRUSTED (T-Y1): reading a constant: `Constant::Bool(b)` is `Some(b)`.
+#[verifier::external_body]
+#[inline(always)]
+pub fn const_bool(c: &alg::Constant<Str>) -> (r: Option<bool>)
+    ensures
+        r matches Some(b) ==> const_view(*c) == ConstView::Bool(b),
+{
+    if let alg::Constant::Bool(b) = c {
+        Some(*b)
+    } else {
+        None
+    }
+}
+
+/// `f` is one of the unindexed comparison symbols `<=`, `<`, `>=`, `>`.
+pub open spec fn qid_is_cmp(f: QualifiedIdentifier) -> bool {
+    &&& f.0.indices@.len() == 0
+    &&& {
+        let n = str_chars(f.0.symbol);
+        n == seq!['<', '='] || n == seq!['<'] || n == seq!['>', '='] || n == seq!['>']
+    }
+}
+
+/// TRUSTED (T-Y1): yaspar's `get_kind` returns `Lt`, `Le`, `Gt` or `Ge` only for the unindexed
+/// symbols `<`, `<=`, `>`, `>=` (`raw/alg.rs`, `Identifier::get_kind`).
+#[verifier::external_body]
+#[inline(always)]
+pub fn qid_cmp(f: &QualifiedIdentifier) -> (r: bool)
+    ensures
+        r ==> qid_is_cmp(*f),
+{
+    use yaspar_ir::ast::IdentifierKind;
+    use yaspar_ir::ast::alg::CheckIdentifier;
+    matches!(
+        f.get_kind(),
+        Some(IdentifierKind::Lt | IdentifierKind::Le | IdentifierKind::Gt | IdentifierKind::Ge)
+    )
+}
+
+/// TRUSTED (T-Y1): the identifier is the unindexed symbol `abs`.
+#[verifier::external_body]
+#[inline(always)]
+pub fn qid_is_abs(f: &QualifiedIdentifier) -> (r: bool)
+    ensures
+        r ==> f.0.indices@.len() == 0 && str_chars(f.0.symbol) == seq!['a', 'b', 's'],
+{
+    f.id_str().get() == "abs" && f.0.indices.is_empty()
+}
+
+/// TRUSTED (T-Y3): the numeral `0` (with the given sort annotation).
+#[verifier::external_body]
+#[inline(always)]
+pub fn mk_zero(ctx: &mut Context, s: YSort) -> (r: Term)
+    ensures
+        repr_of(r) matches ATerm::Constant(c, _) && const_view(c) == ConstView::Numeral(0),
+        ctx_frame(*old(ctx), *final(ctx)),
+{
+    ctx.constant(alg::Constant::Numeral(UBig::ZERO), Some(s))
+}
+
+/// TRUSTED (T-Y3, T-Y9): the unindexed, unqualified identifier `>=`. Interning `">="` adds
+/// nothing: the `Context` interns the `Ints` theory's names when it is created.
+#[verifier::external_body]
+#[inline(always)]
+pub fn mk_qid_ge(ctx: &mut Context) -> (r: QualifiedIdentifier)
+    ensures
+        r.0.indices@.len() == 0,
+        str_chars(r.0.symbol) == seq!['>', '='],
+        ctx_frame(*old(ctx), *final(ctx)),
+{
+    use yaspar_ir::ast::StrAllocator;
+    QualifiedIdentifier::simple(ctx.allocate_symbol(">="))
+}
+
+/// TRUSTED (T-Y3, T-Y9), as for `mk_qid_ge`: the identifier `-`.
+#[verifier::external_body]
+#[inline(always)]
+pub fn mk_qid_minus(ctx: &mut Context) -> (r: QualifiedIdentifier)
+    ensures
+        r.0.indices@.len() == 0,
+        str_chars(r.0.symbol) == seq!['-'],
+        ctx_frame(*old(ctx), *final(ctx)),
+{
+    use yaspar_ir::ast::StrAllocator;
+    QualifiedIdentifier::simple(ctx.allocate_symbol("-"))
 }
 
 } // verus!

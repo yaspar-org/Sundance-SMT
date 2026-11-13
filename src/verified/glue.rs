@@ -1,12 +1,12 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The verified glue between the solver and CaDiCaL (P1.6–P1.8).
+//! The verified glue between the solver and CaDiCaL.
 //!
 //! [`Glue`] owns the external-clause queue and the ghost state of the soundness proof. Every
 //! clause that reaches CaDiCaL passes through one of its methods:
-//! * input clauses (`cdcl.rs`, before `solve()`): [`Glue::add_input_clause`] and
-//!   [`Glue::add_side_clause`], which call `cadical_spec::add_clause`;
+//! * input clauses (before `solve()`): `main` buffers the input CNF ([`Glue::encode_input`]) and the side constraints ([`Glue::side_constraints`]), and `cdcl.rs` gives
+//!   them to CaDiCaL with [`Glue::add_buffered`], which calls `cadical_spec::add_clause`;
 //! * external clauses (the propagator, during `solve()`): [`Glue::push_valid`] and the
 //!   admitted choke points [`Glue::push_theory`], [`Glue::push_instance`] and
 //!   [`Glue::push_skolem`]. CaDiCaL pulls them with [`Glue::next_lit`].
@@ -17,11 +17,11 @@
 //!
 //! **Ghost state.** `SolverGhost` (`sundance_spec::top`) is assembled from:
 //! * `sig`, `lits`: snapshots of the `CNFCache`'s ghost `sig()`/`lits()`, refreshed at every
-//!   call that takes the cache ([`Glue::tracks`]: the cache has only grown since);
+//!   call that takes the cache (`Glue::tracks`: the cache has only grown since);
 //! * `db`: `base` (the clauses given to CaDiCaL directly, `= added(s)`) followed by the queued
 //!   clauses (`ClauseQueue::queued`).
 //!
-//! [`Glue::inv`] is `solver_inv` of that ghost state, plus `ClauseQueue::wf` and the P0.6
+//! `Glue::inv` is `solver_inv` of that ghost state, plus `ClauseQueue::wf` and the Skolem
 //! freshness invariant `names_interned`. All fields are private, every constructor and
 //! `&mut` method ensures `inv()`, and `sig0`/`F` never change. So `inv()` holds of every
 //! `Glue` value, and the `requires inv()` at unverified call sites is discharged by this
@@ -29,14 +29,19 @@
 //! that may unwind, such as `Vec::push`).
 //!
 //! **Admits.** Each clause producer is an `assume` at its choke point, tagged `ADMIT (A…)`
-//! (`VERIFICATION_PLAN.md` §6, P1.8). Later phases prove the producers and switch their call
+//! (`VERIFICATION_PLAN.md`). Proving a producer means switching its call
 //! sites to [`Glue::push_valid`], which needs no admit.
 
+use crate::solver_state::SolverState;
 use crate::verified::cadical_spec;
 #[cfg(verus_only)]
 use crate::verified::cadical_spec::added;
+use crate::verified::clause_buf::ClauseBuf;
 use crate::verified::clause_queue::*;
 use crate::verified::cnf_cache::CNFCache;
+use crate::verified::nnf::nnf;
+use crate::verified::solver_state_spec::*;
+use crate::verified::tseitin::tseitin;
 #[cfg(verus_only)]
 use crate::verified::view::*;
 #[cfg(verus_only)]
@@ -44,10 +49,18 @@ use crate::verified::yaspar_spec::*;
 use cadical_sys::CaDiCal;
 use sundance_spec::clauses::*;
 #[cfg(verus_only)]
+use sundance_spec::denote::lemma_wf_interp_mono;
+#[cfg(verus_only)]
+use sundance_spec::semantics::*;
+#[cfg(verus_only)]
 use sundance_spec::soundness::*;
 use sundance_spec::syntax::{Sig, Term as STerm};
 #[cfg(verus_only)]
 use sundance_spec::top::*;
+#[cfg(verus_only)]
+use sundance_spec::tseitin::*;
+#[cfg(verus_only)]
+use sundance_spec::typing::lemma_sort_of_extends;
 use vstd::prelude::*;
 use yaspar_ir::ast::{Context, Term};
 
@@ -58,15 +71,22 @@ verus! {
 pub struct Glue {
     /// External clauses waiting for CaDiCaL.
     queue: ClauseQueue,
+    /// The input assertions (after let-elimination and `define-fun` inlining).
+    assertions: Vec<Term>,
+    /// The CNF of the assertions (Tseitin definitions and top-level units), in order. All proved.
+    input: ClauseBuf,
+    /// The input side constraints (`side_constraints`), in order. The datatype axioms
+    /// among them are not proved yet (A2).
+    side: ClauseBuf,
     /// The input signature (`ctx_sig(ctx)`). Never changes.
     sig0: Ghost<Sig>,
     /// The views of the input assertions (`F`). Never changes.
     inputs: Ghost<Seq<STerm>>,
-    /// The current signature (`sig0` plus Skolem constants, P3.3).
+    /// The current signature (`sig0` plus Skolem constants).
     sig: Ghost<Sig>,
     /// The literal map, as of the last call that took the cache.
     lits: Ghost<LitMap>,
-    /// Interned strings every symbol of `sig` is drawn from (P0.6; grows in P3.3).
+    /// Interned strings every symbol of `sig` is drawn from (grows with Skolemization).
     strs: Ghost<Set<Seq<char>>>,
     /// The clauses given to CaDiCaL directly (`added(s)`).
     base: Ghost<Seq<Clause>>,
@@ -112,6 +132,31 @@ impl Glue {
         &&& solver_inv(self.sig0@, self.inputs@, self.ghost())
         &&& self.queue.wf()
         &&& names_interned(self.sig@, self.strs@)
+        &&& self.inputs@ == view_all(self.sig0@, self.assertions@)
+        &&& forall|i: int| 0 <= i < self.assertions@.len() ==> in_fragment(#[trigger] self.assertions@[i])
+        &&& self.buf_ok(&self.input)
+        &&& self.input.proved_from(0)
+        &&& self.buf_ok(&self.side)
+    }
+
+    /// `b` collects clauses entailed by the input, under an older snapshot of the cache.
+    pub open spec fn buf_ok(&self, b: &ClauseBuf) -> bool {
+        &&& b.wf()
+        &&& b.hyps() == self.inputs()
+        &&& b.sig() == self.sig()
+        &&& lits_extend(b.lits(), self.lits())
+    }
+
+    pub closed spec fn input_buf(&self) -> ClauseBuf {
+        self.input
+    }
+
+    pub closed spec fn side_buf(&self) -> ClauseBuf {
+        self.side
+    }
+
+    pub closed spec fn num_inputs_spec(&self) -> int {
+        self.assertions@.len() as int
     }
 
     /// `cache` is the solver's cache, and it has only grown since the last call that took
@@ -120,6 +165,7 @@ impl Glue {
     pub open spec fn tracks(&self, cache: &CNFCache) -> bool {
         &&& cache.inv()
         &&& cache.sig() == self.sig()
+        &&& cache.vsig() == self.sig0()
         &&& lits_extend(self.lits(), cache.lits())
     }
 
@@ -128,33 +174,50 @@ impl Glue {
         &&& self.sig0() == other.sig0()
         &&& self.inputs() == other.inputs()
         &&& self.sig() == other.sig()
+        &&& self.num_inputs_spec() == other.num_inputs_spec()
+    }
+
+    /// The buffered input clauses are unchanged.
+    pub open spec fn same_bufs(&self, other: Glue) -> bool {
+        &&& self.input_buf().view() == other.input_buf().view()
+        &&& self.side_buf().view() == other.side_buf().view()
     }
 
     /// The verified entry point: no clause given or queued yet. The cache may already hold
-    /// the input's Tseitin variables.
+    /// some variables (`true`/`false`).
     ///
     /// `input_ok` is the trusted hypothesis of the theorem (T-F1, T-F2, T-Y6, T-Y7, T-Y9).
-    /// `cache.sig() == ctx_sig(ctx)` holds because `SolverState::new` builds the cache with
-    /// `CNFCache::new_for(ctx)`, nothing changes its signature before `solve()`, and the
-    /// `Context` declares nothing after typechecking.
-    pub fn new(ctx: &Context, cache: &CNFCache, fs: &[Term]) -> (r: Self)
+    /// `cache.sig() == cache.vsig() == ctx_sig(ctx)` holds because `SolverState::new` builds the
+    /// cache with `CNFCache::new_for(ctx)`, nothing changes its signatures before `solve()`, and
+    /// the `Context` declares nothing after typechecking.
+    pub fn new(ctx: &Context, cache: &CNFCache, fs: Vec<Term>) -> (r: Self)
         requires
             input_ok(*ctx, fs@),
             cache.inv(),
             cache.sig() == ctx_sig(*ctx),
+            cache.vsig() == ctx_sig(*ctx),
         ensures
             r.inv(),
             r.sig0() == ctx_sig(*ctx),
             r.inputs() == view_all(ctx_sig(*ctx), fs@),
+            r.num_inputs_spec() == fs@.len(),
             r.base() == Seq::<Clause>::empty(),
             r.tracks(cache),
             r.queue().idle(),
+            r.input_buf().view().len() == 0,
+            r.side_buf().view().len() == 0,
     {
-        let _ = (ctx, cache, fs);
+        let _ = ctx;
+        let ghost inputs = view_all(ctx_sig(*ctx), fs@);
+        let input = ClauseBuf::new_with_hyps(cache, Ghost(inputs));
+        let side = ClauseBuf::new_with_hyps(cache, Ghost(inputs));
         let r = Glue {
             queue: ClauseQueue::new(),
+            assertions: fs,
+            input,
+            side,
             sig0: Ghost(ctx_sig(*ctx)),
-            inputs: Ghost(view_all(ctx_sig(*ctx), fs@)),
+            inputs: Ghost(inputs),
             sig: Ghost(ctx_sig(*ctx)),
             lits: Ghost(cache.lits()),
             strs: Ghost(interned(*ctx)),
@@ -166,6 +229,14 @@ impl Glue {
             assert(r.db() =~= Seq::<Clause>::empty());
         }
         r
+    }
+
+    /// The number of input assertions.
+    pub fn num_inputs(&self) -> (r: usize)
+        ensures
+            r == self.num_inputs_spec(),
+    {
+        self.assertions.len()
     }
 
     /// Refresh the `lits` snapshot from the cache (ghost only).
@@ -180,6 +251,49 @@ impl Glue {
             final(self).lits() == cache.lits(),
             final(self).base() == old(self).base(),
             final(self).queue() == old(self).queue(),
+            final(self).input_buf() == old(self).input_buf(),
+            final(self).side_buf() == old(self).side_buf(),
+            final(self).tracks(cache),
+    {
+        let _ = cache;
+        let ghost lits = self.lits@;
+        proof {
+            lemma_extend_lits(self.sig0@, self.inputs@, self.sig@, lits, cache.lits(), self.db());
+            cache.lemma_inv_lits_wf();
+            lemma_lits_extend_trans(self.input.lits(), lits, cache.lits());
+            lemma_lits_extend_trans(self.side.lits(), lits, cache.lits());
+        }
+        self.lits = Ghost(cache.lits());
+    }
+
+    /// Set the `lits` snapshot to the cache's, after the buffers were written with a newer
+    /// snapshot than the old one (ghost only).
+    #[inline(always)]
+    fn resync(&mut self, cache: &CNFCache)
+        requires
+            solver_inv(old(self).sig0@, old(self).inputs@, old(self).ghost()),
+            old(self).queue.wf(),
+            names_interned(old(self).sig@, old(self).strs@),
+            old(self).inputs@ == view_all(old(self).sig0@, old(self).assertions@),
+            forall|i: int| 0 <= i < old(self).assertions@.len() ==> in_fragment(#[trigger] old(self).assertions@[i]),
+            old(self).tracks(cache),
+            old(self).input.wf(),
+            old(self).input.hyps() == old(self).inputs(),
+            old(self).input.sig() == old(self).sig(),
+            old(self).input.tracks(cache),
+            old(self).input.proved_from(0),
+            old(self).side.wf(),
+            old(self).side.hyps() == old(self).inputs(),
+            old(self).side.sig() == old(self).sig(),
+            old(self).side.tracks(cache),
+        ensures
+            final(self).inv(),
+            final(self).same_top(*old(self)),
+            final(self).lits() == cache.lits(),
+            final(self).base() == old(self).base(),
+            final(self).queue() == old(self).queue(),
+            final(self).input_buf() == old(self).input_buf(),
+            final(self).side_buf() == old(self).side_buf(),
             final(self).tracks(cache),
     {
         let _ = cache;
@@ -192,83 +306,211 @@ impl Glue {
     }
 
     // ---------------------------------------------------------------------------------
-    // Clauses given to CaDiCaL directly (before `solve()`)
+    // The input CNF (before `solve()`, `main.rs`)
     // ---------------------------------------------------------------------------------
 
-    /// Give CaDiCaL a clause that holds in every model of the input (`entailed_clause`;
-    /// valid clauses are entailed too). `s` must be the solver this `Glue` was built for, so
-    /// that `added(s) == base()`: every `cadical_spec::add_clause` call goes through here.
-    fn add_entailed(&mut self, s: &mut CaDiCal, cache: &CNFCache, c: &[i32])
+    /// Encode assertion `i`: its NNF, then its Tseitin clauses (valid) and the
+    /// top-level unit (entailed by the assertion), into the input buffer.
+    ///
+    /// `main` computes the same NNF just before (for `insert_predecessor`), so the NNF here is a
+    /// cache hit; the encoding is the one `cnf_tseitin` produces.
+    pub fn encode_input(&mut self, ctx: &mut Context, cache: &mut CNFCache, i: usize)
         requires
             old(self).inv(),
-            old(self).tracks(cache),
-            old(self).lits() == cache.lits(),
-            added(*old(s)) == old(self).base(),
-            entailed_clause(old(self).sig(), old(self).inputs(), cache.lits(), clause_of(c@)),
+            old(self).tracks(old(cache)),
+            old(cache).vsig() == ctx_sig(*old(ctx)),
+            i < old(self).num_inputs_spec(),
         ensures
             final(self).inv(),
             final(self).same_top(*old(self)),
+            final(self).tracks(final(cache)),
+            final(self).base() == old(self).base(),
+            final(self).queue() == old(self).queue(),
+            old(cache).grows_to(final(cache)),
+            ctx_frame(*old(ctx), *final(ctx)),
+    {
+        let ghost sig0 = self.sig0@;
+        let ghost sig = self.sig@;
+        let ghost F = self.inputs@;
+        proof {
+            cache.lemma_vsig_extends();
+            lemma_lits_extend_trans(self.input.lits(), self.lits@, cache.lits());
+            assert(F[i as int] == view(sig0, self.assertions@[i as int]));
+            assert(in_fragment(self.assertions@[i as int]));
+            assert(fwf(sig0, self.assertions@[i as int]));
+        }
+        let n = nnf(ctx, cache, &self.assertions[i], true);
+        proof {
+            lemma_sort_of_extends(sig0, sig, Map::empty(), view(sig0, n));
+        }
+        let ghost c0 = *cache;
+        let v = tseitin(ctx, cache, &n, &mut self.input);
+        proof {
+            // The unit holds in every model of the input: the NNF is equivalent to `F[i]`.
+            assert forall|I: Interp| #![trigger holds(sig.dt, I, view(sig0, n))] wf_interp(sig, I) && models(
+                sig,
+                I,
+                F,
+            ) implies holds(sig.dt, I, view(sig0, n)) by {
+                reveal(models);
+                assert(holds(sig.dt, I, F[i as int]));
+                lemma_wf_interp_mono(sig0, sig, I);
+                assert(holds(sig0.dt, I, view(sig0, n)) == (holds(sig0.dt, I, view(sig0, self.assertions@[i as int])) == true));
+            }
+            lemma_unit_entailed(sig, F, cache.lits(), v as int, view(sig0, n));
+        }
+        let cl = vec![v];
+        proof {
+            assert(clause_of(cl@) =~= seq![v as int]);
+        }
+        self.input.push_entailed(cache, cl);
+        proof {
+            lemma_lits_extend_trans(self.side.lits(), self.lits@, cache.lits());
+            assert forall|j: int| #![trigger self.input.proved()[j]] 0 <= j < self.input.proved().len() implies self.input.proved()[j] by {
+                if j < old(self).input.proved().len() {
+                    assert(old(self).input.proved()[j]);
+                }
+            }
+            lemma_lits_extend_trans(old(self).lits@, c0.lits(), cache.lits());
+        }
+        self.resync(cache);
+    }
+
+    /// The number of buffered input clauses (`side`: side constraints).
+    pub fn buffered_len(&self, side: bool) -> (r: usize)
+        ensures
+            r == (if side { self.side_buf().view().len() } else { self.input_buf().view().len() }),
+    {
+        if side {
+            self.side.len()
+        } else {
+            self.input.len()
+        }
+    }
+
+    /// Buffered clause `j` (`side`: side constraint `j`).
+    pub fn buffered(&self, side: bool, j: usize) -> (r: &Vec<i32>)
+        requires
+            j < (if side { self.side_buf().view().len() } else { self.input_buf().view().len() }),
+        ensures
+            *r == (if side { self.side_buf().view()[j as int] } else { self.input_buf().view()[j as int] }),
+    {
+        if side {
+            self.side.get(j)
+        } else {
+            self.input.get(j)
+        }
+    }
+
+    /// The buffered input clauses (`side`: the side constraints), for debug output.
+    pub fn buffered_all(&self, side: bool) -> &Vec<Vec<i32>> {
+        if side {
+            self.side.clauses()
+        } else {
+            self.input.clauses()
+        }
+    }
+
+    /// The side constraints of assertion `i` (`check_for_function_bool`): the NNF of the
+    /// assertion (a cache hit: `main` computed it before), then the verified traversal
+    /// `side::side_constraints` into the side buffer. The `ite`/`abs` axioms and the Tseitin
+    /// definitions of Boolean subterms are proved; the datatype axioms are not (A2).
+    ///
+    /// `ss` must be the solver state whose cache this `Glue` tracks (S3). `--ddsmt` is outside the
+    /// verified configuration.
+    pub fn side_constraints(&mut self, ss: &mut SolverState, i: usize, ddsmt: bool, lazy_dt: bool)
+        requires
+            old(self).inv(),
+            old(self).tracks(&ss_cache(*old(ss))),
+            ss_cache(*old(ss)).vsig() == ctx_sig(ss_ctx(*old(ss))),
+            i < old(self).num_inputs_spec(),
+            !ddsmt,
+        ensures
+            final(self).inv(),
+            final(self).same_top(*old(self)),
+            final(self).tracks(&ss_cache(*final(ss))),
+            final(self).base() == old(self).base(),
+            final(self).queue() == old(self).queue(),
+            ss_grows(*old(ss), *final(ss)),
+    {
+        let ghost sig0 = self.sig0@;
+        let ghost s0 = *ss;
+        proof {
+            assert(self.inputs@[i as int] == view(sig0, self.assertions@[i as int]));
+            assert(in_fragment(self.assertions@[i as int]));
+            assert(fwf(sig0, self.assertions@[i as int]));
+            lemma_lits_extend_trans(self.side.lits(), self.lits@, ss_cache(s0).lits());
+            lemma_lits_extend_trans(self.input.lits(), self.lits@, ss_cache(s0).lits());
+        }
+        let (ctx, cache) = ss_parts(ss);
+        let n = nnf(ctx, cache, &self.assertions[i], true);
+        let ghost s1 = *ss;
+        proof {
+            ss_cache(s0).lemma_grows_refl();
+            assert(ss_cache(s0).grows_to(&ss_cache(s1)));
+            assert(closed_term(sig0, n));
+        }
+        crate::verified::side::side_constraints(ss, &n, false, ddsmt, lazy_dt, &mut self.side);
+        proof {
+            let c = ss_cache(*ss);
+            ss_cache(s0).lemma_grows_trans(&ss_cache(s1), &c);
+            lemma_lits_extend_trans(self.input.lits(), ss_cache(s0).lits(), c.lits());
+            lemma_lits_extend_trans(self.lits@, ss_cache(s0).lits(), c.lits());
+        }
+        self.resync(ss_cache_ref(ss));
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Clauses given to CaDiCaL directly (before `solve()`)
+    // ---------------------------------------------------------------------------------
+
+    /// Give CaDiCaL buffered clause `j` (`side`: side constraint `j`, else input clause `j`).
+    /// `s` must be the solver this `Glue` was built for, so that `added(s) == base()`: every
+    /// `cadical_spec::add_clause` call goes through here.
+    ///
+    /// Input clauses are all proved. Side constraints are proved except the
+    /// datatype axioms.
+    pub fn add_buffered(&mut self, s: &mut CaDiCal, cache: &CNFCache, side: bool, j: usize)
+        requires
+            old(self).inv(),
+            old(self).tracks(cache),
+            added(*old(s)) == old(self).base(),
+            j < (if side { old(self).side_buf().view().len() } else { old(self).input_buf().view().len() }),
+        ensures
+            final(self).inv(),
+            final(self).same_top(*old(self)),
+            final(self).same_bufs(*old(self)),
             final(self).tracks(cache),
             added(*final(s)) == final(self).base(),
     {
-        let _ = cache;
-        let ghost cl = clause_of(c@);
+        self.sync(cache);
+        let ghost b = if side { self.side } else { self.input };
+        let ghost cl = clause_of(b.view()[j as int]@);
         let ghost db = self.db();
         let ghost base = self.base@;
         let ghost queued = self.queue.queued();
         proof {
-            lemma_clause_lits_ok(cache, c@);
+            if b.proved()[j as int] {
+                b.lemma_proved(j as int);
+                lemma_entailed_extend(self.sig@, self.inputs@, b.lits(), self.lits@, cl);
+            } else {
+                // ADMIT (A2): the unproved side constraints (datatype axioms) are valid.
+                assume(valid_clause(self.sig@, self.lits@, cl));
+                lemma_valid_entailed(self.sig@, self.inputs@, self.lits@, cl);
+            }
+            lemma_clause_lits_ok(cache, b.view()[j as int]@);
             lemma_add_entailed(self.sig0@, self.inputs@, self.sig@, self.lits@, db, cl);
         }
-        cadical_spec::add_clause(s, c);
+        if side {
+            cadical_spec::add_clause(s, self.side.get(j).as_slice());
+        } else {
+            cadical_spec::add_clause(s, self.input.get(j).as_slice());
+        }
         self.base = Ghost(base.push(cl));
         proof {
             lemma_reorder_base_push(self.sig0@, self.inputs@, self.sig@, self.lits@, base, queued, cl);
             assert(self.db() =~= base.push(cl) + queued);
         }
-    }
-
-    /// An input clause: a Tseitin definition (valid) or the top-level unit of an asserted
-    /// formula (entailed), `cdcl.rs`.
-    pub fn add_input_clause(&mut self, s: &mut CaDiCal, cache: &CNFCache, c: &[i32])
-        requires
-            old(self).inv(),
-            old(self).tracks(cache),
-            added(*old(s)) == old(self).base(),
-        ensures
-            final(self).inv(),
-            final(self).same_top(*old(self)),
-            final(self).tracks(cache),
-            added(*final(s)) == final(self).base(),
-    {
-        self.sync(cache);
-        proof {
-            // ADMIT (A1): Tseitin definitions are valid and the top units are entailed (P2.1, P2.2).
-            assume(entailed_clause(self.sig@, self.inputs@, self.lits@, clause_of(c@)));
-        }
-        self.add_entailed(s, cache, c);
-    }
-
-    /// An input side constraint (`preprocess::check_for_function_bool`: `ite`, `abs`,
-    /// Boolean terms under functions, datatype axioms), `cdcl.rs`.
-    pub fn add_side_clause(&mut self, s: &mut CaDiCal, cache: &CNFCache, c: &[i32])
-        requires
-            old(self).inv(),
-            old(self).tracks(cache),
-            added(*old(s)) == old(self).base(),
-        ensures
-            final(self).inv(),
-            final(self).same_top(*old(self)),
-            final(self).tracks(cache),
-            added(*final(s)) == final(self).base(),
-    {
-        self.sync(cache);
-        proof {
-            // ADMIT (A2): the side constraints are valid (P2.3, P6.1).
-            assume(valid_clause(self.sig@, self.lits@, clause_of(c@)));
-            lemma_valid_entailed(self.sig@, self.inputs@, self.lits@, clause_of(c@));
-        }
-        self.add_entailed(s, cache, c);
     }
 
     // ---------------------------------------------------------------------------------
@@ -340,7 +582,7 @@ impl Glue {
             final(self).base() == old(self).base(),
     {
         proof {
-            // ADMIT (A3): theory lemmas are valid (P4, P5, P6).
+            // ADMIT (A3): theory lemmas are valid.
             assume(valid_clause(self.sig@, cache.lits(), clause_of(c@)));
         }
         self.push_valid(cache, c);
@@ -359,7 +601,7 @@ impl Glue {
             final(self).base() == old(self).base(),
     {
         proof {
-            // ADMIT (A4): instance clauses are valid (P3.1, P3.2).
+            // ADMIT (A4): instance clauses are valid.
             assume(valid_clause(self.sig@, cache.lits(), clause_of(c@)));
         }
         self.push_valid(cache, c);
@@ -367,7 +609,7 @@ impl Glue {
 
     /// A clause of a Skolemization (`quantifiers/skolem.rs`). Skolem clauses are not valid;
     /// they keep the database sound once the signature is extended by the Skolem constants
-    /// (`lemma_add_skolem`, P3.3). Until then the step itself is admitted.
+    /// (`lemma_add_skolem`). Until then the step itself is admitted.
     pub fn push_skolem(&mut self, cache: &CNFCache, c: Vec<i32>)
         requires
             old(self).inv(),
@@ -380,7 +622,7 @@ impl Glue {
     {
         self.sync(cache);
         proof {
-            // ADMIT (A5): the Skolemization step keeps the database sound (P3.3, P3.4).
+            // ADMIT (A5): the Skolemization step keeps the database sound.
             assume(clause_mapped(self.lits@, clause_of(c@)));
             assume(db_sound(self.sig0@, self.inputs@, self.sig@, self.lits@, self.db().push(clause_of(c@))));
         }
@@ -425,7 +667,7 @@ impl Glue {
     // ---------------------------------------------------------------------------------
 
     /// Whether CaDiCaL's last `solve()` returned `UNSATISFIABLE`. If so, the input is
-    /// unsatisfiable: this postcondition is the phase-1 theorem.
+    /// unsatisfiable: this postcondition is the top-level `unsat` theorem.
     ///
     /// `s` must be the solver this `Glue` was built for and is connected to, so that
     /// `added(s) == base()` (`solve()` keeps `added`, T-C1) and `self`'s queue is the one

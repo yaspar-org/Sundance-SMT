@@ -25,7 +25,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
-use yaspar_ir::ast::{FunctionMeta, Sig, SortDef, Str, Term};
+use yaspar_ir::ast::{FunctionMeta, Sig, SortDef, Str};
 
 struct DeadlineTerminator {
     deadline: Instant,
@@ -53,18 +53,17 @@ enum Backend {
 
 /// Main CDCL decision loop
 ///
-/// `assertions` are the input assertions after let-elimination and `define-fun` inlining. With
-/// the CaDiCaL backend, an `UNSATISFIABLE` result is produced only by the verified exit
-/// `Glue::unsat`, whose postcondition is that `assertions` are unsatisfiable
-/// (`VERIFICATION_PLAN.md`, P1.8).
+/// `glue` is the verified glue built by `main` (`Glue::new`) over the input assertions (after
+/// let-elimination and `define-fun` inlining). It holds the input CNF and the side constraints.
+/// With the CaDiCaL backend, an `UNSATISFIABLE` result is produced only by the verified exit
+/// `Glue::unsat`, whose postcondition is that the assertions are unsatisfiable
+/// (`VERIFICATION_PLAN.md`).
 ///
 /// todo: reduce the number of arguments
 #[allow(clippy::too_many_arguments)]
 pub fn cdcl_decision_procedure(
     solver_state: &mut SolverState,
-    assertions: &[Term],
-    clauses: Vec<Vec<i32>>,
-    boolean_dt_constraints: Vec<Vec<i32>>,
+    glue: Glue,
     proof_file: Option<PathBuf>,
     partial_proof_file: Option<PathBuf>,
     trail_file: Option<PathBuf>,
@@ -159,9 +158,6 @@ pub fn cdcl_decision_procedure(
         .incremental_arithmetic(incremental_backend.is_some());
     let arith_translator = incremental_backend.map(ArithTranslator::new);
 
-    // The verified entry point (P1.8): the clause queue and the ghost state of the proof.
-    let glue = Glue::new(&solver_state.context, &solver_state.cnf_cache, assertions);
-
     let mut propagator = CustomExternalPropagator {
         decision_level: 0,
         solver_state,
@@ -202,31 +198,34 @@ pub fn cdcl_decision_procedure(
     // solver.connect_fixed_listener(&mut propagator);
 
     debug_println!(2, 0, "CDCL: Starting CDCL solver");
-    debug_println!(1, 1, "Adding {} clauses to solver", clauses.len());
+    debug_println!(
+        1,
+        1,
+        "Adding {} clauses to solver",
+        propagator.glue.buffered_len(false)
+    );
 
-    // Add all clauses to the solver
-    for (i, clause) in clauses.iter().enumerate() {
-        debug_println!(11, 2, "Adding clause #{}: {:?}", i + 1, clause);
-        add_clause_to_proof_and_solver(
-            clause,
-            &mut solver,
-            &mut propagator.glue,
-            &propagator.solver_state.cnf_cache,
-            &proof_tracer,
-            None,
-        );
-    }
-
-    // added as theory lemmas so that they appear as such in the proof
-    for clause in &boolean_dt_constraints {
-        add_clause_to_proof_and_solver(
-            clause,
-            &mut solver,
-            &mut propagator.glue,
-            &propagator.solver_state.cnf_cache,
-            &proof_tracer,
-            Some(Theory::Datatypes),
-        );
+    // Add all clauses to the solver: the input CNF, then the side constraints (added as theory
+    // lemmas so that they appear as such in the proof)
+    for (side, theory) in [(false, None), (true, Some(Theory::Datatypes))] {
+        for j in 0..propagator.glue.buffered_len(side) {
+            debug_println!(
+                11,
+                2,
+                "Adding clause #{}: {:?}",
+                j + 1,
+                propagator.glue.buffered(side, j)
+            );
+            add_clause_to_proof_and_solver(
+                &mut solver,
+                &mut propagator.glue,
+                &propagator.solver_state.cnf_cache,
+                &proof_tracer,
+                side,
+                j,
+                theory,
+            );
+        }
     }
 
     // Observe all known CNF variables at startup
@@ -234,8 +233,8 @@ pub fn cdcl_decision_procedure(
 
     debug_println!(2, 1, "All clauses added, starting solver");
 
-    for clause in &boolean_dt_constraints {
-        match clause.len() {
+    for j in 0..propagator.glue.buffered_len(true) {
+        match propagator.glue.buffered(true, j).len() {
             0 | 1 => {}
             2 => propagator.stats.binary_clauses += 1,
             _ => propagator.stats.clauses += 1,
@@ -366,17 +365,20 @@ fn write_partial_proof(path: &std::path::Path, result: Status, proof_tracer: &SM
     }
 }
 
-/// Records a clause before the SAT solver can synchronously simplify or delete it.
-/// A missing `theory` denotes an original CNF clause; `Some` a side constraint.
+/// Records buffered clause `j` (`side`: side constraint `j`, else input clause `j`) before the
+/// SAT solver can synchronously simplify or delete it, then adds it. A missing `theory` denotes an
+/// original CNF clause; `Some` a side constraint.
 fn add_clause_to_proof_and_solver(
-    clause: &[i32],
     solver: &mut Backend,
     glue: &mut Glue,
     cache: &CNFCache,
     proof_tracer: &RefCell<SMTProofTracer>,
+    side: bool,
+    j: usize,
     theory: Option<Theory>,
 ) {
     {
+        let clause = glue.buffered(side, j);
         let mut proof_tracer = proof_tracer.borrow_mut();
         if let Some(theory) = theory {
             proof_tracer.add_theory_clause(clause, theory);
@@ -388,14 +390,11 @@ fn add_clause_to_proof_and_solver(
 
     match solver {
         // TODO `clause1()`, `clause2()`, etc. might be more efficient
-        Backend::Cadical(cadical) if theory.is_none() => {
-            glue.add_input_clause(cadical, cache, clause)
-        }
-        Backend::Cadical(cadical) => glue.add_side_clause(cadical, cache, clause),
+        Backend::Cadical(cadical) => glue.add_buffered(cadical, cache, side, j),
         #[cfg(feature = "minisat")]
         Backend::Minisat(minisat) => {
-            let _ = (glue, cache);
-            minisat.add_clause(clause)
+            let _ = cache;
+            minisat.add_clause(glue.buffered(side, j))
         }
     }
 }

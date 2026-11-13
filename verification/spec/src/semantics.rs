@@ -374,7 +374,7 @@ pub open spec fn wf_sig(sig: Sig) -> bool {
     &&& forall|d: Sym, c: int, j: int| #![trigger sig.dt.dts[d][c].fields[j]]
         sig.dt.dts.contains_key(d) && 0 <= c < sig.dt.dts[d].len() && 0 <= j
             < sig.dt.dts[d][c].fields.len() ==> wf_sort(sig, sig.dt.dts[d][c].fields[j])
-    // Datatypes are well-founded, hence inhabited (P0.4).
+    // Datatypes are well-founded, hence inhabited.
     &&& exists|rank: spec_fn(Sym) -> nat| #[trigger] dt_well_founded(sig.dt, rank)
 }
 

@@ -198,9 +198,9 @@ impl<'a> CustomExternalPropagator<'a> {
             if let Some(&uid) = self.solver_state.cnf_cache.reverse(var).as_ref() {
                 // Only observe vars whose term has an egraph node: `process_assignment`
                 // maps every observed assignment into the egraph. A term can sit in
-                // `terms_list` without one, e.g. a ground quantifier body stored as
+                // the terms list without one, e.g. a ground quantifier body stored as
                 // `Uninitialized` that an instantiation returns unchanged.
-                if self.solver_state.id_map.get_by_left(&uid).is_none() {
+                if self.solver_state.egraph_id(uid).is_none() {
                     continue;
                 }
                 self.add_observed_variable(var);

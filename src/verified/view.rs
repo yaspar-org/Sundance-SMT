@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The semantic view of yaspar-ir terms (P1.3). **Not trusted**: these are ordinary,
+//! The semantic view of yaspar-ir terms. **Not trusted**: these are ordinary,
 //! reviewable spec definitions over the trusted `repr_of` (`yaspar_spec.rs`).
 //!
 //! `view(sig, t)` maps a hash-consed yaspar `Term` to a `sundance_spec::syntax::Term`.
@@ -17,11 +17,12 @@
 //!   assumed to satisfy it (T-F1).
 
 use crate::verified::yaspar_spec::*;
-use sundance_spec::semantics::wf_sig;
+use sundance_spec::semantics::{Interp, holds, wf_interp, wf_sig};
 use sundance_spec::skolem::inputs_wf;
 use sundance_spec::syntax::Sort as SSort;
 use sundance_spec::syntax::Term as STerm;
 use sundance_spec::syntax::{ArithOp, IndexV, Sig, Sym};
+use sundance_spec::typing::{sort_of, wf_formula};
 use vstd::prelude::*;
 use yaspar_ir::ast::Sort as YSort;
 use yaspar_ir::ast::alg;
@@ -259,7 +260,7 @@ pub open spec fn frag_seq(ts: Seq<Term>, n: int, d: nat) -> bool
 /// Every symbol `sig` declares is named by an interned string (any indices). With the
 /// `fresh_var` spec (T-Y9), a fresh Skolem name is therefore not in
 /// `sig.funs.dom() + sig.dt.funs.dom()`, which is the `S` of `sig_syms_in` / `fresh_for`
-/// (P0.6).
+///.
 pub open spec fn names_interned(sig: Sig, strs: Set<Seq<char>>) -> bool {
     &&& forall|f: Sym| #[trigger]
         sig.funs.contains_key(f) ==> f is Id && strs.contains(f->Id_0)
@@ -272,9 +273,9 @@ pub open spec fn view_all(sig: Sig, fs: Seq<Term>) -> Seq<STerm> {
     fs.map_values(|t: Term| view(sig, t))
 }
 
-/// **The trusted input precondition** of the verified entry point (P1.8). It packages
+/// **The trusted input precondition** of the verified entry point. It packages
 /// T-F1 (fragment), T-Y6 (`wf_sig` of the declared signature), T-Y7 (well-sorted
-/// assertions), and the base case of the P0.6 freshness invariant. `main` (unverified)
+/// assertions), and the base case of the Skolem freshness invariant. `main` (unverified)
 /// establishes it by parsing, typechecking, `theory_check`, `let_elim` and `gsubst_all`.
 /// Stating it as a `requires` (rather than an axiom) keeps the Verus logic consistent: only
 /// the unverified caller is trusted to satisfy it.
@@ -284,6 +285,34 @@ pub open spec fn input_ok(ctx: Context, fs: Seq<Term>) -> bool {
     &&& forall|i: int| 0 <= i < fs.len() ==> in_fragment(#[trigger] fs[i])
     &&& inputs_wf(sig, view_all(sig, fs))
     &&& names_interned(sig, interned(ctx))
+}
+
+// ---------------------------------------------------------------------------
+// The NNF relation
+// ---------------------------------------------------------------------------
+
+/// `t` is a closed, well-sorted formula of `sig` in the fragment.
+pub open spec fn fwf(sig: Sig, t: Term) -> bool {
+    in_fragment(t) && wf_formula(sig, view(sig, t))
+}
+
+/// `t` is a closed, well-sorted term of `sig` in the fragment (of any sort).
+pub open spec fn closed_term(sig: Sig, t: Term) -> bool {
+    in_fragment(t) && sort_of(sig, Map::empty(), view(sig, t)) is Some
+}
+
+/// In every well-formed interpretation of `sig`, `psi` has the truth value of `phi` (if `pol`)
+/// or of its negation (if `!pol`).
+pub open spec fn equiv_pol(sig: Sig, phi: STerm, psi: STerm, pol: bool) -> bool {
+    forall|I: Interp| #![trigger holds(sig.dt, I, psi)]
+        wf_interp(sig, I) ==> (holds(sig.dt, I, psi) == (holds(sig.dt, I, phi) == pol))
+}
+
+/// `r` is a correct NNF of `t` with polarity `pol` (`r` means `t` if `pol`, `(not t)` otherwise),
+/// for terms in the verified fragment. This is the invariant of the NNF cache and the
+/// postcondition of the verified NNF.
+pub open spec fn nnf_rel(sig: Sig, t: Term, r: Term, pol: bool) -> bool {
+    fwf(sig, t) ==> fwf(sig, r) && equiv_pol(sig, view(sig, t), view(sig, r), pol)
 }
 
 /// `view` unfolds one step: every child of a term has a smaller depth, so the guards in
@@ -330,7 +359,7 @@ pub proof fn lemma_view_and(sig: Sig, r: Term, ts: Vec<Term>)
     assert(view_seq(sig, ts@, ts@.len() as int, depth(r)) =~= view_all(sig, ts@));
 }
 
-/// The view of an allocated `(= a b)` (used by `make_eq`, P1.6).
+/// The view of an allocated `(= a b)` (used by `make_eq`).
 pub proof fn lemma_view_eq(sig: Sig, r: Term, a: Term, b: Term)
     requires
         repr_of(r) == ATerm::Eq(a, b),
@@ -342,7 +371,7 @@ pub proof fn lemma_view_eq(sig: Sig, r: Term, a: Term, b: Term)
     lemma_view_child(sig, r, 1);
 }
 
-/// P0.6 bridge: a name that is not interned is fresh for the declared signature, so a
+/// Skolem freshness bridge: a name that is not interned is fresh for the declared signature, so a
 /// `fresh_var` result (T-Y9) can serve as a Skolem symbol in `lemma_skolem_sig`, with
 /// `S = sig.funs.dom() + sig.dt.funs.dom()`.
 pub proof fn lemma_fresh_name(sig: Sig, strs: Set<Seq<char>>, c: Seq<char>)

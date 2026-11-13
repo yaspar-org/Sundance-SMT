@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! What a SAT literal stands for (P1.6).
+//! What a SAT literal stands for.
 //!
 //! The ghost literal map `lits` only grows (`lits_extend`), but Sundance's `CNFCache` is not
 //! append-only. Two examples: `preprocess.rs` re-points a literal from the NNF of a term to
@@ -200,6 +200,80 @@ pub proof fn lemma_denotes_const_eq_true(sig: Sig, lits: LitMap, l: Lit, b: bool
         assert(eval(sig.dt, I, Map::empty(), Term::BoolLit(b)) == Value::Bool(b));
         assert(eval(sig.dt, I, Map::empty(), Term::BoolLit(true)) == Value::Bool(true));
         assert(eval(sig.dt, I, Map::empty(), e) == Value::Bool(Value::Bool(b) == Value::Bool(true)));
+    }
+}
+
+/// A well-sorted equation with a Boolean constant on one side has a Boolean other side.
+pub proof fn lemma_eq_bool_side(sig: Sig, y: Term, b: bool)
+    requires
+        wf_formula(sig, Term::Eq(Box::new(Term::BoolLit(b)), Box::new(y))) || wf_formula(
+            sig,
+            Term::Eq(Box::new(y), Box::new(Term::BoolLit(b))),
+        ),
+    ensures
+        wf_formula(sig, y),
+{
+    assert(sort_of(sig, Map::empty(), Term::BoolLit(b)) == Some(Sort::Bool));
+}
+
+/// `make_eq` with a Boolean constant `b` on either side: the literal of `y` (for `b` true) or its
+/// negation (for `b` false) stands for `(= b y)` and for `(= y b)`.
+pub proof fn lemma_denotes_eq_bool(sig: Sig, lits: LitMap, l: Lit, y: Term, b: bool)
+    requires
+        lit_denotes(sig, lits, l, y),
+        wf_formula(sig, Term::Eq(Box::new(Term::BoolLit(b)), Box::new(y))) || wf_formula(
+            sig,
+            Term::Eq(Box::new(y), Box::new(Term::BoolLit(b))),
+        ),
+    ensures
+        lit_denotes(
+            sig,
+            lits,
+            if b { l } else { -l },
+            Term::Eq(Box::new(Term::BoolLit(b)), Box::new(y)),
+        ),
+        lit_denotes(
+            sig,
+            lits,
+            if b { l } else { -l },
+            Term::Eq(Box::new(y), Box::new(Term::BoolLit(b))),
+        ),
+{
+    lemma_eq_bool_side(sig, y, b);
+    let l2 = if b { l } else { -l };
+    if b {
+        lemma_denotes_eq_true(sig, lits, l, y);
+    } else {
+        lemma_denotes_eq_false(sig, lits, l, y);
+    }
+    lemma_denotes_eq_symm(sig, lits, l2, y, Term::BoolLit(b));
+}
+
+/// `make_eq` of the two Boolean constants: a literal standing for `b1 == b2` stands for
+/// `(= b1 b2)`.
+pub proof fn lemma_denotes_const_eq(sig: Sig, lits: LitMap, l: Lit, b1: bool, b2: bool)
+    requires
+        lit_denotes(sig, lits, l, Term::BoolLit(b1 == b2)),
+    ensures
+        lit_denotes(
+            sig,
+            lits,
+            l,
+            Term::Eq(Box::new(Term::BoolLit(b1)), Box::new(Term::BoolLit(b2))),
+        ),
+{
+    let c = Term::BoolLit(b1 == b2);
+    let e = Term::Eq(Box::new(Term::BoolLit(b1)), Box::new(Term::BoolLit(b2)));
+    assert forall|I: Interp| #![trigger induced(sig.dt, I, lits), holds(sig.dt, I, e)]
+        wf_interp(sig, I) implies (lit_true(induced(sig.dt, I, lits), l) == holds(
+        sig.dt,
+        I,
+        e,
+    )) by {
+        assert(lit_true(induced(sig.dt, I, lits), l) == holds(sig.dt, I, c));
+        assert(eval(sig.dt, I, Map::empty(), Term::BoolLit(b1)) == Value::Bool(b1));
+        assert(eval(sig.dt, I, Map::empty(), Term::BoolLit(b2)) == Value::Bool(b2));
+        assert(eval(sig.dt, I, Map::empty(), c) == Value::Bool(b1 == b2));
     }
 }
 

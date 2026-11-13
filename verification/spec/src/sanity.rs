@@ -143,7 +143,7 @@ pub open spec fn list_sig() -> Sig {
 }
 
 /// A recursive datatype satisfies `wf_sig`, so the well-foundedness condition
-/// (P0.4) does not make `wf_sig` vacuous.
+/// does not make `wf_sig` vacuous.
 pub proof fn sanity_list_wf_sig()
     ensures
         wf_sig(list_sig()),

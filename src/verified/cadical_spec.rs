@@ -1,9 +1,9 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The CaDiCaL trust layer (P1.4).
+//! The CaDiCaL trust layer.
 //!
-//! Everything here is **trusted** (T-C1 in `VERIFICATION_PLAN.md` §2.1). CaDiCaL receives
+//! Everything here is **trusted** (T-C1 in `VERIFICATION_PLAN.md`). CaDiCaL receives
 //! clauses in two ways:
 //! * directly, through `clause6` before `solve()` (the input CNF and the datatype side
 //!   constraints). The ghost `added(s)` records them;
@@ -78,7 +78,7 @@ pub fn solve(s: &mut CaDiCal) -> (r: Status)
 ///
 /// The caller must pass the queue of the propagator connected to `s`. Sundance connects
 /// exactly one propagator per CaDiCaL instance, and only `cdcl_decision_procedure` calls
-/// this (P1.8).
+/// this.
 #[verifier::external_body]
 #[inline(always)]
 pub fn unsat_certificate(s: &CaDiCal, q: &ClauseQueue) -> (r: bool)
@@ -89,7 +89,7 @@ pub fn unsat_certificate(s: &CaDiCal, q: &ClauseQueue) -> (r: bool)
     s.status() == Status::UNSATISFIABLE
 }
 
-/// What the trust layer gives the top level (used in P1.8, verified): an `UNSATISFIABLE`
+/// What the trust layer gives the top level (verified, used by `Glue::unsat`): an `UNSATISFIABLE`
 /// answer makes the clauses Sundance added or queued propositionally unsatisfiable. The ghost
 /// database then follows by weakening (`lemma_prop_unsat_weaken`), since it includes them.
 #[inline(always)]

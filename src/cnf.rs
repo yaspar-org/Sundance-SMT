@@ -2,10 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use sat_interface::{Clause, Formula};
-use yaspar_ir::ast::alg::CheckIdentifier;
-use yaspar_ir::ast::{
-    AConstant, ATerm, Context, FetchSort, IdentifierKind, ObjectAllocatorExt, Term, TermAllocator,
-};
+use yaspar_ir::ast::{ATerm, Context, Term};
 use yaspar_ir::traits::Repr;
 
 /// Extended CNF conversion trait that provides our own implementations
@@ -18,6 +15,7 @@ pub trait CNFConversion<Env> {
     fn nnf(&self, env: &mut Env) -> Self;
 }
 
+use crate::verified::clause_buf::ClauseBuf;
 /// Cache structure for CNF and NNF transformations (verified, `src/verified/cnf_cache.rs`).
 pub use crate::verified::cnf_cache::CNFCache;
 
@@ -27,11 +25,6 @@ pub(crate) struct CNFEnv<'a> {
 }
 
 impl CNFEnv<'_> {
-    /// A fresh variable standing for `t`.
-    fn new_var(&mut self, t: &Term) -> i32 {
-        self.cache.new_var(t)
-    }
-
     /// If the term has not yet received a literal in the `CNFCache`,
     /// allocates a fresh variable for it and stores it in the cache.
     /// The fresh variable is always positive, even if the term itself has a leading `Not`.
@@ -43,296 +36,51 @@ impl CNFEnv<'_> {
     }
 }
 
-/// Helper trait for internal CNF conversion implementations
-trait CNFConversionHelper<Env> {
-    fn nnf_impl(&self, env: &mut Env, polarity: bool) -> Self;
-    fn cnf_nnf_tseitin(&self, env: &mut Env, formula: &mut Formula) -> i32;
-}
-
-impl CNFConversionHelper<CNFEnv<'_>> for Term {
-    fn nnf_impl(&self, env: &mut CNFEnv, polarity: bool) -> Self {
-        // Index in the cache array
-        let idx = if polarity { 1 } else { 0 };
-
-        // Cache lookup; return early if cache is hit
-        if let Some(r) = &env
-            .cache
-            .nnf_cache
-            .entry(self.uid())
-            .or_insert_with(|| [None, None])[idx]
-        {
-            return r.clone();
-        }
-
-        let r = match self.repr() {
-            ATerm::Annotated(t, _) => t.nnf_impl(env, polarity), // omit attributes
-            ATerm::Eq(a, b) => {
-                // Check if it's comparing two booleans
-                let bs = env.context.bool_sort();
-                let sa = a.get_sort(env.context);
-                if sa != bs {
-                    // If not, then we regard a = b as an atom
-                    if polarity {
-                        self.clone()
-                    } else {
-                        env.context.not(self.clone())
-                    }
-                } else {
-                    // If so, then we convert a = b to a <=> b
-                    let not_a = env.context.not(a.clone());
-                    let not_b = env.context.not(b.clone());
-                    // let a_i_b = env.context.flat_or(vec![not_a, b.clone()]);
-                    // let b_i_a = env.context.flat_or(vec![not_b, a.clone()]);
-                    // let eqf = env.context.flat_and(vec![a_i_b, b_i_a]);
-                    let a_i_b = env.context.or(vec![not_a, b.clone()]);
-                    let b_i_a = env.context.or(vec![not_b, a.clone()]);
-                    let eqf = env.context.and(vec![a_i_b, b_i_a]);
-                    eqf.nnf_impl(env, polarity)
-                }
-            }
-            ATerm::Distinct(ts) => {
-                let bs = env.context.bool_sort();
-                let s = ts[0].get_sort(env.context);
-                // Check if ts are booleans
-                if bs != s {
-                    // If not, then this term is considered atomic
-                    if polarity {
-                        self.clone()
-                    } else {
-                        env.context.not(self.clone())
-                    }
-                } else {
-                    // Otherwise, we translate it into a boolean formula
-                    match ts.len() {
-                        // 1 => ts[0].sundance_nnf_impl(env, polarity),
-                        2 => {
-                            // If there are two terms, then these two must be unequal
-                            let eq = env.context.eq(ts[0].clone(), ts[1].clone());
-                            let eqf = env.context.not(eq);
-                            eqf.nnf_impl(env, polarity)
-                        }
-                        _ => env.context.get_false().nnf_impl(env, polarity), // more than two distinct booleans are not possible
-                    }
-                }
-            }
-            ATerm::Constant(AConstant::Bool(b), _) => {
-                if polarity {
-                    self.clone()
-                } else {
-                    env.context.bool(!*b)
-                }
-            }
-            ATerm::And(ts) => {
-                match ts.len() {
-                    0 => env.context.get_true().nnf_impl(env, polarity),
-                    // 1 => ts[0].sundance_nnf_impl(env, polarity),
-                    _ => {
-                        let nts = ts
-                            .iter()
-                            .map(|t| t.nnf_impl(env, polarity))
-                            .collect::<Vec<_>>();
-                        if polarity {
-                            // env.context.flat_and(nts)
-                            env.context.and(nts)
-                        } else {
-                            // notice that `(not (and a b))` is `(or (not a) (not b))`
-                            env.context.or(nts)
-                        }
-                    }
-                }
-            }
-            ATerm::Or(ts) => {
-                match ts.len() {
-                    0 => env.context.get_false().nnf_impl(env, polarity),
-                    // 1 => ts[0].sundance_nnf_impl(env, polarity),
-                    _ => {
-                        let nts = ts
-                            .iter()
-                            .map(|t| t.nnf_impl(env, polarity))
-                            .collect::<Vec<_>>();
-                        if polarity {
-                            // env.context.flat_or(nts)
-                            env.context.or(nts)
-                        } else {
-                            // notice that `(not (or a b))` is `(and (not a) (not b))`
-                            // env.context.flat_and(nts)
-                            env.context.and(nts)
-                        }
-                    }
-                }
-            }
-            ATerm::Implies(ts, b) => {
-                // notice `(=> a1 a2 ... an b)` is `(or (not a1) ... (not an) b)`
-                let mut nts: Vec<_> = ts.iter().map(|t| t.nnf_impl(env, !polarity)).collect();
-                let nb = b.nnf_impl(env, polarity);
-                nts.push(nb);
-                if polarity {
-                    // env.context.flat_or(nts)
-                    env.context.or(nts)
-                } else {
-                    // env.context.flat_and(nts)
-                    env.context.and(nts)
-                }
-            }
-            ATerm::Not(t) => t.nnf_impl(env, !polarity),
-            ATerm::Ite(b, t, e) => {
-                // notice `(ite b t e)` is `(or (and b t) (and (not b) e))`
-                let not_b = env.context.not(b.clone());
-                // let bt = env.context.flat_and(vec![b.clone(), t.clone()]);
-                // let not_b_e = env.context.flat_and(vec![not_b, e.clone()]);
-                // let eqf = env.context.flat_or(vec![bt, not_b_e]);
-                let bt = env.context.and(vec![b.clone(), t.clone()]);
-                let not_b_e = env.context.and(vec![not_b, e.clone()]);
-                let eqf = env.context.or(vec![bt, not_b_e]);
-                eqf.nnf_impl(env, polarity)
-            }
-            ATerm::Xor(ts) => {
-                // `(xor a b)` is `(= (not a) b)`. Do a left-fold over the terms,
-                // so that e.g. `(xor a1 a2 a3)` becomes `(= (not (= (not a1) a2)) a3)`
-                let mut acc = ts[0].clone();
-                for t in &ts[1..] {
-                    let not_acc = env.context.not(acc.clone());
-                    acc = env.context.eq(not_acc, t.clone());
-                }
-                acc.nnf_impl(env, polarity)
-            }
-            ATerm::App(f, args, _)
-                if args.len() > 2
-                    && matches!(
-                        f.get_kind(),
-                        Some(
-                            IdentifierKind::Lt
-                                | IdentifierKind::Le
-                                | IdentifierKind::Gt
-                                | IdentifierKind::Ge
-                        )
-                    ) =>
-            {
-                let bool_sort = env.context.bool_sort();
-                let conjuncts = args
-                    .windows(2)
-                    .map(|c| {
-                        env.context
-                            .app(f.clone(), c.to_vec(), Some(bool_sort.clone()))
-                    })
-                    .collect();
-                env.context.and(conjuncts).nnf_impl(env, polarity)
-            }
-            _ => {
-                // all other cases are regarded as atoms
-                if polarity {
-                    self.clone()
-                } else {
-                    env.context.not(self.clone())
-                }
-            }
-        };
-
-        // Cache the result
-        env.cache.nnf_cache.get_mut(&self.uid()).unwrap()[idx] = Some(r.clone());
-        if polarity {
-            // if polarity is positive, then we know nnf is idempotent
-            let arr = env.cache.nnf_cache.entry(r.uid()).or_insert([None, None]);
-            arr[1] = Some(r.clone());
-        }
-        r
-    }
-
-    /// Implements Tseitin transformation (bidirectional encoding)
-    fn cnf_nnf_tseitin(&self, env: &mut CNFEnv, formula: &mut Formula) -> i32 {
-        // Cache lookup
-        if let Some(i) = env.cache.lookup(self) {
-            return i;
-        }
-
-        let v = match self.repr() {
-            ATerm::Constant(AConstant::Bool(b), _) => {
-                let v = env.new_var(self);
-                if !*b {
-                    // the CNF of false is the negation of the false literal
-                    formula.add(Clause::single(-v));
-                }
-                v
-            }
-            ATerm::And(ts) => match ts.len() {
-                0 => env.context.get_true().cnf_nnf_tseitin(env, formula),
-                // 1 => ts[0].sundance_cnf_nnf_tseitin(env, formula),
-                _ => {
-                    let nv = env.new_var(self);
-                    let vs: Vec<_> = ts.iter().map(|t| t.cnf_nnf_tseitin(env, formula)).collect();
-                    // Forward direction: x -> (a1 ∧ a2 ∧ ... ∧ an)
-                    for v in vs.clone() {
-                        formula.add(Clause::new(vec![v, -nv]))
-                    }
-                    // Backward direction: (a1 ∧ a2 ∧ ... ∧ an) -> x
-                    let mut nvs: Vec<_> = vs.iter().map(|l| -l).collect();
-                    nvs.push(nv);
-                    formula.add(Clause::new(nvs));
-                    nv
-                }
-            },
-            ATerm::Or(ts) => match ts.len() {
-                0 => env.context.get_false().cnf_nnf_tseitin(env, formula),
-                // 1 => ts[0].sundance_cnf_nnf_tseitin(env, formula),
-                _ => {
-                    let nv = env.new_var(self);
-                    let vs: Vec<_> = ts.iter().map(|t| t.cnf_nnf_tseitin(env, formula)).collect();
-                    // Forward direction: x -> (a1 ∨ a2 ∨ ... ∨ an)
-                    let mut forward_clause = vs.clone();
-                    forward_clause.push(-nv);
-                    formula.add(Clause::new(forward_clause));
-                    // Backward direction: (a1 ∨ a2 ∨ ... ∨ an) -> x
-                    for v in vs {
-                        formula.add(Clause::new(vec![-v, nv]))
-                    }
-                    nv
-                }
-            },
-            ATerm::Not(t) => -t.cnf_nnf_tseitin(env, formula),
-            _ => env.new_var(self),
-        };
-
-        env.cache.insert(self, v);
-        v
-    }
+/// The verified Tseitin encoding of `t` (`src/verified/tseitin.rs`): its definitional
+/// clauses, then the top-level unit clause asserting it.
+fn tseitin_formula(t: &Term, env: &mut CNFEnv) -> Formula {
+    let mut buf = ClauseBuf::new(env.cache);
+    let v = crate::verified::tseitin::tseitin(env.context, env.cache, t, &mut buf);
+    let mut formula = Formula::new(buf.into_vec().into_iter().map(Clause::new).collect());
+    formula.add(Clause::single(v));
+    formula
 }
 
 impl CNFConversion<CNFEnv<'_>> for Term {
     fn cnf_tseitin(&self, env: &mut CNFEnv) -> Formula {
         // CNF conversion using Tseitin transformation
         let nnf = self.nnf(env);
-        let mut formula = Formula::empty();
-        let v = nnf.cnf_nnf_tseitin(env, &mut formula);
-        formula.add(Clause::single(v));
-        formula
+        tseitin_formula(&nnf, env)
     }
 
+    /// The verified NNF (`src/verified/nnf.rs`).
     fn nnf(&self, env: &mut CNFEnv) -> Self {
-        self.nnf_impl(env, true)
+        crate::verified::nnf::nnf(env.context, env.cache, self, true)
     }
 }
 
-impl<Env> CNFConversion<Env> for Vec<Term>
-where
-    Term: CNFConversionHelper<Env>,
-{
-    fn cnf_tseitin(&self, env: &mut Env) -> Formula {
+impl CNFConversion<CNFEnv<'_>> for Vec<Term> {
+    fn cnf_tseitin(&self, env: &mut CNFEnv) -> Formula {
         let mut formula = Formula::empty();
         let nnfs = self.nnf(env);
+        let mut buf = ClauseBuf::new(env.cache);
         let lits = nnfs
             .iter()
-            .map(|t| t.cnf_nnf_tseitin(env, &mut formula))
+            .map(|t| crate::verified::tseitin::tseitin(env.context, env.cache, t, &mut buf))
             .collect::<Vec<_>>();
+        for c in buf.into_vec() {
+            formula.add(Clause::new(c));
+        }
         for l in lits {
             formula.add(Clause::single(l));
         }
         formula
     }
 
-    fn nnf(&self, env: &mut Env) -> Self {
+    fn nnf(&self, env: &mut CNFEnv) -> Self {
         self.iter()
             .flat_map(|t| {
-                let t = t.nnf_impl(env, true);
+                let t = crate::verified::nnf::nnf(env.context, env.cache, t, true);
                 match t.repr() {
                     ATerm::And(ts) => ts.clone(),
                     _ => vec![t],
@@ -389,7 +137,7 @@ pub fn push_literal_if_not_tautology(clause: &mut Vec<i32>, literal: i32) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yaspar_ir::ast::Context;
+    use yaspar_ir::ast::{Context, ObjectAllocatorExt, TermAllocator};
 
     #[test]
     fn test_sundance_nnf_false() {

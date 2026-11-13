@@ -8,7 +8,7 @@
 //! replaced, and **every** bound variable is renamed to a fresh one by `rho`
 //! (yaspar's `SubstituterInner::setup_quantifier_scope` allocates a new
 //! `LocalId` per binder). These are definitions only. The substitution lemma,
-//! that `subst` meets `eval` when `rename_ok` holds, is P3.1.
+//! that `subst` meets `eval` when `rename_ok` holds, is still to be proved.
 
 use crate::syntax::*;
 use vstd::prelude::*;

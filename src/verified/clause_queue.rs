@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The queue of external clauses waiting for CaDiCaL (P1.4).
+//! The queue of external clauses waiting for CaDiCaL.
 //!
 //! Theory lemmas, quantifier instances and Skolem clauses are queued with [`ClauseQueue::push`].
 //! CaDiCaL pulls them through the external-propagator callbacks: `cb_has_external_clause` asks
@@ -84,7 +84,7 @@ impl ClauseQueue {
     }
 
     /// The queue invariant. It is maintained by every operation; the propagator's invariant
-    /// will include it (P1.6).
+    /// will include it.
     pub closed spec fn wf(&self) -> bool {
         &&& forall|i: int| #![trigger self.pending@[i]]
             0 <= i < self.pending@.len() ==> lits_ok(self.pending@[i]@) && self.queued@.contains(

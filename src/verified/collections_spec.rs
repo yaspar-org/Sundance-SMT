@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Specifications for the collections that verified code uses (P1.5).
+//! Specifications for the collections that verified code uses.
 //!
 //! * `DeterministicHashMap` / `DeterministicHashSet` (`BTreeMap` / `BTreeSet`): vstd's specs
 //!   (`vstd::std_specs::btree`) apply directly. They need `key_obeys_cmp_spec::<K>()`, which
@@ -9,10 +9,10 @@
 //! * `FastDeterministicHashMap` / `FastDeterministicHashSet` (std `HashMap` / `HashSet` with
 //!   `BuildHasherDefault<FxHasher>`): vstd's specs (`vstd::std_specs::hash`) are generic in the
 //!   hasher, but they apply only if `builds_valid_hashers::<S>()`. vstd states that only for
-//!   `RandomState`. **TRUSTED (T-L1)**: [`axiom_fx_builds_valid_hashers`] states it for FxHash.
+//!   `RandomState`. **TRUSTED (T-L1)**: `axiom_fx_builds_valid_hashers` states it for FxHash.
 //! * `bimap::BiHashMap<u64, u32, Fx, Fx>` (`SolverState::id_map`): no vstd spec exists.
 //!   **TRUSTED (T-L2)**: the opaque [`IdMap`] is viewed as an injective `Map<u64, u32>`
-//!   ([`id_map_view`]), and the wrappers below specify the operations Sundance calls.
+//!   (`id_map_view`), and the wrappers below specify the operations Sundance calls.
 //!
 //! The wrappers are `#[inline(always)]` one-liners, so they have no run-time cost.
 //!

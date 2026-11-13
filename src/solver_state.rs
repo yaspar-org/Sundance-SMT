@@ -14,7 +14,7 @@ use yaspar_ir::ast::ATerm::*;
 use yaspar_ir::ast::alg::CheckIdentifier;
 use yaspar_ir::ast::{
     Arena, Attribute, Context, FetchSort, HasArena, IdentifierKind, Local, Monomorphization, Repr,
-    Term, TermAllocator,
+    Term,
 };
 
 use crate::cnf::{CNFCache, CNFConversion, CNFEnv};
@@ -29,6 +29,8 @@ use crate::solver_types::{
 };
 
 use crate::utils::DeterministicHashMap;
+use crate::verified::term_lits;
+use crate::verified::term_table::TermTable;
 
 fn get_subterms(term: &Term) -> (String, Vec<&Term>) {
     match term.repr() {
@@ -98,29 +100,20 @@ pub struct SolverState {
     /// The core egraph (union-find, congruence closure, predecessors, backtracking).
     pub egraph: Egraph,
 
-    /// Solver UIDs for true and false constants
-    pub true_uid: u64,
-    pub false_uid: u64,
-
     /// Solver-level hash for tracking validity of recorded facts across backtracking.
     pub current_hash: u32,
     /// Maps decision level -> hash at which that level was entered.
     pub hash_at_level: Vec<u32>,
 
-    /// Bidirectional mapping between solver term UIDs and egraph term IDs.
-    /// FxHash, not bimap's default SipHash: this is probed on every
-    /// to_egraph_id / to_solver_uid (i.e. every make_eq and find), and the
-    /// SipHash version was among the top non-CaDiCaL costs on backtrack-heavy
-    /// runs. FxHash is deterministic, so run-to-run reproducibility is kept.
-    pub id_map: bimap::BiHashMap<
-        u64,
-        u32,
-        std::hash::BuildHasherDefault<rustc_hash::FxHasher>,
-        std::hash::BuildHasherDefault<rustc_hash::FxHasher>,
-    >,
-
-    /// Map from term UID to yaspar Term objects (solver-level, not in egraph)
-    pub terms_list: Vec<TermOption>,
+    /// Term uid -> term, term uid <-> egraph id, and the uids of `true` / `false` (verified,
+    /// `verified/term_table.rs`). The id map uses FxHash, not bimap's default SipHash: it is
+    /// probed on every to_egraph_id / to_solver_uid (i.e. every make_eq and find), and the
+    /// SipHash version was among the top non-CaDiCaL costs on backtrack-heavy runs. FxHash is
+    /// deterministic, so run-to-run reproducibility is kept.
+    ///
+    /// Private: the verified code relies on this field being assigned only in `new` (the
+    /// solver-state trust layer, `verified/solver_state_spec.rs`).
+    terms: TermTable,
 
     /// Cached assertions (equality, disequality, distinct, tester).
     pub assertions: Vec<Assertion>,
@@ -184,19 +177,22 @@ impl SolverState {
         eager_skolem: bool,
         infer_triggers: bool,
     ) -> Self {
-        let egraph = Egraph::new();
+        use crate::egraphs::repr::Op;
+        let mut context = context;
+        let mut egraph = Egraph::new();
+        // Register true and false in the egraph and the term table.
+        let true_egraph_id = egraph.register_constant(Op::Constant("true".to_string()));
+        let false_egraph_id = egraph.register_constant(Op::Constant("false".to_string()));
+        let terms = TermTable::new(&mut context, true_egraph_id, false_egraph_id);
         let datatype_info = DatatypeInfo::from_context(&context);
-        // Fixes the cache's ghost signatures to the declared signature (P1.8).
+        // Fixes the cache's ghost signatures to the declared signature.
         let cnf_cache = CNFCache::new_for(&context);
 
         SolverState {
             context,
-            true_uid: 0,
-            false_uid: 0,
             current_hash: 1,
             hash_at_level: vec![1, 1],
-            id_map: bimap::BiHashMap::default(),
-            terms_list: vec![TermOption::None],
+            terms,
             assertions: vec![],
             quantifiers: vec![],
             added_instantiations: HashMap::default(),
@@ -247,23 +243,14 @@ impl SolverState {
         self.cnf_cache.lookup_uid(num)
     }
 
+    /// The term `lit` stands for: its term, or `(not t)` for the term `t` of `-lit` (verified,
+    /// `term_lits::term_of_lit`).
     pub fn get_term_from_lit(&mut self, lit: i32) -> Term {
-        if let Some(num) = self.cnf_cache.reverse(lit).as_ref() {
-            self.get_term(*num)
-        } else {
-            let num = &self.cnf_cache.reverse(-lit).unwrap();
-            self.context.not(self.get_term(*num))
-        }
+        term_lits::term_of_lit(self, lit)
     }
 
     pub fn get_term_from_lit_safe(&mut self, lit: i32) -> Option<Term> {
-        if let Some(num) = self.cnf_cache.reverse(lit).as_ref() {
-            Some(self.get_term(*num))
-        } else if let Some(num) = self.cnf_cache.reverse(-lit).as_ref() {
-            Some(self.context.not(self.get_term(*num)))
-        } else {
-            None
-        }
+        term_lits::term_of_lit_opt(self, lit)
     }
 
     pub fn get_lit_from_term(&self, term: &Term) -> i32 {
@@ -284,98 +271,55 @@ impl SolverState {
         }
     }
 
-    /// Convert an equality between two egraph IDs to a SAT literal.
+    /// Convert an equality between two egraph IDs to a SAT literal (verified,
+    /// `term_lits::make_eq`): the literal stands for `(= a b)` for the terms `a`, `b` of the two
+    /// IDs, with shortcuts for `true` / `false`.
     pub fn make_eq(&mut self, x: u32, y: u32) -> i32 {
-        let true_id = self.to_egraph_id(self.true_uid);
-        let false_id = self.to_egraph_id(self.false_uid);
-        if (x == false_id && y == true_id) || (x == true_id && y == false_id) {
-            self.get_lit_from_u64(self.to_solver_uid(false_id))
-        } else if (x == true_id && y == true_id) || (x == false_id && y == false_id) {
-            self.get_lit_from_u64(self.to_solver_uid(true_id))
-        } else if x == true_id {
-            self.get_lit_from_u64(self.to_solver_uid(y))
-        } else if y == true_id {
-            self.get_lit_from_u64(self.to_solver_uid(x))
-        } else if x == false_id {
-            -self.get_lit_from_u64(self.to_solver_uid(y))
-        } else if y == false_id {
-            -self.get_lit_from_u64(self.to_solver_uid(x))
-        } else {
-            // Reuse an existing lit under either orientation: user asserts
-            // may register `(= a b)` while congruence merges produce `(= b a)`.
-            // The lookup is verified (`CNFCache::eq_lit`).
-            let sx = self.to_solver_uid(x);
-            let sy = self.to_solver_uid(y);
-            let tx = self.get_term(sx);
-            let ty = self.get_term(sy);
-            let (found, eq_xy) = self.cnf_cache.eq_lit(&mut self.context, tx, ty);
-            if let Some(lit) = found {
-                return lit;
-            }
-            self.insert_predecessor(&eq_xy, None, None, true);
-            self.get_or_allocate_lit_for_term(&eq_xy)
-        }
+        term_lits::make_eq(self, x, y)
     }
 
     pub fn get_term(&self, num: u64) -> Term {
-        self.terms_list[num as usize].clone().unwrap()
+        self.terms.get_term(num)
     }
 
     pub fn get_term_ref(&self, num: u64) -> &Term {
-        match &self.terms_list[num as usize] {
-            TermOption::Some(term) | TermOption::Uninitialized(term) => term,
-            TermOption::None => panic!("get_term_ref: no term for id {}", num),
-        }
+        self.terms
+            .get_ref(num)
+            .unwrap_or_else(|| panic!("get_term_ref: no term for id {}", num))
     }
 
     pub fn get_term_safe(&self, num: u64) -> TermOption {
-        if self.terms_list.len() <= num as usize {
-            TermOption::None
-        } else {
-            self.terms_list[num as usize].clone()
-        }
+        self.terms.get(num)
+    }
+
+    /// The term table (read-only).
+    pub(crate) fn terms(&self) -> &TermTable {
+        &self.terms
+    }
+
+    /// Solver uid of the constant `true`.
+    pub fn true_uid(&self) -> u64 {
+        self.terms.true_uid()
+    }
+
+    /// Solver uid of the constant `false`.
+    pub fn false_uid(&self) -> u64 {
+        self.terms.false_uid()
+    }
+
+    /// The egraph ID of a solver term UID, if it has one.
+    pub fn egraph_id(&self, solver_uid: u64) -> Option<u32> {
+        self.terms.egraph_id(solver_uid)
     }
 
     /// Convert a solver term UID to the corresponding egraph ID.
     pub fn to_egraph_id(&self, solver_uid: u64) -> u32 {
-        *self
-            .id_map
-            .get_by_left(&solver_uid)
-            .unwrap_or_else(|| panic!("to_egraph_id: no egraph ID for solver uid {}", solver_uid))
+        term_lits::to_egraph_id(&self.terms, solver_uid)
     }
 
     /// Convert an egraph term ID to the corresponding solver UID.
     pub fn to_solver_uid(&self, egraph_id: u32) -> u64 {
-        *self
-            .id_map
-            .get_by_right(&egraph_id)
-            .unwrap_or_else(|| panic!("to_solver_uid: no solver uid for egraph id {}", egraph_id))
-    }
-
-    /// Register true and false in both the egraph and the solver's ID mapping.
-    pub fn register_bool_constants(&mut self, true_term: &Term, false_term: &Term) {
-        use crate::egraphs::repr::Op;
-        use crate::egraphs::traits::EgraphTrait;
-        let true_egraph_id = self
-            .egraph
-            .register_constant(Op::Constant("true".to_string()));
-        let false_egraph_id = self
-            .egraph
-            .register_constant(Op::Constant("false".to_string()));
-
-        let true_uid = true_term.uid();
-        let false_uid = false_term.uid();
-        self.true_uid = true_uid;
-        self.false_uid = false_uid;
-        let max_uid = std::cmp::max(true_uid, false_uid) as usize;
-        while self.terms_list.len() <= max_uid {
-            self.terms_list
-                .resize(self.terms_list.len() * 2, TermOption::None);
-        }
-        self.terms_list[true_uid as usize] = TermOption::Some(true_term.clone());
-        self.terms_list[false_uid as usize] = TermOption::Some(false_term.clone());
-        self.id_map.insert(true_uid, true_egraph_id);
-        self.id_map.insert(false_uid, false_egraph_id);
+        term_lits::to_solver_uid(&self.terms, egraph_id)
     }
 
     /// Extract Op from a yaspar Term.
@@ -420,27 +364,23 @@ impl SolverState {
         let num = term.uid();
 
         // Early return if already registered
-        while self.terms_list.len() <= num as usize {
-            self.terms_list
-                .resize(self.terms_list.len() * 2, TermOption::None);
-        }
-        if let TermOption::Some(_) = &self.terms_list[num as usize] {
+        if self.terms.is_registered(num) {
             return self.to_egraph_id(num);
         }
         // Reuse egraph ID if build_pattern already allocated one for this term
-        if let Some(eid) = self.id_map.get_by_left(&num).copied() {
-            self.terms_list[num as usize] = TermOption::Some(term.clone());
+        if let Some(eid) = self.terms.egraph_id(num) {
+            self.terms.set_term(term);
             self.register_arithmetic_and_quantifier(term, guard);
             return eid;
         }
 
-        // Add term to solver's terms_list
-        self.terms_list[num as usize] = TermOption::Some(term.clone());
+        // Add term to solver's terms list
+        self.terms.set_term(term);
 
         // For quantifier terms, register as opaque (no congruence)
         if let Exists(_, _) | Forall(_, _) = term.repr() {
             let egraph_id = self.egraph.register_opaque();
-            self.id_map.insert(num, egraph_id);
+            self.terms.map_id(term, egraph_id);
             self.register_arithmetic_and_quantifier(term, guard);
             return egraph_id;
         }
@@ -460,7 +400,7 @@ impl SolverState {
             self.egraph
                 .register_term(op, &egraph_children, from_quantifier)
         };
-        self.id_map.insert(num, egraph_id);
+        self.terms.map_id(term, egraph_id);
         self.register_arithmetic_and_quantifier(term, guard);
         egraph_id
     }
@@ -493,7 +433,7 @@ impl SolverState {
                 let (_, subterms) = get_subterms(term);
                 if subterms.is_empty() {
                     let uid = term.uid();
-                    let egraph_id = if let Some(&eid) = self.id_map.get_by_left(&uid) {
+                    let egraph_id = if let Some(eid) = self.terms.egraph_id(uid) {
                         eid
                     } else {
                         let eid = if matches!(op, Op::Constant(_)) {
@@ -501,14 +441,8 @@ impl SolverState {
                         } else {
                             self.egraph.register_term(op.clone(), &[], false)
                         };
-                        self.id_map.insert(uid, eid);
-                        while self.terms_list.len() <= uid as usize {
-                            self.terms_list
-                                .resize(self.terms_list.len() * 2, TermOption::None);
-                        }
-                        if self.terms_list[uid as usize].is_none() {
-                            self.terms_list[uid as usize] = TermOption::Uninitialized(term.clone());
-                        }
+                        // Also stores the term as `Uninitialized` if it has no entry yet.
+                        self.terms.map_id(term, eid);
                         eid
                     };
                     Pattern::Ground(egraph_id)
@@ -618,15 +552,9 @@ impl SolverState {
                 }
             }
 
-            // Store quantifier body in terms_list (needed for substitution during instantiation)
-            let body_uid = inner_term.uid();
-            while self.terms_list.len() <= body_uid as usize {
-                self.terms_list
-                    .resize(self.terms_list.len() * 2, TermOption::None);
-            }
-            if self.terms_list[body_uid as usize].is_none() {
-                self.terms_list[body_uid as usize] = TermOption::Uninitialized(inner_term.clone());
-            }
+            // Store quantifier body in the terms list (needed for substitution during
+            // instantiation)
+            self.terms.set_uninit_if_none(&inner_term);
 
             let variables: Vec<String> = sorted_vars.iter().map(|x| x.0.to_string()).collect();
 
@@ -701,8 +629,8 @@ pub fn process_assignment(
     debug_println!(24, 1, "Term: {}", term);
     let assertion = find_if_eq_diseq(&term, sign, solver_state, level);
 
-    let true_egraph_id = solver_state.to_egraph_id(solver_state.true_uid);
-    let false_egraph_id = solver_state.to_egraph_id(solver_state.false_uid);
+    let true_egraph_id = solver_state.to_egraph_id(solver_state.true_uid());
+    let false_egraph_id = solver_state.to_egraph_id(solver_state.false_uid());
 
     if let Some(t) = solver_state.cnf_cache.reverse(lit).as_ref() {
         let egraph_t = solver_state.to_egraph_id(*t);

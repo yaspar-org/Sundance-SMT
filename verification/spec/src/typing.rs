@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Well-sortedness of spec terms (P0.3), and the lemma that a well-sorted term
+//! Well-sortedness of spec terms, and the lemma that a well-sorted term
 //! evaluates to a value of its sort under a well-formed interpretation.
 //!
 //! `sort_of` mirrors `eval`: in particular, a symbol in `sig.dt.funs` is
@@ -16,7 +16,7 @@
 //! more arguments; `+`, `*` and `div` take 2 or more; `mod` takes exactly 2; `abs`
 //! takes 1; and the comparisons take 2 or more. Keeping arity out of
 //! `well_sorted` makes the trusted "the view of a typechecked term is
-//! well-sorted" axiom (P1.3) weaker, and therefore safer.
+//! well-sorted" axiom weaker, and therefore safer.
 
 use crate::semantics::*;
 use crate::syntax::*;
@@ -305,7 +305,7 @@ pub proof fn lemma_bind_env_sorted(
     }
 }
 
-/// Main lemma (P0.3): a well-sorted term evaluates to a value of its sort.
+/// Main lemma: a well-sorted term evaluates to a value of its sort.
 pub proof fn lemma_eval_has_sort(
     sig: Sig,
     I: Interp,
@@ -534,7 +534,7 @@ pub proof fn lemma_sort_seq_extends(sig1: Sig, sig2: Sig, senv: SortEnv, ts: Seq
 }
 
 // ---------------------------------------------------------------------------
-// Inhabitation (P0.4)
+// Inhabitation
 // ---------------------------------------------------------------------------
 
 /// Some value of sort `s` (one exists when `s` is declared: see
@@ -617,7 +617,7 @@ pub proof fn lemma_sort_inhabited(sig: Sig, I: Interp, s: Sort)
 }
 
 // ---------------------------------------------------------------------------
-// Symbol irrelevance (P0.2a)
+// Symbol irrelevance
 // ---------------------------------------------------------------------------
 
 /// `has_sort` depends on the interpretation only through the domains.

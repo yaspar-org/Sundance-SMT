@@ -7,11 +7,11 @@ use std::fs;
 use sundance_smt::cdcl::cdcl_decision_procedure;
 use sundance_smt::cnf::CNFConversion;
 use sundance_smt::config::Args;
-use sundance_smt::preprocess::check_for_function_bool;
 use sundance_smt::solver_state::SolverState;
 use sundance_smt::theory_check::{
     NonlinearityCheck, reject_outside_verified_fragment, reject_unsupported_theories,
 };
+use sundance_smt::verified::glue::Glue;
 use sundance_smt::{debug_println, log};
 use yaspar_ir::ast::alg::{self};
 use yaspar_ir::ast::{Context, LetElim, ObjectAllocatorExt, Repr, Term, Typecheck};
@@ -84,9 +84,7 @@ fn main() -> Result<(), String> {
     // problem.
     reject_unsupported_theories(&assertions, &mut context)?;
 
-    let mut prop_skeleton: Vec<Vec<i32>> = vec![];
-
-    // adding true and false to the egraph
+    // `SolverState::new` adds true and false to the egraph
     let false_term: Term = context.get_false();
     let not_false_term = context.not(false_term.clone());
 
@@ -104,9 +102,6 @@ fn main() -> Result<(), String> {
         args.infer_triggers,
     );
 
-    solver_state.register_bool_constants(&true_term, &false_term);
-
-    let mut nnf_terms = vec![];
     // Non-linear multiplication is the other input the solver cannot handle, and the arithmetic
     // frontend reports it by panicking from inside a CaDiCaL callback, where cxx turns the panic
     // into `abort()`. Catching it here instead keeps it a clean error. The check has to see the
@@ -120,7 +115,18 @@ fn main() -> Result<(), String> {
         .map(|a| a.let_elim(&mut solver_state.context))
         .collect();
     let expanded_terms = let_free.gsubst_all(&mut solver_state.context);
-    for (assert, expanded_term) in assertions.iter().zip(expanded_terms.iter().cloned()) {
+    // The verified entry point: it fixes the assertions the soundness theorem is about,
+    // and holds the input CNF, the side constraints and the ghost state of the proof.
+    let mut glue = Glue::new(
+        &solver_state.context,
+        &solver_state.cnf_cache,
+        expanded_terms.clone(),
+    );
+    for (i, (assert, expanded_term)) in assertions
+        .iter()
+        .zip(expanded_terms.iter().cloned())
+        .enumerate()
+    {
         debug_println!(22, 0, "We have the assertion {} [{}]", assert, assert.uid());
         debug_println!(10, 0, "Expanded form: {}", expanded_term);
 
@@ -131,26 +137,21 @@ fn main() -> Result<(), String> {
         let nnf_term = skolemized_term.nnf(&mut solver_state);
         debug_println!(12, 0, "NNF form: {}", nnf_term,);
 
-        nnf_terms.push(nnf_term.clone());
-
         solver_state.insert_predecessor(&nnf_term, None, None, false);
 
         debug_println!(4, 0, "We have the nnf term {}", nnf_term);
 
-        // Convert to CNF (Conjunctive Normal Form) using Sundance implementation
-        // using tseitin transformation because if we have (and true b), we
-        // want (and true b) <-> true \land b, not just the forwards direction
-        let cnf_formula = nnf_term.cnf_tseitin(&mut solver_state);
+        // Convert to CNF (Conjunctive Normal Form) using the verified Tseitin transformation
+        // (bidirectional, because if we have (and true b), we want (and true b) <-> true \land b,
+        // not just the forwards direction). The glue keeps the clauses.
+        let first = glue.buffered_len(false);
+        glue.encode_input(&mut solver_state.context, &mut solver_state.cnf_cache, i);
 
-        debug_println!(4, 0, "We have the cnf formula {}", cnf_formula);
-
-        debug_println!(4, 0, "CNF formula: {:?}", cnf_formula);
-
-        prop_skeleton.extend(
-            cnf_formula
-                .clone()
-                .into_iter()
-                .map(|x| x.into_iter().collect::<Vec<_>>()),
+        debug_println!(
+            4,
+            0,
+            "CNF formula: {:?}",
+            &glue.buffered_all(false)[first..]
         );
     }
 
@@ -173,22 +174,14 @@ fn main() -> Result<(), String> {
         solver_state.cnf_cache.var_map()
     );
 
-    let mut boolean_dt_constraints = vec![];
-
-    // have to do this as a separate loop because `check_for_function_bool` uses solver_state.context
-    // somewhat inefficient especially since we have to clone nnf_term, but I couldn't come up with a
-    // better way to do this
-    for nnf_term in nnf_terms {
-        let additional_constraints = check_for_function_bool(
-            &nnf_term,
-            &mut solver_state,
-            false,
-            args.ddsmt,
-            args.lazy_dt,
-        );
-        boolean_dt_constraints.extend(additional_constraints);
+    // The side constraints (`ite`/`abs` axioms, Tseitin definitions of Boolean subterms,
+    // datatype axioms) of each assertion's NNF, computed by the verified traversal into the
+    // glue. This is a separate loop so that the side constraints come after all input clauses.
+    for i in 0..glue.num_inputs() {
+        glue.side_constraints(&mut solver_state, i, args.ddsmt, args.lazy_dt);
     }
 
+    let prop_skeleton = glue.buffered_all(false);
     debug_println!(22, 0, "We have the prop_skeleton {:?}", prop_skeleton);
 
     debug_println!(
@@ -208,9 +201,7 @@ fn main() -> Result<(), String> {
 
     let (return_value, stats) = cdcl_decision_procedure(
         &mut solver_state,
-        &expanded_terms,
-        prop_skeleton,
-        boolean_dt_constraints,
+        glue,
         args.proof,
         args.partial_proof,
         args.trail_out,

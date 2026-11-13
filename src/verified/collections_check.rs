@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Verified smoke tests for the collection specs (P1.5). They check that verified code can
+//! Verified smoke tests for the collection specs. They check that verified code can
 //! use each collection Sundance relies on, at the concrete types Sundance uses, and prove
 //! something about the result. Compiled only under Verus.
 

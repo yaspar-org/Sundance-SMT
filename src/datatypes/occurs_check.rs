@@ -52,13 +52,13 @@ pub fn datatype_occurs_check(solver_state: &mut SolverState) -> Option<Vec<i32>>
         // clause is guarded by its negation.
         let tester_lit = solver_state.get_lit_from_term_safe(tester_term);
 
-        let Some(&term_eid) = solver_state.id_map.get_by_left(&uid) else {
+        let Some(term_eid) = solver_state.egraph_id(uid) else {
             continue;
         };
         let parent_canonical = solver_state.egraph.find(term_eid);
 
         for &child_uid in children {
-            let Some(&child_eid) = solver_state.id_map.get_by_left(&child_uid) else {
+            let Some(child_eid) = solver_state.egraph_id(child_uid) else {
                 continue;
             };
             let child_canonical = solver_state.egraph.find(child_eid);
@@ -202,8 +202,8 @@ pub fn generate_deferred_tester_clauses(solver_state: &mut SolverState) -> Vec<V
         .collect();
 
     for uid in uninitialized_uids {
-        let term = match &solver_state.terms_list[uid as usize] {
-            TermOption::Some(t) => t.clone(),
+        let term = match solver_state.get_term_safe(uid) {
+            TermOption::Some(t) => t,
             _ => continue,
         };
 
