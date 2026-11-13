@@ -339,22 +339,25 @@ impl<'a> CustomExternalPropagator<'a> {
     ) {
         // The proof steps of instance clauses were recorded by `materialize_next`.
         for inst in instances {
-            let (clauses, skolem) = match inst {
+            match inst {
                 Instantiation { clauses } => {
                     self.stats.instantiations += 1;
-                    (clauses, false)
+                    for j in 0..clauses.len() {
+                        self.proof_tracer
+                            .borrow_mut()
+                            .register_clause_for_cadical_callback(clauses.get(j));
+                        let cache = &self.solver_state.cnf_cache;
+                        self.glue.push_buffered(cache, clauses, j);
+                    }
                 }
-                Skolemization { clauses } => (clauses, true),
-            };
-            for clause in clauses {
-                self.proof_tracer
-                    .borrow_mut()
-                    .register_clause_for_cadical_callback(clause);
-                let cache = &self.solver_state.cnf_cache;
-                if skolem {
-                    self.glue.push_skolem(cache, clause.clone());
-                } else {
-                    self.glue.push_instance(cache, clause.clone());
+                Skolemization { clauses } => {
+                    for clause in clauses {
+                        self.proof_tracer
+                            .borrow_mut()
+                            .register_clause_for_cadical_callback(clause);
+                        let cache = &self.solver_state.cnf_cache;
+                        self.glue.push_skolem(cache, clause.clone());
+                    }
                 }
             }
         }
@@ -379,8 +382,12 @@ impl<'a> CustomExternalPropagator<'a> {
 
         let mut count = 0;
         while (cap == 0 || count < cap)
-            && let Some(instances) =
-                materialize_next(&mut pending, self.solver_state, &self.proof_tracer)
+            && let Some(instances) = materialize_next(
+                &mut pending,
+                self.solver_state,
+                &self.proof_tracer,
+                &self.glue,
+            )
         {
             self.apply_instances(&instances);
             count += 1;

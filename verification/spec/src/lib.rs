@@ -9,6 +9,7 @@
 
 pub mod clauses;
 pub mod denote;
+pub mod instance;
 pub mod sanity;
 pub mod semantics;
 pub mod skolem;

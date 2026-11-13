@@ -46,6 +46,9 @@ pub mod tseitin;
 pub mod side;
 #[allow(dead_code)]
 pub mod solver_state_spec;
+// Verified quantifier instantiation: substitution, and the instance clauses.
+#[allow(non_snake_case)]
+pub mod instance;
 // The verified term table (term uid -> term, uid <-> e-graph id).
 // `unused_braces`: Verus's `global size_of` expands to a braced constant in plain builds.
 #[allow(dead_code, unused_braces)]

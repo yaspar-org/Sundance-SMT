@@ -8,8 +8,8 @@
 //! * input clauses (before `solve()`): `main` buffers the input CNF ([`Glue::encode_input`]) and the side constraints ([`Glue::side_constraints`]), and `cdcl.rs` gives
 //!   them to CaDiCaL with [`Glue::add_buffered`], which calls `cadical_spec::add_clause`;
 //! * external clauses (the propagator, during `solve()`): [`Glue::push_valid`] and the
-//!   admitted choke points [`Glue::push_theory`], [`Glue::push_instance`] and
-//!   [`Glue::push_skolem`]. CaDiCaL pulls them with [`Glue::next_lit`].
+//!   [`Glue::push_buffered`] (quantifier instances, `instance.rs`), and the admitted choke
+//!   points [`Glue::push_theory`] and [`Glue::push_skolem`]. CaDiCaL pulls them with [`Glue::next_lit`].
 //!
 //! The `unsat` answer comes from [`Glue::unsat`], whose postcondition is the top-level
 //! theorem: `unsat_sound(sig0, F, Unsat)`, where [`Glue::new`] fixes `sig0 = ctx_sig(ctx)`
@@ -588,23 +588,49 @@ impl Glue {
         self.push_valid(cache, c);
     }
 
-    /// A clause of a quantifier instantiation (the guarded instance or its Tseitin
-    /// definitions, `quantifiers/`).
-    pub fn push_instance(&mut self, cache: &CNFCache, c: Vec<i32>)
+    /// Queue clause `j` of a buffer of external clauses without hypotheses (a quantifier
+    /// instance, `instance.rs`). Its proved clauses are valid; the others (datatype axioms
+    /// among the instance's side constraints) are admitted (A2). The buffer was written with an
+    /// older snapshot of `cache` (S3).
+    pub fn push_buffered(&mut self, cache: &CNFCache, b: &ClauseBuf, j: usize)
         requires
             old(self).inv(),
             old(self).tracks(cache),
+            b.wf(),
+            b.hyps() == Seq::<STerm>::empty(),
+            b.sig() == old(self).sig(),
+            lits_extend(b.lits(), cache.lits()),
+            j < b.view().len(),
         ensures
             final(self).inv(),
             final(self).same_top(*old(self)),
             final(self).tracks(cache),
             final(self).base() == old(self).base(),
     {
+        self.sync(cache);
+        let c = b.get(j).clone();
+        let ghost cl = clause_of(c@);
         proof {
-            // ADMIT (A4): instance clauses are valid.
-            assume(valid_clause(self.sig@, cache.lits(), clause_of(c@)));
+            if b.proved()[j as int] {
+                b.lemma_proved(j as int);
+                lemma_entailed_extend(self.sig@, Seq::empty(), b.lits(), cache.lits(), cl);
+                lemma_entailed_empty_valid(self.sig@, cache.lits(), cl);
+            } else {
+                // ADMIT (A2): the unproved side constraints (datatype axioms) are valid.
+                assume(valid_clause(self.sig@, cache.lits(), cl));
+            }
+            lemma_add_valid(self.sig0@, self.inputs@, self.sig@, self.lits@, self.db(), cl);
         }
-        self.push_valid(cache, c);
+        self.push_sound(cache, c);
+    }
+
+    /// The signature is well-formed.
+    pub proof fn lemma_wf_sig(&self)
+        requires
+            self.inv(),
+        ensures
+            wf_sig(self.sig()),
+    {
     }
 
     /// A clause of a Skolemization (`quantifiers/skolem.rs`). Skolem clauses are not valid;
@@ -701,6 +727,16 @@ proof fn lemma_clause_lits_ok(cache: &CNFCache, c: Seq<i32>)
         assert(clause_of(c)[i] == c[i] as int);
         cache.lemma_mapped_lit_ok(c[i] as int);
     }
+}
+
+/// A clause entailed by no hypotheses is valid.
+proof fn lemma_entailed_empty_valid(sig: Sig, lits: LitMap, c: Clause)
+    requires
+        entailed_clause(sig, Seq::empty(), lits, c),
+    ensures
+        valid_clause(sig, lits, c),
+{
+    reveal(models);
 }
 
 /// A valid clause is entailed.

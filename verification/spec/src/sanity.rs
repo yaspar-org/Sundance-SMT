@@ -4,7 +4,9 @@
 //! Sanity checks on the semantics: they are not vacuous, and the interpreted
 //! operators mean what SMT-LIB says.
 
+use crate::instance::*;
 use crate::semantics::*;
+use crate::subst::*;
 use crate::syntax::*;
 use crate::typing::*;
 use vstd::prelude::*;
@@ -187,6 +189,58 @@ pub proof fn sanity_list_wf_sig()
         assert(d == nsym(0) && c == 1);
         assert(j == 0 || j == 1);
     }
+}
+
+/// The preconditions of the instantiation lemma are satisfiable, including a
+/// renamed inner binder: instantiating `x := 3` in
+/// `(forall ((x Int)) (exists ((y Int)) (= y x)))`, renaming `y` to `z`, gives
+/// `(exists ((z Int)) (= z 3))`.
+pub proof fn sanity_instance(I: Interp)
+    requires
+        wf_interp(empty_sig(), I),
+{
+    let (x, y, z) = (nsym(0), nsym(1), nsym(2));
+    let rank = |d: Sym| 0nat;
+    assert(dt_well_founded(empty_sig().dt, rank));
+    assert(wf_sig(empty_sig()));
+    let inner = seq![(y, Sort::Int)];
+    let eq = Term::Eq(Box::new(Term::Var(y)), Box::new(Term::Var(x)));
+    let body = Term::Exists(inner, Box::new(eq));
+    let vars = seq![(x, Sort::Int)];
+    let sigma = map![x => Term::IntLit(3)];
+    let rho = map![y => z];
+    reveal_with_fuel(free_vars, 3);
+    reveal_with_fuel(bound_vars, 3);
+    reveal_with_fuel(subst, 3);
+    assert(inner[0].0 == y);
+    assert(vars[0].0 == x);
+    assert(binder_syms(inner) =~= set![y]) by {
+        assert forall|s: Sym| binder_syms(inner).contains(s) == (s == y) by {
+            lemma_binder_syms(inner, s);
+        }
+    }
+    assert(free_vars(eq) =~= set![y, x]);
+    assert(bound_vars(eq) =~= Set::<Sym>::empty());
+    assert(free_vars(body) =~= set![x]);
+    assert(bound_vars(body) =~= set![y]);
+    assert(closed(Term::IntLit(3)));
+    assert(rename_ok(body, sigma, rho));
+    assert(no_capture(body));
+    assert(binder_syms(vars) =~= set![x]) by {
+        assert forall|s: Sym| binder_syms(vars).contains(s) == (s == x) by {
+            lemma_binder_syms(vars, s);
+        }
+    }
+    assert(sigma.dom() =~= set![x]);
+    assert(inst_ok(empty_sig(), vars, body, sigma));
+    assert(wf_sorts(empty_sig(), vars));
+    lemma_instance(empty_sig(), I, vars, body, sigma, rho);
+    assert(rename_binders(rho, inner) =~= seq![(z, Sort::Int)]);
+    assert(subst(eq, sigma, rho) == Term::Eq(Box::new(Term::Var(z)), Box::new(Term::IntLit(3))));
+    assert(subst(body, sigma, rho) == Term::Exists(
+        seq![(z, Sort::Int)],
+        Box::new(Term::Eq(Box::new(Term::Var(z)), Box::new(Term::IntLit(3)))),
+    ));
 }
 
 } // verus!

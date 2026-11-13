@@ -15,22 +15,26 @@ use crate::quantifiers::skolem::skolemize;
 use crate::solver_state::SolverState;
 use crate::solver_types::Polarity;
 use crate::utils::{DeterministicHashMap, DeterministicHashSet};
+use crate::verified::clause_buf::ClauseBuf;
+use crate::verified::glue::Glue;
+use crate::verified::instance::{Instance, instance_clauses, instance_side};
 
 use crate::debug_println;
-use yaspar_ir::ast::{
-    ATerm, LetElim, Local, Repr, Sort, Str, Substitute, Substitution, Term, TermAllocator,
-};
+use yaspar_ir::ast::{ATerm, LetElim, Local, Repr, Sort, Str, Substitution, Term};
 
-#[derive(Debug, Clone)]
 pub(crate) enum QuantifierInstance {
-    Instantiation { clauses: Vec<Vec<i32>> },
-    Skolemization { clauses: Vec<Vec<i32>> },
+    /// The clauses of an instance (verified, `verified/instance.rs`): its Tseitin definitions,
+    /// the guarded top clause, and its side constraints.
+    Instantiation {
+        clauses: ClauseBuf,
+    },
+    Skolemization {
+        clauses: Vec<Vec<i32>>,
+    },
 }
 
 struct DeferredInstantiation {
-    substituted_term: Term,
-    is_exists: bool,
-    literal: i32,
+    instance: Instance,
     quantifier_id: u64,
 }
 
@@ -149,7 +153,6 @@ pub(crate) fn instantiate_quantifiers(
         }
         // note we consider patterns in a multipattern conjunctively and multipatterns in a trigger disjunctively
         for multipattern in triggers {
-            let body = quantifier.body;
             let trigger_term_pairs: Vec<(usize, Option<u32>)> =
                 multipattern.iter().map(|t| (*t, None)).collect();
 
@@ -185,13 +188,14 @@ pub(crate) fn instantiate_quantifiers(
                     .or_default()
                     .insert(subs.clone());
 
-                let term = solver_state.get_term(body);
+                // Verified (`Instance::new`): substitute into the quantifier's body. Its
+                // precondition `inst_pre` (the quantifier and the matched terms are
+                // well-formed) is an obligation here, unchecked by Verus.
+                let quant = solver_state.get_term(quantifier.id);
                 let substitution = Substitution::new(subs);
-                let substituted_term = term.subst(&substitution, &mut solver_state.context);
+                let instance = Instance::new(&mut solver_state.context, &quant, &substitution);
                 deferred_instantiations.push_back(DeferredInstantiation {
-                    substituted_term,
-                    is_exists: quantifier_is_exists,
-                    literal: quantifier_literal,
+                    instance,
                     quantifier_id: quantifier.id,
                 });
             }
@@ -208,10 +212,12 @@ pub(crate) fn instantiate_quantifiers(
 /// Materializes the next pending instantiation or skolemization.
 /// This does the expensive work: insert_predecessor, cnf_tseitin, proof steps.
 /// Returns None if there's nothing left to materialize.
+/// `glue` is the solver's glue (`Glue::tracks` the solver state's cache).
 pub(crate) fn materialize_next(
     pending: &mut PendingInstantiations,
     solver_state: &mut SolverState,
     proof_tracer: &Rc<RefCell<SMTProofTracer>>,
+    glue: &Glue,
 ) -> Option<Vec<QuantifierInstance>> {
     let ddsmt = solver_state.ddsmt;
     let lazy_dt = solver_state.lazy_dt;
@@ -234,6 +240,7 @@ pub(crate) fn materialize_next(
             vec![deferred],
             solver_state,
             proof_tracer,
+            glue,
             ddsmt,
             lazy_dt,
         );
@@ -327,94 +334,62 @@ fn process_deferred_instantiations(
     deferred_instantiations: Vec<DeferredInstantiation>,
     solver_state: &mut SolverState,
     proof_tracer: &Rc<RefCell<SMTProofTracer>>,
+    glue: &Glue,
     ddsmt: bool,
     lazy_dt: bool,
 ) -> Vec<QuantifierInstance> {
     let mut results = vec![];
     for DeferredInstantiation {
-        substituted_term,
-        is_exists,
-        literal,
+        instance,
         quantifier_id,
     } in deferred_instantiations
     {
-        let t = if is_exists {
-            solver_state.context.not(substituted_term)
-        } else {
-            substituted_term
-        };
+        // Verified (`instance_clauses`): the NNF of the instance (negated for `exists`), its
+        // registration, its Tseitin definitions, and the guarded top clause. The top literal is
+        // asserted only when the quantifier holds (`quantifier => body`); the Tseitin clauses only
+        // define fresh variables and are valid regardless, so they stay ungated. Gating every
+        // clause instead (as the skolemization path does) suppresses all propagation of the
+        // body's structure until the top literal is decided, which badly hurts search.
+        let mut clauses = ClauseBuf::new(&solver_state.cnf_cache);
+        let (terms, lits) = instance_clauses(glue, solver_state, &instance, &mut clauses);
 
         debug_println!(
             22,
             0,
             "We are adding the instantiation {} for quantifier {}",
-            t.clone(),
+            terms.t().clone(),
             solver_state.get_term(quantifier_id),
         );
-
-        let let_elim_term = t.let_elim(&mut solver_state.context);
-
-        let nnf_term = let_elim_term.nnf(solver_state);
-
-        debug_println!(26, 4, "(assert {})", nnf_term.clone());
-
-        solver_state.insert_predecessor(&nnf_term, None, None, true);
-
-        let cnf_term = nnf_term.cnf_tseitin(solver_state);
-
-        let mut raw_clauses: Vec<Vec<i32>> = cnf_term
-            .into_iter()
-            .map(|x| x.into_iter().collect::<Vec<_>>())
-            .collect();
-
-        let quantifier_dimacs_literal = if is_exists { -literal } else { literal };
-        let nnf_term_literal = solver_state.get_lit_from_term(&nnf_term);
-        // Must happen *after* `cnf_tseitin` so Tseitin literals are registered first
-        let subst_literal = if t.uid() != nnf_term.uid() {
-            solver_state.get_or_allocate_lit_for_term(&t)
-        } else {
-            0
-        };
+        debug_println!(26, 4, "(assert {})", terms.nnf().clone());
 
         proof_tracer
             .borrow_mut()
             .push_skolem_or_instantiation_derivation(
-                quantifier_dimacs_literal,
-                subst_literal,
-                &t,
-                nnf_term_literal,
-                &nnf_term,
+                lits.quantifier,
+                lits.subst,
+                terms.t(),
+                lits.nnf,
+                terms.nnf(),
                 ProofStepType::Instantiation,
             );
-
-        // Assert the body only when the quantifier holds (`quantifier => body`).
-        // `cnf_tseitin` appends, as its final clause, a unit clause asserting the
-        // top literal unconditionally; guarding just that clause (turning it into
-        // the implication `-quantifier \/ top`) is enough for soundness. The
-        // remaining clauses only define fresh Tseitin variables and are valid
-        // regardless of the quantifier, so they stay ungated. Gating every clause
-        // instead (as the skolemization path does) suppresses all propagation of
-        // the body's structure until the top literal is decided, which badly
-        // hurts search.
-        let top = raw_clauses
-            .pop()
-            .expect("cnf_tseitin always emits the top-level clause");
-        debug_assert_eq!(top, vec![nnf_term_literal]);
-        raw_clauses.push(vec![-quantifier_dimacs_literal, nnf_term_literal]);
-
-        proof_tracer
-            .borrow_mut()
-            .push_steps(&raw_clauses, ProofStepType::TheoryClause(Theory::Boolean));
-
-        let additional_constraints =
-            check_for_function_bool(&nnf_term, solver_state, true, ddsmt, lazy_dt);
         proof_tracer.borrow_mut().push_steps(
-            &additional_constraints,
-            ProofStepType::TheoryClause(Theory::Background),
+            clauses.clauses(),
+            ProofStepType::TheoryClause(Theory::Boolean),
         );
 
-        let mut clauses = raw_clauses;
-        clauses.extend(additional_constraints);
+        let k = clauses.len();
+        if ddsmt {
+            // `--ddsmt` is outside the verified configuration.
+            let additional =
+                check_for_function_bool(terms.nnf(), solver_state, true, ddsmt, lazy_dt);
+            clauses.extend_unproved(additional);
+        } else {
+            instance_side(solver_state, &terms, lazy_dt, &mut clauses);
+        }
+        proof_tracer.borrow_mut().push_steps(
+            &clauses.clauses()[k..],
+            ProofStepType::TheoryClause(Theory::Background),
+        );
 
         results.push(QuantifierInstance::Instantiation { clauses });
     }

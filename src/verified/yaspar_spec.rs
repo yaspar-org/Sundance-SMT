@@ -381,6 +381,9 @@ pub uninterp spec fn subst_map(s: Substitution) -> Map<nat, Term>;
 /// bound variable to a fresh one, i.e. it computes `sundance_spec::subst::subst` for some
 /// renaming `rho` satisfying `rename_ok`. Stated only when the substituted terms are closed
 /// (Sundance substitutes ground terms), which is when yaspar's renaming makes this hold.
+/// Substitution also stays in the fragment: it replaces locals by the substituted terms and
+/// rebuilds every other node with the same constructor (binders keep their sorts), so if `t`
+/// and the substituted terms are in the fragment, so is the result.
 #[verifier::external_body]
 #[inline(always)]
 pub fn term_subst(ctx: &mut Context, t: &Term, s: &Substitution) -> (r: Term)
@@ -393,6 +396,9 @@ pub fn term_subst(ctx: &mut Context, t: &Term, s: &Substitution) -> (r: Term)
         ctx_frame(*old(ctx), *final(ctx)),
         exists|rho: Map<sundance_spec::syntax::Sym, sundance_spec::syntax::Sym>|
             #[trigger] crate::verified::view::subst_result(ctx_sig(*final(ctx)), *t, *s, r, rho),
+        crate::verified::view::in_fragment(*t) && (forall|x: nat| #![trigger subst_map(*s)[x]]
+            subst_map(*s).contains_key(x) ==> crate::verified::view::in_fragment(subst_map(*s)[x]))
+            ==> crate::verified::view::in_fragment(r),
 {
     t.subst(s, ctx)
 }
