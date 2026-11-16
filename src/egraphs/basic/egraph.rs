@@ -10,6 +10,7 @@ use crate::log::is_important;
 use crate::utils::{
     DeterministicHashMap, DeterministicHashSet, FastDeterministicHashMap, FastDeterministicHashSet,
 };
+use crate::verified::proof_forest::{ProofForest, UnionReason};
 use std::default::Default;
 use std::fmt;
 use yaspar_ir::ast::Local;
@@ -27,15 +28,15 @@ impl fmt::Display for Egraph {
         writeln!(f, "=== Egraph Summary ===")?;
 
         // Basic statistics
-        writeln!(f, "Proof forest entries: {}", self.proof_forest.len())?;
+        writeln!(f, "Proof forest entries: {}", self.forest.edges().len())?;
         writeln!(f, "Predecessor relationships: {}", self.predecessors.len())?;
         writeln!(f, "Function maps: {}", self.function_maps.len())?;
 
         // Proof forest structure
-        if !self.proof_forest.is_empty() {
+        if !self.forest.edges().is_empty() {
             writeln!(f, "\n=== Proof Forest ===")?;
-            for (term_id, edge) in self.proof_forest.iter().enumerate() {
-                if matches!(self.terms[term_id], TermSlot::Empty) {
+            for (term_id, edge) in self.forest.edges().iter().enumerate() {
+                if matches!(self.forest.slot(term_id as u32), TermSlot::Empty) {
                     continue;
                 }
 
@@ -198,14 +199,11 @@ impl fmt::Display for Egraph {
 pub struct Egraph {
     /// Next ID to assign
     next_id: u32,
-    /// Internal term representation per term ID
-    terms: Vec<TermSlot>,
     /// Compiled patterns for e-matching (indexed by PatternId)
     compiled_patterns: Vec<Pattern>,
-    /// map from vertices (u32) -> ProofForestEdge
-    proof_forest: Vec<ProofForestEdge>,
-    /// keeps track of a stack of "edges" to backtrack on
-    proof_forest_backtrack_stack: Vec<(usize, ProofForestEdge, u32, ProofForestEdge)>,
+    /// The term slots, the proof forest (term id -> its edge) and the stack of unions to
+    /// backtrack on, behind a verified interface.
+    forest: ProofForest,
     /// this is a map from terms (u32) -> (term in the same egraph, predecessor of term in same egraph)
     predecessors: Vec<FastDeterministicHashMap<u32, Predecessor>>,
     /// number to keep track of the current hash
@@ -277,15 +275,8 @@ impl Egraph {
     pub fn new() -> Self {
         Egraph {
             next_id: 0,
-            terms: vec![TermSlot::Empty],
             compiled_patterns: Vec::new(),
-            proof_forest: vec![ProofForestEdge::Root {
-                size: 1000,
-                child: 0,
-                disequalities: DeterministicHashMap::new(),
-                children: DeterministicHashSet::new(),
-            }],
-            proof_forest_backtrack_stack: Vec::new(),
+            forest: ProofForest::new(),
             predecessors: vec![FastDeterministicHashMap::default()],
             predecessor_hash: 1,
             predecessor_level: vec![1, 1],
@@ -305,10 +296,10 @@ impl Egraph {
     /// Returns the u32 corresponding to a given lit with the correct polarity
     /// Display a term recursively using the internal representation.
     pub fn display_term(&self, id: u32) -> String {
-        if id as usize >= self.terms.len() {
+        if id as usize >= self.forest.len() {
             return format!("?{}", id);
         }
-        match &self.terms[id as usize] {
+        match self.forest.slot(id) {
             TermSlot::Empty => format!("?{}", id),
             TermSlot::Opaque => format!("[opaque:{}]", id),
             TermSlot::Term(entry) => {
@@ -340,23 +331,16 @@ impl Egraph {
     fn register_term_internal(&mut self, id: u32, op: Op, children: &[u32], dynamic: bool) -> bool {
         self.ensure_capacity(id);
 
-        // Check if already inserted
-        if !matches!(self.terms[id as usize], TermSlot::Empty) {
+        // Store the internal representation, with a fresh root edge, unless already inserted.
+        if self.forest.try_register(
+            id,
+            TermSlot::Term(TermEntry {
+                op: op.clone(),
+                children: Children::from_slice(children),
+            }),
+        ) {
             return true;
         }
-
-        // Store internal representation
-        self.terms[id as usize] = TermSlot::Term(TermEntry {
-            op: op.clone(),
-            children: Children::from_slice(children),
-        });
-
-        self.proof_forest[id as usize] = ProofForestEdge::Root {
-            size: 1,
-            disequalities: DeterministicHashMap::new(),
-            child: 0,
-            children: DeterministicHashSet::new(),
-        };
 
         // Add to function_maps using the op's string key
         let func_key = op.to_function_map_key();
@@ -428,17 +412,8 @@ impl Egraph {
     /// Ensure storage is allocated for the given term ID without fully registering it.
     /// Used for quantifier body subterms that are opaque to the egraph.
     fn ensure_capacity(&mut self, id: u32) {
-        while self.terms.len() <= id as usize {
-            self.terms.resize(self.terms.len() * 2, TermSlot::Empty);
-            self.proof_forest.resize(
-                self.proof_forest.len() * 2,
-                ProofForestEdge::Root {
-                    size: 1000,
-                    child: 0,
-                    disequalities: DeterministicHashMap::new(),
-                    children: DeterministicHashSet::new(),
-                },
-            );
+        while self.forest.len() <= id as usize {
+            self.forest.grow();
             self.predecessors.resize(
                 self.predecessors.len() * 2,
                 FastDeterministicHashMap::default(),
@@ -453,29 +428,21 @@ impl Egraph {
         let id = self.next_id;
         self.next_id += 1;
         self.ensure_capacity(id);
-        self.terms[id as usize] = TermSlot::Opaque;
-        self.proof_forest[id as usize] = ProofForestEdge::Root {
-            size: 1,
-            disequalities: DeterministicHashMap::new(),
-            child: 0,
-            children: DeterministicHashSet::new(),
-        };
+        // `id` is fresh, so it is not registered yet.
+        self.forest.try_register(id, TermSlot::Opaque);
         id
     }
 
     /// Mark the current position in the union log, for [`Egraph::roots_absorbed_since`].
     pub(crate) fn union_mark(&self) -> usize {
-        self.proof_forest_backtrack_stack.len()
+        self.forest.stack_len()
     }
 
     /// The roots that unions made since `mark` merged into another class (each was
     /// the root of its class just before its union). Only unions above level 0 are
     /// logged, which covers every union made inside a probe level.
     pub(crate) fn roots_absorbed_since(&self, mark: usize) -> Vec<u32> {
-        self.proof_forest_backtrack_stack[mark..]
-            .iter()
-            .map(|(_, _, y_root, _)| *y_root)
-            .collect()
+        self.forest.absorbed_since(mark)
     }
 
     fn is_int_term(&self, id: u32) -> bool {
@@ -492,7 +459,7 @@ impl Egraph {
 
     fn is_constant(&self, id: u32) -> bool {
         matches!(
-            &self.terms[id as usize],
+            self.forest.slot(id),
             TermSlot::Term(TermEntry {
                 op: Op::Constant(_),
                 ..
@@ -500,46 +467,20 @@ impl Egraph {
         )
     }
 
+    /// FIND operation for union-find: the root of `x`'s tree. No path compression, which
+    /// would make recovering proofs much harder.
     fn find(&self, x: u32) -> u32 {
-        let p: &ProofForestEdge = &self.proof_forest[x as usize];
-        match p {
-            ProofForestEdge::Root { .. } => x,
-            ProofForestEdge::Congruence { parent: p, .. }
-            | ProofForestEdge::Equality { parent: p, .. } => self.find(*p),
-        }
+        self.forest.find(x)
     }
 
-    // FIND operation for union-find
-    // lazy find, keep finding the representative until you get to something that is a representative of itself
-    // design decision: I do not implement path compression. I could, but would make recovering proof much harder
+    /// FIND, also returning the highest level (and its hash) of the edges on the way.
     fn find_with_level(
         &self,
         x: u32,
         highest_level: usize,
         highest_hash: u32,
     ) -> (u32, usize, u32) {
-        match &self.proof_forest[x as usize] {
-            ProofForestEdge::Root { .. } => (x, highest_level, highest_hash),
-            ProofForestEdge::Congruence {
-                parent: p,
-                level,
-                hash,
-                ..
-            }
-            | ProofForestEdge::Equality {
-                parent: p,
-                level,
-                hash,
-                ..
-            } => {
-                let (l, h) = if *level > highest_level {
-                    (*level, *hash)
-                } else {
-                    (highest_level, highest_hash)
-                };
-                self.find_with_level(*p, l, h)
-            }
-        }
+        self.forest.find_with_level(x, highest_level, highest_hash)
     }
 
     /// Adds a disequality between t1 and t2 to the egraph
@@ -571,18 +512,24 @@ impl Egraph {
         );
         assert!(t2_root == disequality1.term);
         assert!(t1_root != disequality1.term);
-        self.proof_forest[t1_root as usize].add_disequality(
+        let mut t1_disequalities = self.forest.take_diseqs(t1_root);
+        add_disequality_to(
+            &mut t1_disequalities,
             t2_root,
             disequality1.clone(),
             &self.predecessor_level,
         );
+        self.forest.put_diseqs(t1_root, t1_disequalities);
         assert!(t1_root == disequality2.term);
         assert!(t2_root != disequality2.term);
-        self.proof_forest[t2_root as usize].add_disequality(
+        let mut t2_disequalities = self.forest.take_diseqs(t2_root);
+        add_disequality_to(
+            &mut t2_disequalities,
             t1_root,
             disequality2.clone(),
             &self.predecessor_level,
         );
+        self.forest.put_diseqs(t2_root, t2_disequalities);
     }
 
     /// Checks if term t is equal to itself
@@ -594,7 +541,7 @@ impl Egraph {
             "We are in check_self_disequality with t {}",
             self.display_term(t)
         );
-        let t_disequalities = &self.proof_forest[t as usize].disequalities();
+        let t_disequalities = &self.forest.edge(t).disequalities();
         debug_println!(19, 2, "We have t_disequalities {:?}", t_disequalities);
 
         let sorted_disequalities: Vec<_> = t_disequalities.iter().collect();
@@ -647,7 +594,7 @@ impl Egraph {
     /// Compute the signature key for a term: (op, [find(c1), ..., find(cn)]).
     /// Returns None for terms that don't participate in congruence (non-App/Eq/Ite ops, or opaque terms).
     fn compute_signature(&self, term_id: u32) -> Option<SigKey> {
-        let entry = match &self.terms[term_id as usize] {
+        let entry = match self.forest.slot(term_id) {
             TermSlot::Term(e) => e,
             _ => return None,
         };
@@ -672,29 +619,15 @@ impl Egraph {
         self.sig_trail.push((level, key, term_id, true));
     }
 
-    /// Build a congruence proof edge and merge two terms that have the same signature.
+    /// Merge two terms that have the same signature, by congruence.
     /// Returns the result of cc_union (which may contain a conflict).
+    ///
+    /// The proof forest's call-site obligation `cong_ok(a, b)` (same operator, same arity) holds
+    /// because `a` and `b` have the same signature: every caller found `a` in the signature table
+    /// under `b`'s signature, and a table entry `k -> t` is only inserted with
+    /// `k = compute_signature(t)`.
     fn congruence_merge(&mut self, a: u32, b: u32, level: usize) -> EgraphResult<u32> {
-        let a_children = match &self.terms[a as usize] {
-            TermSlot::Term(e) => e.children.as_slice().to_vec(),
-            _ => Vec::new(),
-        };
-        let b_children = match &self.terms[b as usize] {
-            TermSlot::Term(e) => e.children.as_slice().to_vec(),
-            _ => Vec::new(),
-        };
-        let pairs: Vec<(u32, u32)> = a_children.into_iter().zip(b_children).collect();
-        let proof_parent = ProofForestEdge::Congruence {
-            size: 0,
-            pairs,
-            parent: 0,
-            child: 0,
-            disequalities: DeterministicHashMap::new(),
-            level,
-            hash: self.predecessor_hash,
-            children: DeterministicHashSet::new(),
-        };
-        self.cc_union(a, b, proof_parent, level)
+        self.cc_union(UnionReason::Congruence(a, b), level)
     }
 
     /// Adds a predecessor to a term (for example f(x) to x)
@@ -874,11 +807,11 @@ impl Egraph {
 
         loop {
             visited.insert(curr);
-            if let ProofForestEdge::Root { .. } = self.proof_forest[curr as usize] {
+            if let ProofForestEdge::Root { .. } = self.forest.edge(curr) {
                 break;
             }
             path_from_u.push(curr);
-            curr = self.proof_forest[curr as usize].get_parent();
+            curr = self.forest.edge(curr).get_parent();
         }
 
         let mut path_from_v: Vec<u32> = vec![];
@@ -887,11 +820,11 @@ impl Egraph {
             if visited.contains(&curr) {
                 break;
             }
-            if let ProofForestEdge::Root { .. } = self.proof_forest[curr as usize] {
+            if let ProofForestEdge::Root { .. } = self.forest.edge(curr) {
                 return None;
             }
             path_from_v.push(curr);
-            curr = self.proof_forest[curr as usize].get_parent();
+            curr = self.forest.edge(curr).get_parent();
         }
         let lca = curr;
 
@@ -907,7 +840,7 @@ impl Egraph {
 
         debug_println!(16, indent + 1, "We have the proof:");
         for &node in proof_nodes {
-            match &self.proof_forest[node as usize] {
+            match self.forest.edge(node) {
                 ProofForestEdge::Root { .. } => {
                     eprintln!("ERROR: Root should not be processed");
                     std::process::exit(1);
@@ -962,17 +895,7 @@ impl Egraph {
     /// Performs congruence closure. Returns a conflict if a disequality is violated.
     fn assert_equal(&mut self, t1: u32, t2: u32) -> EgraphResult<u32> {
         let level = self.decision_level;
-        let proof_parent = ProofForestEdge::Equality {
-            size: 0,
-            term: Some((t1, t2)),
-            parent: 0,
-            child: 0,
-            disequalities: DeterministicHashMap::new(),
-            level,
-            hash: self.predecessor_hash,
-            children: DeterministicHashSet::new(),
-        };
-        self.cc_union(t1, t2, proof_parent, level)
+        self.cc_union(UnionReason::Equality(t1, t2), level)
     }
 
     /// Assert t1 ≠ t2 at the current decision level.
@@ -1017,14 +940,15 @@ impl Egraph {
         self.decision_level = level;
 
         // Pop proof forest backtrack stack (restore UF first)
-        while !self.proof_forest_backtrack_stack.is_empty() {
-            let last_level = self.proof_forest_backtrack_stack.last().unwrap().0;
-            if last_level <= level {
-                break;
+        while let Some((class_root, y)) =
+            self.forest.pop_union_above(level, &self.predecessor_level)
+        {
+            // Both halves of a class of Int terms are classes of Int terms. The restored
+            // root `y` may never have been marked itself (its class can have become
+            // arithmetic after the union), so mark it.
+            if self.is_int_term(class_root) {
+                self.set_int_term(y);
             }
-            let (_, backtrack_equality, y, y_root) =
-                self.proof_forest_backtrack_stack.pop().unwrap();
-            self.proof_forest_backtrack(backtrack_equality, y, y_root);
         }
 
         // Replay sig_trail in reverse AFTER UF is restored.
@@ -1091,111 +1015,8 @@ impl Egraph {
         if level == 0 {
             self.predecessors_created_by_quantifiers.clear();
             self.union_to_eclass.clear();
-            self.proof_forest_backtrack_stack = vec![];
+            self.forest.clear_stack();
             self.sig_trail.clear();
-        }
-    }
-
-    /// Undo a single union operation during backtracking.
-    fn proof_forest_backtrack(
-        &mut self,
-        equality: ProofForestEdge,
-        y: u32,
-        y_parent: ProofForestEdge,
-    ) {
-        let child = &equality.get_child();
-        let child_edge = self.proof_forest[*child as usize].clone();
-        let parent = &equality.get_parent();
-        let parent_edge = self.proof_forest[*parent as usize].clone();
-
-        assert_eq!(self.find(*child), self.find(*parent));
-
-        debug_println!(
-            16,
-            0,
-            "Backtracking on {} with child {} and parent {} and y_term {}",
-            equality,
-            self.display_term(*child),
-            self.display_term(*parent),
-            self.display_term(y)
-        );
-
-        debug_println!(
-            6,
-            0,
-            "We are in proof_forest_backtrack trying to get term for {:?}",
-            child
-        );
-
-        debug_println!(
-            6,
-            0,
-            "We have child_edge {:?}, parent_edge {:?} and equality {:?}",
-            child_edge,
-            parent_edge,
-            equality
-        );
-        let (child, child_edge, _parent, _parent_edge) = if child_edge != equality {
-            debug_println!(6, 0, "we are reversing the edge");
-            debug_println!(10, 0, "{}", self);
-            assert_eq!(parent_edge.get_parent(), equality.get_child());
-            debug_println!(6, 0, "after first assert");
-            assert_eq!(parent_edge.get_child(), equality.get_parent());
-            (parent, parent_edge, child, child_edge)
-        } else {
-            (child, child_edge, parent, parent_edge)
-        };
-
-        debug_println!(
-            6,
-            0,
-            "We are setting the predecessors of the child {} to {:?}",
-            self.display_term(*child),
-            self.predecessors[*child as usize]
-        );
-
-        let childs_child = child_edge.get_child();
-
-        let mut new_disequalities = DeterministicHashMap::new();
-        for (k, v) in child_edge.disequalities().iter() {
-            if valid_hash(v.hash, v.level, &self.predecessor_level) {
-                debug_println!(11, 0, "Keeping disequality {}: {} in {}", k, v, child);
-                new_disequalities.insert(*k, v.clone());
-            } else {
-                debug_println!(
-                    11,
-                    0,
-                    "Removing disequality {}: {} from {}",
-                    k,
-                    v,
-                    child_edge
-                );
-            }
-        }
-
-        let class_is_int = self.is_int_term(self.find(*child));
-
-        let child_root = ProofForestEdge::Root {
-            size: 0,
-            child: childs_child,
-            disequalities: new_disequalities,
-            children: DeterministicHashSet::new(),
-        };
-
-        self.proof_forest[*child as usize] = child_root;
-
-        debug_println!(
-            16,
-            0,
-            "Making {} the root on a backtrack",
-            self.display_term(y)
-        );
-        self.make_root(y, y_parent);
-        // Both halves of a class of Int terms are classes of Int terms. The restored
-        // root `y` may never have been marked itself (its class can have become
-        // arithmetic after the union), so mark it.
-        if class_is_int {
-            self.set_int_term(y);
         }
     }
 
@@ -1204,13 +1025,8 @@ impl Egraph {
     /// but this could double/triple the max tree size at each iteration
     ///
     /// design decision: don't have eager updates for equivalence class and inverting tree
-    fn cc_union(
-        &mut self,
-        x: u32,
-        y: u32,
-        proof_parent: ProofForestEdge,
-        level: usize,
-    ) -> EgraphResult<u32> {
+    fn cc_union(&mut self, reason: UnionReason, level: usize) -> EgraphResult<u32> {
+        let (x, y) = reason.endpoints();
         let x_root = self.find(x);
         let y_root = self.find(y);
         debug_println!(6, 1, "{}", self);
@@ -1218,7 +1034,7 @@ impl Egraph {
         debug_println!(
             22,
             1,
-            "Unioning vertices [{}] {}  and [{}] {}  (roots: {} [{}] and {} [{}]) at level {} with {}",
+            "Unioning vertices [{}] {}  and [{}] {}  (roots: {} [{}] and {} [{}]) at level {} with {:?}",
             x,
             self.display_term(x),
             y,
@@ -1228,7 +1044,7 @@ impl Egraph {
             y_root,
             self.display_term(y_root),
             level,
-            proof_parent
+            reason
         );
 
         if x_root == y_root {
@@ -1255,22 +1071,18 @@ impl Egraph {
             {
                 equalities.extend(path);
             }
-            // Explain the current merge from the proof_parent edge
-            match &proof_parent {
-                ProofForestEdge::Equality {
-                    term: Some((t1, t2)),
-                    ..
-                } => {
-                    equalities.push((*t1, *t2));
+            // Explain the current merge from its reason
+            match reason {
+                UnionReason::Equality(t1, t2) => {
+                    equalities.push((t1, t2));
                 }
-                ProofForestEdge::Congruence { pairs, .. } => {
-                    for (a, b) in pairs {
-                        if let Some(path) = self.leastcommonancestor(*a, *b) {
+                UnionReason::Congruence(a, b) => {
+                    for (a, b) in self.forest.congruence_pairs(a, b) {
+                        if let Some(path) = self.leastcommonancestor(a, b) {
                             equalities.extend(path);
                         }
                     }
                 }
-                _ => {}
             }
             if y != y_root
                 && let Some(path) = self.leastcommonancestor(y, y_root)
@@ -1288,7 +1100,8 @@ impl Egraph {
 
         // Ensure the constant (if any) remains the root: make the constant
         // side "x" so that x_root stays as root after the union.
-        let (x, y, x_root, y_root) = if y_root_is_const {
+        let swapped = y_root_is_const;
+        let (x, y, x_root, y_root) = if swapped {
             (y, x, y_root, x_root)
         } else {
             (x, y, x_root, y_root)
@@ -1306,11 +1119,6 @@ impl Egraph {
         }
 
         // making x the parent of y ~> could also do this based on relative depth of x and y tree
-        let proof_parent: ProofForestEdge =
-            proof_parent.with_parent(x, y, level, self.predecessor_hash);
-
-        let y_root_parent = &self.proof_forest[y_root as usize];
-
         if level > 0 {
             debug_println!(
                 16,
@@ -1321,12 +1129,6 @@ impl Egraph {
                 self.display_term(y_root),
                 level
             );
-            self.proof_forest_backtrack_stack.push((
-                level,
-                proof_parent.clone(),
-                y_root,
-                y_root_parent.clone(),
-            ));
         }
 
         // Perform the union first so we can check for disequality violations early.
@@ -1337,7 +1139,8 @@ impl Egraph {
             self.display_term(y),
             self.display_term(y_root)
         );
-        self.make_root(y, proof_parent);
+        self.forest
+            .link(reason, swapped, level, self.predecessor_hash, y_root);
 
         // Early conflict check: x_root's existing disequalities may already be
         // violated now that y's class has been merged in.
@@ -1364,16 +1167,8 @@ impl Egraph {
 
         // need to add the new disequalities into x_root
         // TODO: could also clean up some backtracking stuff here, probably want to factor this into its own function
-        let (x_root_disequalities_edge, y_root_disequalities_edge) = if x_root > y_root {
-            let split = self.proof_forest.split_at_mut(x_root as usize);
-            (&mut split.1[0], &split.0[y_root as usize])
-        } else {
-            let split = self.proof_forest.split_at_mut(y_root as usize);
-            (&mut split.0[x_root as usize], &split.1[0])
-        };
-
-        let y_root_disequalities = y_root_disequalities_edge.disequalities();
-        let x_root_disequalities = x_root_disequalities_edge.disequalities_mut();
+        let mut x_root_disequalities = self.forest.take_diseqs(x_root);
+        let y_root_disequalities = self.forest.edge(y_root).disequalities();
 
         // when we copy things over, make sure we only copy things over that are valid and that we are updating the hash/level -> this caused some very tricky bugs
         // TODO: write helper functions to make copying over hased things easier
@@ -1428,6 +1223,7 @@ impl Egraph {
                 x_root_disequalities.insert(*key, new_value);
             }
         }
+        self.forest.put_diseqs(x_root, x_root_disequalities);
 
         // No explicit sig_table removal phase needed: old entries keyed on y_root
         // become stale (unreachable by compute_signature after the union) and are
@@ -1472,75 +1268,6 @@ impl Egraph {
         );
 
         EgraphResult::ok()
-    }
-
-    /// Make vertex the root of its proof-forest tree.
-    fn make_root(&mut self, vertex: u32, proof_parent: ProofForestEdge) {
-        debug_println!(
-            16,
-            0,
-            "Making {} the root with proof_parent {}",
-            self.display_term(vertex),
-            proof_parent
-        );
-        let old_parent = self.proof_forest[vertex as usize].clone();
-        let disequalities = match old_parent {
-            ProofForestEdge::Root { disequalities, .. } => disequalities,
-            ProofForestEdge::Congruence {
-                size: _,
-                pairs,
-                parent,
-                child,
-                disequalities,
-                level,
-                hash,
-                children,
-            } => {
-                assert_eq!(child, vertex);
-                self.make_root(
-                    parent,
-                    ProofForestEdge::Congruence {
-                        size: 0,
-                        pairs,
-                        parent: vertex,
-                        child: parent,
-                        disequalities: DeterministicHashMap::new(),
-                        level,
-                        hash,
-                        children,
-                    },
-                );
-                disequalities
-            }
-            ProofForestEdge::Equality {
-                term,
-                parent,
-                child,
-                disequalities,
-                level,
-                hash,
-                children,
-                ..
-            } => {
-                assert_eq!(child, vertex);
-                self.make_root(
-                    parent,
-                    ProofForestEdge::Equality {
-                        size: 0,
-                        term,
-                        parent: vertex,
-                        child: parent,
-                        disequalities: DeterministicHashMap::new(),
-                        level,
-                        hash,
-                        children,
-                    },
-                );
-                disequalities
-            }
-        };
-        let new_proof_parent = proof_parent.set_disequalities(disequalities);
-        self.proof_forest[vertex as usize] = new_proof_parent;
     }
 
     /// E-matching: given a partial assignment and trigger-term pairs, find all
@@ -1737,7 +1464,7 @@ impl Egraph {
 }
 
 /// Checks if the hash is still valid at the given level
-pub(super) fn valid_hash(hash: u32, level: usize, predecessor_level: &[u32]) -> bool {
+pub(crate) fn valid_hash(hash: u32, level: usize, predecessor_level: &[u32]) -> bool {
     debug_println!(
         5,
         0,

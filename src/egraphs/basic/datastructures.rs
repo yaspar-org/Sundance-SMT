@@ -7,7 +7,7 @@ use std::{cmp::Ordering, fmt};
 
 /// Keeps track of disequalities used between multiple terms
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct DisequalTerm {
+pub(crate) struct DisequalTerm {
     pub(super) term: u32,
     pub(super) level: usize,
     pub(super) diseq_lit: i32,

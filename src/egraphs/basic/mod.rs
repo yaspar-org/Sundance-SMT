@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-mod datastructures;
+pub(crate) mod datastructures;
 pub mod egraph;
-mod proofforest;
+pub(crate) mod proofforest;
 pub mod repr;

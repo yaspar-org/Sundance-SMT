@@ -12,7 +12,7 @@ use std::fmt;
 /// Each edge is either a root (i.e. it has not parent)
 /// or is created by an equality or
 #[derive(Debug, Clone)]
-pub(super) enum ProofForestEdge {
+pub(crate) enum ProofForestEdge {
     /// Represents being the root
     Root {
         size: u32, // TODO: I don't know of a good way to recover the size when backtracking, so I need to figure out an efficient way to do this or maybe just remove size
@@ -111,55 +111,7 @@ impl fmt::Display for ProofForestEdge {
     }
 }
 
-// TODO: equality used in comparison in proof_forest_backtrack, we don't want to actually compare disequalities because that could changes
-impl PartialEq for ProofForestEdge {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (
-                ProofForestEdge::Root { child: child1, .. },
-                ProofForestEdge::Root { child: child2, .. },
-            ) => child1 == child2,
-            (
-                ProofForestEdge::Equality {
-                    term: term1,
-                    parent: parent1,
-                    child: child1,
-                    ..
-                },
-                ProofForestEdge::Equality {
-                    term: term2,
-                    parent: parent2,
-                    child: child2,
-                    ..
-                },
-            ) => term1 == term2 && parent1 == parent2 && child1 == child2,
-            (
-                ProofForestEdge::Congruence {
-                    parent: parent1,
-                    child: child1,
-                    ..
-                },
-                ProofForestEdge::Congruence {
-                    parent: parent2,
-                    child: child2,
-                    ..
-                },
-            ) => parent1 == parent2 && child1 == child2,
-            _ => false,
-        }
-    }
-}
-
 impl ProofForestEdge {
-    /// Get the child of any ProofForestEdge
-    pub(super) fn get_child(&self) -> u32 {
-        match self {
-            ProofForestEdge::Root { child, .. }
-            | ProofForestEdge::Equality { child, .. }
-            | ProofForestEdge::Congruence { child, .. } => *child,
-        }
-    }
-
     /// Get the parent of a ProofForestEdge
     pub(super) fn get_parent(&self) -> u32 {
         match self {
@@ -170,155 +122,42 @@ impl ProofForestEdge {
     }
 
     /// Get a reference to the disequalities vector for any ProofForestEdge variant
-    pub(super) fn disequalities(&self) -> &DeterministicHashMap<u32, DisequalTerm> {
+    pub(crate) fn disequalities(&self) -> &DeterministicHashMap<u32, DisequalTerm> {
         match self {
             ProofForestEdge::Root { disequalities, .. } => disequalities,
             ProofForestEdge::Equality { disequalities, .. } => disequalities,
             ProofForestEdge::Congruence { disequalities, .. } => disequalities,
-        }
-    }
-
-    /// Get a mutable reference to the disequalities vector for any ProofForestEdge variant
-    pub(super) fn disequalities_mut(&mut self) -> &mut DeterministicHashMap<u32, DisequalTerm> {
-        match self {
-            ProofForestEdge::Root { disequalities, .. } => disequalities,
-            ProofForestEdge::Equality { disequalities, .. } => disequalities,
-            ProofForestEdge::Congruence { disequalities, .. } => disequalities,
-        }
-    }
-
-    /// Set the disequalities in a ProofForestEdge
-    pub(super) fn set_disequalities(
-        self,
-        diseq: DeterministicHashMap<u32, DisequalTerm>,
-    ) -> ProofForestEdge {
-        match self {
-            ProofForestEdge::Root {
-                size,
-                child,
-                children,
-                ..
-            } => ProofForestEdge::Root {
-                size,
-                child,
-                disequalities: diseq,
-                children,
-            },
-            ProofForestEdge::Equality {
-                term,
-                size,
-                parent,
-                child,
-                level,
-                hash,
-                children,
-                ..
-            } => ProofForestEdge::Equality {
-                term,
-                size,
-                parent,
-                child,
-                level,
-                hash,
-                disequalities: diseq,
-                children,
-            },
-            ProofForestEdge::Congruence {
-                pairs,
-                size,
-                parent,
-                child,
-                level,
-                hash,
-                children,
-                ..
-            } => ProofForestEdge::Congruence {
-                pairs,
-                size,
-                parent,
-                child,
-                level,
-                hash,
-                disequalities: diseq,
-                children,
-            },
-        }
-    }
-
-    /// Set the parent and child fields of a non-root edge.
-    pub(super) fn with_parent(
-        self,
-        parent: u32,
-        new_child: u32,
-        level: usize,
-        hash: u32,
-    ) -> ProofForestEdge {
-        match self {
-            ProofForestEdge::Root { .. } => {
-                panic!("Cannot add a parent to a root");
-            }
-            ProofForestEdge::Congruence {
-                size,
-                pairs,
-                disequalities,
-                children,
-                ..
-            } => ProofForestEdge::Congruence {
-                size,
-                pairs,
-                parent,
-                child: new_child,
-                disequalities,
-                level,
-                hash,
-                children,
-            },
-            ProofForestEdge::Equality {
-                size,
-                term,
-                disequalities,
-                children,
-                ..
-            } => ProofForestEdge::Equality {
-                size,
-                term,
-                parent,
-                child: new_child,
-                disequalities,
-                level,
-                hash,
-                children,
-            },
         }
     }
 
     /// Add a single disequality to a ProofForestEdge
-    pub(super) fn add_disequality(&mut self, key: u32, t: DisequalTerm, hash_level_map: &[u32]) {
+    #[cfg(test)]
+    fn add_disequality(&mut self, key: u32, t: DisequalTerm, hash_level_map: &[u32]) {
         let disequalities = match self {
-            ProofForestEdge::Root { disequalities, .. } => disequalities, // TODO: not sure if I want this clone here, but its kind've hard to do references for disequalities
+            ProofForestEdge::Root { disequalities, .. } => disequalities,
             ProofForestEdge::Equality { disequalities, .. } => disequalities,
             ProofForestEdge::Congruence { disequalities, .. } => disequalities,
         };
-        // will only insert a disequality if is not already in the map
-        // or if the hash is outdated (i.e. we have already backtracked on this disequality).
-        // Use the same validity test as everywhere else (`valid_hash`): an entry recorded
-        // after a backtrack to a level above its own carries a hash *greater* than
-        // `hash_level_map[level]` and is still in force. Treating it as outdated would
-        // replace it with this (higher-level) disequality, and backtracking past that
-        // level would then leave the class with no record of the still-asserted one.
-        if let Some(disequality) = disequalities.get(&key) {
-            if !valid_hash(disequality.hash, disequality.level, hash_level_map) {
-                debug_println!(
-                    5,
-                    0,
-                    "We are inserting a disequality {:?} with key {}",
-                    t,
-                    key
-                );
-                // should only insert if the key hash is outdated (i.e. we have backtracked on this)
-                disequalities.insert(key, t);
-            }
-        } else {
+        add_disequality_to(disequalities, key, t, hash_level_map);
+    }
+}
+
+/// Add a single disequality to the disequalities of a proof-forest node.
+pub(super) fn add_disequality_to(
+    disequalities: &mut DeterministicHashMap<u32, DisequalTerm>,
+    key: u32,
+    t: DisequalTerm,
+    hash_level_map: &[u32],
+) {
+    // will only insert a disequality if is not already in the map
+    // or if the hash is outdated (i.e. we have already backtracked on this disequality).
+    // Use the same validity test as everywhere else (`valid_hash`): an entry recorded
+    // after a backtrack to a level above its own carries a hash *greater* than
+    // `hash_level_map[level]` and is still in force. Treating it as outdated would
+    // replace it with this (higher-level) disequality, and backtracking past that
+    // level would then leave the class with no record of the still-asserted one.
+    if let Some(disequality) = disequalities.get(&key) {
+        if !valid_hash(disequality.hash, disequality.level, hash_level_map) {
             debug_println!(
                 5,
                 0,
@@ -326,10 +165,37 @@ impl ProofForestEdge {
                 t,
                 key
             );
-            // should only insert if there is not a value for key
+            // should only insert if the key hash is outdated (i.e. we have backtracked on this)
             disequalities.insert(key, t);
         }
+    } else {
+        debug_println!(
+            5,
+            0,
+            "We are inserting a disequality {:?} with key {}",
+            t,
+            key
+        );
+        // should only insert if there is not a value for key
+        disequalities.insert(key, t);
     }
+}
+
+/// The disequalities of `e` that are still in force (`valid_hash`).
+pub(crate) fn valid_disequalities(
+    e: &ProofForestEdge,
+    predecessor_level: &[u32],
+) -> DeterministicHashMap<u32, DisequalTerm> {
+    let mut new_disequalities = DeterministicHashMap::new();
+    for (k, v) in e.disequalities().iter() {
+        if valid_hash(v.hash, v.level, predecessor_level) {
+            debug_println!(11, 0, "Keeping disequality {}: {}", k, v);
+            new_disequalities.insert(*k, v.clone());
+        } else {
+            debug_println!(11, 0, "Removing disequality {}: {} from {}", k, v, e);
+        }
+    }
+    new_disequalities
 }
 
 #[cfg(test)]

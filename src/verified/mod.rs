@@ -54,6 +54,9 @@ pub mod skolem;
 // `unused_braces`: Verus's `global size_of` expands to a braced constant in plain builds.
 #[allow(dead_code, unused_braces)]
 pub mod term_table;
+// The verified proof forest of the e-graph.
+#[allow(dead_code)]
+pub(crate) mod proof_forest;
 // The verified `make_eq` and literal -> term lookup.
 pub mod term_lits;
 // The verified glue to CaDiCaL: the clause choke points, the global ghost invariant and the
