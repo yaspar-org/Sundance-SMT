@@ -8,7 +8,8 @@
 //! * input clauses (before `solve()`): `main` buffers the input CNF ([`Glue::encode_input`]) and the side constraints ([`Glue::side_constraints`]), and `cdcl.rs` gives
 //!   them to CaDiCaL with [`Glue::add_buffered`], which calls `cadical_spec::add_clause`;
 //! * external clauses (the propagator, during `solve()`): [`Glue::push_valid`],
-//!   [`Glue::push_proved`] (e-graph conflicts, `euf::conflict_clause`) and
+//!   [`Glue::push_proved`] (e-graph conflicts, including the Nelson–Oppen probe
+//!   conflicts, `euf::conflict_clause`) and
 //!   [`Glue::push_buffered`] (quantifier instances, `instance.rs`), and the admitted choke
 //!   points [`Glue::push_theory`] and [`Glue::push_buffered`], and the Skolemization batch
 //!   [`Glue::push_skolem_batch`]. CaDiCaL pulls them with [`Glue::next_lit`].
@@ -592,7 +593,7 @@ impl Glue {
     }
 
     /// The theory-lemma choke point (`CustomExternalPropagator::queue_theory_clause`):
-    /// e-graph, arithmetic, Nelson–Oppen and datatype conflicts and lemmas.
+    /// arithmetic conflicts, Nelson–Oppen trichotomies, and datatype conflicts and lemmas.
     pub fn push_theory(&mut self, cache: &CNFCache, c: Vec<i32>)
         requires
             old(self).inv(),

@@ -827,7 +827,8 @@ proof fn lemma_valid_same_lits(sig: Sig, lits: LitMap, c: Seq<i32>, d: Seq<i32>)
 /// (`explanation_lits`), then the tail (`make_eq(a, b)`, `¬l`, or nothing), without repeated
 /// literals.
 ///
-/// Call-site obligations (unverified caller `process_assignment`): `slots_link` (S6) for the
+/// Call-site obligations (unverified callers `process_assignment` and the Nelson–Oppen
+/// probe in `CustomExternalPropagator::cb_check_found_model`): `slots_link` (S6) for the
 /// slots the conflict was found in; `claims_ok` (S7) for the e-graph's claims; and that the ids
 /// the conflict cites stand for terms of one sort (`pairs_ok`, and `pair_ok(a, b)` for an
 /// equation tail), as for `explanation_lits`.

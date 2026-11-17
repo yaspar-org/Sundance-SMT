@@ -165,12 +165,14 @@ fn build_conflict_clause(solver_state: &mut SolverState, cycle_edges: &[Edge]) -
         let this_child = cycle_edges[i].child_eid;
         let next_parent = cycle_edges[(i + 1) % n].parent_eid;
 
-        if let Some(equalities) = solver_state
+        // The two are in one class (the graph is built over class roots), so the
+        // explanation exists. Dropping it would leave the clause without the
+        // equalities the cycle depends on.
+        let equalities = solver_state
             .egraph
             .explain_equality(this_child, next_parent)
-        {
-            clause.extend(solver_state.explanation_lits(&equalities));
-        }
+            .expect("occurs check: a cycle edge's child and the next parent are not in one class");
+        clause.extend(solver_state.explanation_lits(&equalities));
     }
 
     // Dedup: the same literal can appear on multiple edges.

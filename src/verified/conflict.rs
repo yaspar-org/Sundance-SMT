@@ -108,20 +108,6 @@ impl EufConflict {
         (self.a, self.b)
     }
 
-    /// The literal that asserted the pair's disequality, for [`Tail::Lit`].
-    pub(crate) fn diseq_lit(&self) -> (r: Option<i32>)
-        ensures
-            r == (match self.tail() {
-                Tail::Lit(l) => Some(l),
-                _ => None,
-            }),
-    {
-        match self.tail {
-            Tail::Lit(l) => Some(l),
-            _ => None,
-        }
-    }
-
     /// How the clause ends.
     pub(crate) fn tail_ref(&self) -> (r: &Tail)
         ensures

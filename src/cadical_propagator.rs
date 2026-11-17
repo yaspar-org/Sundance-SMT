@@ -906,13 +906,11 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
                         self.emit_trichotomy_for_pair(x_uid, y_uid);
                     }
 
-                    let mut conflict_clause: Vec<i32> =
-                        self.solver_state.explanation_lits(conflict.equalities());
-                    if let Some(lit) = conflict.diseq_lit() {
-                        conflict_clause.push(-lit);
-                    }
-
-                    self.queue_theory_clause(conflict_clause, Theory::Background);
+                    // Proved valid (`euf::conflict_clause`): the probe merge is an
+                    // `Equality` edge, so if the explanation uses it, its equation is
+                    // among the negated hypotheses of the clause.
+                    let clause = self.solver_state.conflict_clause(conflict);
+                    self.queue_proved_clause(&clause, Theory::Background);
                 }
                 self.sync_new_vars();
 
