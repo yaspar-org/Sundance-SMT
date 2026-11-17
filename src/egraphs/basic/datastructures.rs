@@ -8,11 +8,11 @@ use std::{cmp::Ordering, fmt};
 /// Keeps track of disequalities used between multiple terms
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct DisequalTerm {
-    pub(super) term: u32,
-    pub(super) level: usize,
-    pub(super) diseq_lit: i32,
-    pub(super) hash: u32,
-    pub(super) original_disequality: (u32, u32),
+    pub(crate) term: u32,
+    pub(crate) level: usize,
+    pub(crate) diseq_lit: i32,
+    pub(crate) hash: u32,
+    pub(crate) original_disequality: (u32, u32),
 }
 
 impl fmt::Display for DisequalTerm {

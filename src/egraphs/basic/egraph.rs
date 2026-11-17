@@ -1,15 +1,14 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use super::datastructures::{CanonicalOp, DisequalTerm, Predecessor};
+use super::datastructures::{CanonicalOp, Predecessor};
 use super::proofforest::*;
 use super::repr::{Children, Op, Pattern, PatternId, TermEntry, TermSlot};
 use crate::debug_println;
 use crate::egraphs::traits::{Conflict, EgraphResult, EgraphTrait, Lit};
-use crate::log::is_important;
-use crate::utils::{
-    DeterministicHashMap, DeterministicHashSet, FastDeterministicHashMap, FastDeterministicHashSet,
-};
+use crate::utils::{DeterministicHashMap, DeterministicHashSet, FastDeterministicHashMap};
+use crate::verified::conflict::{Check, clash_conflict, diseq_conflict, stored_conflict};
+use crate::verified::explain::{Explanation, explain};
 use crate::verified::proof_forest::{ProofForest, UnionReason};
 use std::default::Default;
 use std::fmt;
@@ -256,15 +255,6 @@ pub(crate) struct EgraphStats {
     pub(crate) merges: u64,
 }
 
-/// What the proof-forest path between two terms of one class shows directly.
-struct PathExplanation {
-    /// The asserted equalities on the path.
-    equalities: Vec<(u32, u32)>,
-    /// The argument pairs of the congruence edges on the path, which need
-    /// explanations of their own.
-    congruence_pairs: Vec<(u32, u32)>,
-}
-
 impl Default for Egraph {
     fn default() -> Self {
         Self::new()
@@ -483,24 +473,11 @@ impl Egraph {
         self.forest.find_with_level(x, highest_level, highest_hash)
     }
 
-    /// Adds a disequality between t1 and t2 to the egraph
+    /// Adds a disequality between t1 and t2 to the egraph: an entry at each class root, keyed
+    /// by the other root (verified, `ProofForest::add_disequality`).
     fn add_disequality(&mut self, t1: u32, t2: u32, diseq_lit: i32, level: usize, hash: u32) {
         let t1_root = self.find(t1);
         let t2_root = self.find(t2);
-        let disequality1 = DisequalTerm {
-            term: t2_root,
-            diseq_lit,
-            level,
-            hash,
-            original_disequality: (t1, t2),
-        };
-        let disequality2 = DisequalTerm {
-            term: t1_root,
-            diseq_lit,
-            level,
-            hash,
-            original_disequality: (t1, t2),
-        };
         debug_println!(
             12,
             0,
@@ -510,30 +487,20 @@ impl Egraph {
             level,
             hash
         );
-        assert!(t2_root == disequality1.term);
-        assert!(t1_root != disequality1.term);
-        let mut t1_disequalities = self.forest.take_diseqs(t1_root);
-        add_disequality_to(
-            &mut t1_disequalities,
-            t2_root,
-            disequality1.clone(),
+        assert!(t1_root != t2_root);
+        self.forest.add_disequality(
+            (t1_root, t2_root),
+            (t1, t2),
+            diseq_lit,
+            level,
+            hash,
             &self.predecessor_level,
         );
-        self.forest.put_diseqs(t1_root, t1_disequalities);
-        assert!(t1_root == disequality2.term);
-        assert!(t2_root != disequality2.term);
-        let mut t2_disequalities = self.forest.take_diseqs(t2_root);
-        add_disequality_to(
-            &mut t2_disequalities,
-            t1_root,
-            disequality2.clone(),
-            &self.predecessor_level,
-        );
-        self.forest.put_diseqs(t2_root, t2_disequalities);
     }
 
-    /// Checks if term t is equal to itself
-    fn check_self_disequality(&self, t: u32) -> Option<DisequalTerm> {
+    /// Finds a disequality of the class root `t` whose other side is now in `t`'s class, and
+    /// returns its key.
+    fn check_self_disequality(&self, t: u32) -> Option<u32> {
         assert!(t == self.find(t));
         debug_println!(
             19,
@@ -585,7 +552,7 @@ impl Egraph {
                     self.display_term(disequality.original_disequality.1)
                 );
                 // we expect the two terms in the disequality to be equal to each other
-                return Some(disequality.clone());
+                return Some(*key);
             }
         }
         None
@@ -697,8 +664,15 @@ impl Egraph {
         }
     }
 
-    /// Explain why u ≡ v by walking the proof forest to their least common ancestor.
-    /// Returns None if u and v are not in the same equivalence class.
+    /// Explain why u ≡ v by walking the proof forest to their least common ancestor
+    /// (verified: `explain::explain`). Returns None if u and v are not in the same
+    /// equivalence class.
+    ///
+    /// Each pair is explained once: the explanation of a congruence edge is the
+    /// explanations of its argument pairs, and those sub-proofs are shared across the
+    /// proof DAG. Recursing into them without a memo explored the DAG as a tree (85% of
+    /// the samples 27 levels deep on PagedBetreeRefinement_v.25). Z3's explain_eq marks
+    /// each pair.
     fn leastcommonancestor(&self, u: u32, v: u32) -> Option<Vec<(u32, u32)>> {
         debug_println!(
             11,
@@ -707,43 +681,15 @@ impl Egraph {
             self.display_term(u),
             self.display_term(v)
         );
-        // Each pair is explained once: the explanation of a congruence edge
-        // is the explanations of its argument pairs, and those sub-proofs are
-        // shared across the proof DAG. Recursing into them without a memo
-        // explored the DAG as a tree (85% of the samples 27 levels deep on
-        // PagedBetreeRefinement_v.25). Z3's explain_eq marks each pair.
-        //
-        // The walk is a depth-first search that visits the argument pairs in
-        // order, so the equalities come out in the order of the former
-        // recursion, without its duplicates. A pair that is still open when it
-        // is needed again explains itself: the proof forest is broken and the
-        // conflict clause would be unsound, so that panics.
-        enum Step {
-            Explain(u32, u32),
-            Close((u32, u32)),
-        }
-        let mut explained: FastDeterministicHashSet<(u32, u32)> =
-            FastDeterministicHashSet::default();
-        let mut open: FastDeterministicHashSet<(u32, u32)> = FastDeterministicHashSet::default();
-        let mut work = vec![Step::Explain(u, v)];
-        let mut final_proof: Vec<(u32, u32)> = Vec::new();
-        let mut in_proof: FastDeterministicHashSet<(u32, u32)> =
-            FastDeterministicHashSet::default();
-        let mut first = true;
-        while let Some(step) = work.pop() {
-            let (a, b) = match step {
-                Step::Explain(a, b) => (a, b),
-                Step::Close(key) => {
-                    open.remove(&key);
-                    explained.insert(key);
-                    continue;
-                }
-            };
-            let key = if a < b { (a, b) } else { (b, a) };
-            if explained.contains(&key) {
-                continue;
+        match explain(&self.forest, u, v) {
+            Explanation::Equal(equalities) => {
+                debug_println!(11, 1, "The explanation is: {:?}", equalities);
+                Some(equalities)
             }
-            if !open.insert(key) {
+            Explanation::Unrelated => None,
+            // A pair that is still open when it is needed again explains itself: the
+            // proof forest is broken and the conflict clause would be unsound.
+            Explanation::Circular(a, b) => {
                 debug_println!(11, 0, "We have the proof forest :{}", self);
                 panic!(
                     "Circular explanation: explaining {} = {} needs {} = {} itself",
@@ -753,142 +699,19 @@ impl Egraph {
                     self.display_term(b)
                 );
             }
-            work.push(Step::Close(key));
-            match self.leastcommonancestor_helper(a, b, open.len()) {
-                None if first => return None,
-                // A congruence edge whose arguments are not in one class: the
-                // conflict clause would miss the equalities behind that edge.
-                None => {
-                    debug_println!(11, 0, "We have the proof forest :{}", self);
-                    panic!(
-                        "Unexplained congruence: explaining {} = {} needs {} = {}, which are not in one class",
-                        self.display_term(u),
-                        self.display_term(v),
-                        self.display_term(a),
-                        self.display_term(b)
-                    );
-                }
-                Some(PathExplanation {
-                    equalities,
-                    congruence_pairs,
-                }) => {
-                    for e in equalities {
-                        if in_proof.insert(e) {
-                            final_proof.push(e);
-                        }
-                    }
-                    work.extend(
-                        congruence_pairs
-                            .into_iter()
-                            .rev()
-                            .map(|(x, y)| Step::Explain(x, y)),
-                    );
-                }
-            }
-            first = false;
-        }
-        Some(final_proof)
-    }
-
-    /// The path explanation of `u = v`, or `None` when `u` and `v` are not in
-    /// one class. The caller explains its congruence pairs in turn.
-    fn leastcommonancestor_helper(&self, u: u32, v: u32, indent: usize) -> Option<PathExplanation> {
-        debug_println!(
-            20,
-            indent,
-            "checking the equality of {} and {}",
-            self.display_term(u),
-            self.display_term(v)
-        );
-        let mut visited = FastDeterministicHashSet::default();
-
-        let mut path_from_u: Vec<u32> = vec![];
-        let mut curr = u;
-
-        loop {
-            visited.insert(curr);
-            if let ProofForestEdge::Root { .. } = self.forest.edge(curr) {
-                break;
-            }
-            path_from_u.push(curr);
-            curr = self.forest.edge(curr).get_parent();
-        }
-
-        let mut path_from_v: Vec<u32> = vec![];
-        curr = v;
-        loop {
-            if visited.contains(&curr) {
-                break;
-            }
-            if let ProofForestEdge::Root { .. } = self.forest.edge(curr) {
-                return None;
-            }
-            path_from_v.push(curr);
-            curr = self.forest.edge(curr).get_parent();
-        }
-        let lca = curr;
-
-        assert!(visited.contains(&curr));
-
-        let mut final_proof = vec![];
-        let mut proof_congruences: Vec<&[(u32, u32)]> = vec![];
-
-        let proof_nodes = path_from_u
-            .iter()
-            .take_while(|&&node| node != lca)
-            .chain(path_from_v.iter());
-
-        debug_println!(16, indent + 1, "We have the proof:");
-        for &node in proof_nodes {
-            match self.forest.edge(node) {
-                ProofForestEdge::Root { .. } => {
-                    eprintln!("ERROR: Root should not be processed");
-                    std::process::exit(1);
-                }
-                ProofForestEdge::Congruence { pairs, .. } => {
-                    if is_important(20) {
-                        debug_println!(20, indent + 12, "Congruence ");
-                        for &(t1, t2) in pairs.iter() {
-                            debug_println!(
-                                20,
-                                indent + 12,
-                                "{} [{}] ~ {} [{}] ",
-                                self.display_term(t1),
-                                t1,
-                                self.display_term(t2),
-                                t2
-                            );
-                        }
-                    }
-                    proof_congruences.push(pairs.as_slice());
-                }
-                ProofForestEdge::Equality { term, .. } => {
-                    if let Some(&(t1, t2)) = term.as_ref() {
-                        debug_println!(
-                            20,
-                            indent + 12,
-                            "Equality {} [{}] = {} [{}]",
-                            self.display_term(t1),
-                            t1,
-                            self.display_term(t2),
-                            t2
-                        );
-                        final_proof.push((t1, t2));
-                        debug_println!(
-                            11,
-                            1,
-                            "We have the current final proof is: {:?}",
-                            final_proof
-                        )
-                    }
-                }
+            // A congruence edge whose arguments are not in one class: the conflict clause
+            // would miss the equalities behind that edge.
+            Explanation::Unexplained(a, b) => {
+                debug_println!(11, 0, "We have the proof forest :{}", self);
+                panic!(
+                    "Unexplained congruence: explaining {} = {} needs {} = {}, which are not in one class",
+                    self.display_term(u),
+                    self.display_term(v),
+                    self.display_term(a),
+                    self.display_term(b)
+                );
             }
         }
-
-        Some(PathExplanation {
-            equalities: final_proof,
-            congruence_pairs: proof_congruences.into_iter().flatten().copied().collect(),
-        })
     }
 
     /// Assert t1 = t2 at the current decision level.
@@ -898,18 +721,63 @@ impl Egraph {
         self.cc_union(UnionReason::Equality(t1, t2), level)
     }
 
+    /// The conflict of a check, if any; panics if the check failed (a broken proof forest:
+    /// the conflict clause would be unsound).
+    fn checked(&self, check: Check) -> Option<Conflict> {
+        match check {
+            Check::Consistent => None,
+            Check::Conflict(c) => Some(c),
+            Check::Failed(Explanation::Circular(a, b), u, v) => {
+                debug_println!(11, 0, "We have the proof forest :{}", self);
+                panic!(
+                    "Circular explanation: explaining {} = {} needs {} = {} itself",
+                    self.display_term(u),
+                    self.display_term(v),
+                    self.display_term(a),
+                    self.display_term(b)
+                );
+            }
+            Check::Failed(Explanation::Unexplained(a, b), u, v) => {
+                debug_println!(11, 0, "We have the proof forest :{}", self);
+                panic!(
+                    "Unexplained congruence: explaining {} = {} needs {} = {}, which are not in one class",
+                    self.display_term(u),
+                    self.display_term(v),
+                    self.display_term(a),
+                    self.display_term(b)
+                );
+            }
+            Check::Failed(_, u, v) => panic!(
+                "Should have found a equality between {} [root: {}] and {} [root: {}]",
+                self.display_term(u),
+                self.display_term(self.find(u)),
+                self.display_term(v),
+                self.display_term(self.find(v)),
+            ),
+            Check::Missing => panic!("the violated disequality is not stored"),
+        }
+    }
+
     /// Assert t1 ≠ t2 at the current decision level.
     /// Returns a conflict if t1 and t2 are already in the same equivalence class.
     fn assert_disequal(&mut self, t1: u32, t2: u32, diseq_lit: i32) -> EgraphResult<u32> {
+        self.assert_disequal_from(t1, t2, diseq_lit, false)
+    }
+
+    /// Assert t1 ≠ t2, asserted by `diseq_lit` (a `distinct` atom if `distinct`). A conflict
+    /// ends with `¬diseq_lit` for a `distinct` atom, and with the equation `(= t1 t2)` otherwise.
+    fn assert_disequal_from(
+        &mut self,
+        t1: u32,
+        t2: u32,
+        diseq_lit: i32,
+        distinct: bool,
+    ) -> EgraphResult<u32> {
         let level = self.decision_level;
-        if let Some(equalities) = self.leastcommonancestor(t1, t2) {
-            // diseq_lit is None: the disequality being asserted is implicit in the
-            // conflict (the caller reconstructs it from the assertion context).
-            return EgraphResult::with_conflict(Conflict {
-                equalities,
-                disequality: (t1, t2),
-                diseq_lit: None,
-            });
+        let check = diseq_conflict(&mut self.forest, t1, t2, diseq_lit, distinct);
+        if let Some(conflict) = self.checked(check) {
+            debug_println!(11, 1, "The explanation is: {:?}", conflict.equalities());
+            return EgraphResult::with_conflict(conflict);
         }
         let hash = self.predecessor_hash;
         self.add_disequality(t1, t2, diseq_lit, level, hash);
@@ -920,7 +788,7 @@ impl Egraph {
     fn assert_distinct(&mut self, terms: &[u32], diseq_lit: i32) -> EgraphResult<u32> {
         for i in 0..terms.len() {
             for j in i + 1..terms.len() {
-                let result = self.assert_disequal(terms[i], terms[j], diseq_lit);
+                let result = self.assert_disequal_from(terms[i], terms[j], diseq_lit, true);
                 if result.conflict.is_some() {
                     return result;
                 }
@@ -1063,37 +931,14 @@ impl Egraph {
 
         // Two distinct constants merged — immediate conflict since constant
         // disequality is implicit (no SAT literal needed).
+        // The explanation is the path from `x` to its root, the merge reason, and the path
+        // from `y` to its root (verified, `conflict::clash_conflict`).
         if x_root_is_const && y_root_is_const {
             debug_assert!(self.display_term(x_root) != self.display_term(y_root));
-            let mut equalities = Vec::new();
-            if x != x_root
-                && let Some(path) = self.leastcommonancestor(x, x_root)
-            {
-                equalities.extend(path);
+            match self.checked(clash_conflict(&self.forest, reason)) {
+                Some(conflict) => return EgraphResult::with_conflict(conflict),
+                None => panic!("constant clash not confirmed"),
             }
-            // Explain the current merge from its reason
-            match reason {
-                UnionReason::Equality(t1, t2) => {
-                    equalities.push((t1, t2));
-                }
-                UnionReason::Congruence(a, b) => {
-                    for (a, b) in self.forest.congruence_pairs(a, b) {
-                        if let Some(path) = self.leastcommonancestor(a, b) {
-                            equalities.extend(path);
-                        }
-                    }
-                }
-            }
-            if y != y_root
-                && let Some(path) = self.leastcommonancestor(y, y_root)
-            {
-                equalities.extend(path);
-            }
-            return EgraphResult::with_conflict(Conflict {
-                equalities,
-                disequality: (x_root, y_root),
-                diseq_lit: None,
-            });
         }
 
         self.stats.merges += 1;
@@ -1144,31 +989,21 @@ impl Egraph {
 
         // Early conflict check: x_root's existing disequalities may already be
         // violated now that y's class has been merged in.
-        if let Some(disequality) = self.check_self_disequality(x_root) {
-            if let Some(equalities) = self.leastcommonancestor(
-                disequality.original_disequality.0,
-                disequality.original_disequality.1,
-            ) {
-                return EgraphResult::with_conflict(Conflict {
-                    equalities,
-                    disequality: disequality.original_disequality,
-                    diseq_lit: Some(disequality.diseq_lit),
-                });
-            } else {
-                panic!(
-                    "Should have found a equality between {} [root: {}] and {} [root: {}]",
-                    self.display_term(disequality.original_disequality.0),
-                    self.display_term(self.find(disequality.original_disequality.0)),
-                    self.display_term(disequality.original_disequality.1),
-                    self.display_term(self.find(disequality.original_disequality.1)),
-                );
+        // The entry is read back and explained by verified code (`conflict::stored_conflict`).
+        if let Some(key) = self.check_self_disequality(x_root) {
+            match self.checked(stored_conflict(&self.forest, x_root, key)) {
+                Some(conflict) => return EgraphResult::with_conflict(conflict),
+                None => panic!("violated disequality not confirmed"),
             }
         }
 
         // need to add the new disequalities into x_root
         // TODO: could also clean up some backtracking stuff here, probably want to factor this into its own function
-        let mut x_root_disequalities = self.forest.take_diseqs(x_root);
+        // The entries are copied by verified code (`ProofForest::copy_diseq`), which keeps each
+        // entry's literal with its pair; this loop only decides which, and with what level.
+        let x_root_disequalities = self.forest.edge(x_root).disequalities();
         let y_root_disequalities = self.forest.edge(y_root).disequalities();
+        let mut copies: Vec<(u32, usize, u32)> = Vec::new();
 
         // when we copy things over, make sure we only copy things over that are valid and that we are updating the hash/level -> this caused some very tricky bugs
         // TODO: write helper functions to make copying over hased things easier
@@ -1184,13 +1019,6 @@ impl Egraph {
                     (level, self.predecessor_level[level])
                 };
 
-                let new_value = DisequalTerm {
-                    term: value.term,
-                    diseq_lit: value.diseq_lit,
-                    level: diseq_level,
-                    hash: diseq_hash,
-                    original_disequality: value.original_disequality,
-                };
                 // this assert is obviously not true as x_root_disequalities could contain key
                 // but then why is it not a problem that we are overwriting it
                 // assert!(!x_root_disequalities.contains_key(key));
@@ -1204,7 +1032,7 @@ impl Egraph {
                         0,
                         "Skipping disequality {} : {} to {} at level {}",
                         key,
-                        new_value,
+                        value,
                         x_root,
                         level
                     );
@@ -1214,16 +1042,21 @@ impl Egraph {
                 debug_println!(
                     12,
                     0,
-                    "Adding disequality {} : {} to {} at level {}",
+                    "Adding disequality {} : {} to {} at level {} (level {}, hash {})",
                     key,
-                    new_value,
+                    value,
                     x_root,
-                    level
+                    level,
+                    diseq_level,
+                    diseq_hash
                 );
-                x_root_disequalities.insert(*key, new_value);
+                copies.push((*key, diseq_level, diseq_hash));
             }
         }
-        self.forest.put_diseqs(x_root, x_root_disequalities);
+        for (key, diseq_level, diseq_hash) in copies {
+            self.forest
+                .copy_diseq(x_root, y_root, key, diseq_level, diseq_hash);
+        }
 
         // No explicit sig_table removal phase needed: old entries keyed on y_root
         // become stale (unreachable by compute_signature after the union) and are

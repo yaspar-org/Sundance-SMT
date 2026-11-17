@@ -112,15 +112,6 @@ impl fmt::Display for ProofForestEdge {
 }
 
 impl ProofForestEdge {
-    /// Get the parent of a ProofForestEdge
-    pub(super) fn get_parent(&self) -> u32 {
-        match self {
-            ProofForestEdge::Root { .. } => panic!("Root does not have a parent"),
-            ProofForestEdge::Equality { parent, .. }
-            | ProofForestEdge::Congruence { parent, .. } => *parent,
-        }
-    }
-
     /// Get a reference to the disequalities vector for any ProofForestEdge variant
     pub(crate) fn disequalities(&self) -> &DeterministicHashMap<u32, DisequalTerm> {
         match self {
@@ -129,96 +120,37 @@ impl ProofForestEdge {
             ProofForestEdge::Congruence { disequalities, .. } => disequalities,
         }
     }
-
-    /// Add a single disequality to a ProofForestEdge
-    #[cfg(test)]
-    fn add_disequality(&mut self, key: u32, t: DisequalTerm, hash_level_map: &[u32]) {
-        let disequalities = match self {
-            ProofForestEdge::Root { disequalities, .. } => disequalities,
-            ProofForestEdge::Equality { disequalities, .. } => disequalities,
-            ProofForestEdge::Congruence { disequalities, .. } => disequalities,
-        };
-        add_disequality_to(disequalities, key, t, hash_level_map);
-    }
 }
 
-/// Add a single disequality to the disequalities of a proof-forest node.
-pub(super) fn add_disequality_to(
-    disequalities: &mut DeterministicHashMap<u32, DisequalTerm>,
-    key: u32,
-    t: DisequalTerm,
-    hash_level_map: &[u32],
-) {
-    // will only insert a disequality if is not already in the map
-    // or if the hash is outdated (i.e. we have already backtracked on this disequality).
-    // Use the same validity test as everywhere else (`valid_hash`): an entry recorded
-    // after a backtrack to a level above its own carries a hash *greater* than
-    // `hash_level_map[level]` and is still in force. Treating it as outdated would
-    // replace it with this (higher-level) disequality, and backtracking past that
-    // level would then leave the class with no record of the still-asserted one.
-    if let Some(disequality) = disequalities.get(&key) {
-        if !valid_hash(disequality.hash, disequality.level, hash_level_map) {
-            debug_println!(
-                5,
-                0,
-                "We are inserting a disequality {:?} with key {}",
-                t,
-                key
-            );
-            // should only insert if the key hash is outdated (i.e. we have backtracked on this)
-            disequalities.insert(key, t);
-        }
-    } else {
-        debug_println!(
-            5,
-            0,
-            "We are inserting a disequality {:?} with key {}",
-            t,
-            key
-        );
-        // should only insert if there is not a value for key
-        disequalities.insert(key, t);
-    }
-}
-
-/// The disequalities of `e` that are still in force (`valid_hash`).
-pub(crate) fn valid_disequalities(
-    e: &ProofForestEdge,
+/// The keys of the disequalities in `disequalities` that are no longer in force
+/// (`valid_hash`), in key order.
+pub(crate) fn stale_disequalities(
+    disequalities: &DeterministicHashMap<u32, DisequalTerm>,
     predecessor_level: &[u32],
-) -> DeterministicHashMap<u32, DisequalTerm> {
-    let mut new_disequalities = DeterministicHashMap::new();
-    for (k, v) in e.disequalities().iter() {
+) -> Vec<u32> {
+    let mut stale = Vec::new();
+    for (k, v) in disequalities.iter() {
         if valid_hash(v.hash, v.level, predecessor_level) {
             debug_println!(11, 0, "Keeping disequality {}: {}", k, v);
-            new_disequalities.insert(*k, v.clone());
         } else {
-            debug_println!(11, 0, "Removing disequality {}: {} from {}", k, v, e);
+            debug_println!(11, 0, "Removing disequality {}: {}", k, v);
+            stale.push(*k);
         }
     }
-    new_disequalities
+    stale
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::verified::proof_forest::ProofForest;
 
-    fn diseq(diseq_lit: i32, level: usize, hash: u32) -> DisequalTerm {
-        DisequalTerm {
-            term: 7,
-            level,
-            diseq_lit,
-            hash,
-            original_disequality: (3, 7),
-        }
-    }
-
-    fn root() -> ProofForestEdge {
-        ProofForestEdge::Root {
-            size: 1,
-            child: 0,
-            disequalities: DeterministicHashMap::new(),
-            children: DeterministicHashSet::new(),
-        }
+    /// A forest with 8 slots.
+    fn forest() -> ProofForest {
+        let mut f = ProofForest::new();
+        f.grow();
+        f.grow();
+        f.grow();
+        f
     }
 
     /// A disequality recorded at level 2 after the solver had already backtracked
@@ -230,10 +162,11 @@ mod tests {
     fn add_disequality_keeps_valid_lower_level_entry() {
         // predecessor_level stamps per level: level 2 was last invalidated at hash 4.
         let stamps = [0, 0, 4, 4];
-        let mut edge = root();
-        edge.add_disequality(7, diseq(-10, 2, 5), &stamps);
-        edge.add_disequality(7, diseq(-11, 3, 5), &stamps);
-        assert_eq!(edge.disequalities()[&7].diseq_lit, -10);
+        let mut f = forest();
+        f.add_disequality((3, 7), (3, 7), -10, 2, 5, &stamps);
+        f.add_disequality((3, 7), (3, 7), -11, 3, 5, &stamps);
+        assert_eq!(f.edge(3).disequalities()[&7].diseq_lit, -10);
+        assert_eq!(f.edge(7).disequalities()[&3].diseq_lit, -10);
     }
 
     /// An entry whose level was backtracked over (hash older than the stamp) is
@@ -241,9 +174,26 @@ mod tests {
     #[test]
     fn add_disequality_replaces_outdated_entry() {
         let stamps = [0, 0, 6, 6];
-        let mut edge = root();
-        edge.add_disequality(7, diseq(-10, 2, 5), &stamps);
-        edge.add_disequality(7, diseq(-11, 2, 6), &stamps);
-        assert_eq!(edge.disequalities()[&7].diseq_lit, -11);
+        let mut f = forest();
+        f.add_disequality((3, 7), (3, 7), -10, 2, 5, &stamps);
+        f.add_disequality((3, 7), (3, 7), -11, 2, 6, &stamps);
+        assert_eq!(f.edge(3).disequalities()[&7].diseq_lit, -11);
+    }
+
+    /// Copying keeps an entry's literal and pair, with the new level and hash.
+    #[test]
+    fn copy_diseq_keeps_claim() {
+        let stamps = [0, 0, 6, 6];
+        let mut f = forest();
+        f.add_disequality((3, 7), (2, 6), -10, 2, 5, &stamps);
+        f.copy_diseq(1, 3, 7, 3, 9);
+        let d = &f.edge(1).disequalities()[&7];
+        assert_eq!(
+            (d.diseq_lit, d.original_disequality, d.level, d.hash),
+            (-10, (2, 6), 3, 9)
+        );
+        // No entry under that key: nothing is copied.
+        f.copy_diseq(1, 3, 5, 3, 9);
+        assert!(!f.edge(1).disequalities().contains_key(&5));
     }
 }

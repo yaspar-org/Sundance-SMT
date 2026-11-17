@@ -15,9 +15,10 @@ use crate::quantifiers::quantifier::QuantifierInstance::{Instantiation, Skolemiz
 use crate::quantifiers::quantifier::{
     PendingInstantiations, instantiate_quantifiers, materialize_next,
 };
-use crate::solver_state::{SolverState, process_assignment};
+use crate::solver_state::{AssignmentLemmas, SolverState, process_assignment};
 use crate::stats::SolverStats;
 use crate::utils::{DeterministicHashMap, DeterministicHashSet};
+use crate::verified::clause_buf::ClauseBuf;
 use crate::verified::glue::Glue;
 use cadical_sys::{CaDiCal, ExternalPropagator};
 use dashu::integer::IBig;
@@ -324,6 +325,17 @@ impl<'a> CustomExternalPropagator<'a> {
         self.glue.push_theory(&self.solver_state.cnf_cache, clause);
     }
 
+    /// Queue the proved clause of an e-graph conflict, with its proof step (no admit:
+    /// `Glue::push_proved`).
+    fn queue_proved_clause(&mut self, clause: &ClauseBuf, theory: Theory) {
+        let mut proof_tracer = self.proof_tracer.borrow_mut();
+        proof_tracer.add_theory_clause(clause.get(0), theory);
+        proof_tracer.register_clause_for_cadical_callback(clause.get(0));
+        drop(proof_tracer);
+        self.glue
+            .push_proved(&self.solver_state.cnf_cache, clause, 0);
+    }
+
     pub fn sync_external_stats(&mut self) {
         self.stats.egraph_merges = self.solver_state.egraph.stats.merges;
         self.stats.bool_vars = (self.solver_state.cnf_cache.next_var() - 1) as u64;
@@ -509,7 +521,25 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
             }
             self.sync_new_vars();
 
-            if let Some(negated_model_or_datatype_constraints) =
+            if let Some(AssignmentLemmas::Conflict(conflict)) =
+                &negated_model_or_datatype_constraints_opt
+            {
+                // An e-graph conflict: proved valid, repeated literals already dropped
+                // (`euf::conflict_clause`).
+                debug_println!(
+                    16,
+                    0,
+                    "[in notify_assignment] We have the e-graph conflict: {:?}",
+                    conflict.get(0)
+                );
+                debug_println!(11, 1, "This corresponds to ");
+                for lit in conflict.get(0).iter() {
+                    debug_println!(11, 1, "  {}", self.solver_state.get_term_from_lit(*lit));
+                }
+                self.sync_new_vars();
+                self.queue_proved_clause(conflict, Theory::QfUf);
+            }
+            if let Some(AssignmentLemmas::Lemmas(negated_model_or_datatype_constraints)) =
                 negated_model_or_datatype_constraints_opt
             {
                 for (constraint, theory) in negated_model_or_datatype_constraints {
@@ -772,7 +802,7 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
                 // the whole probe stack.
                 let base_level = self.decision_level;
                 let mut probe_level = base_level;
-                let mut conflicts: Vec<Conflict<u32>> = Vec::new();
+                let mut conflicts: Vec<Conflict> = Vec::new();
                 // Probed pairs, keyed by canonical (egraph_root, egraph_root).
                 let mut probe_pair_uids: DeterministicHashMap<(u32, u32), (u64, u64)> =
                     DeterministicHashMap::default();
@@ -858,29 +888,27 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
                     // pair whose trichotomy hasn't been emitted yet. Emit at
                     // most one trichotomy per conflict; other probed pairs
                     // fall back on `make_eq` allocating a bare eq lit.
-                    let fresh_probe_pair = conflict.equalities.iter().rev().find_map(|&(a, b)| {
-                        let (lo_root, hi_root) = if a < b { (a, b) } else { (b, a) };
-                        let (x_uid, y_uid) = *probe_pair_uids.get(&(lo_root, hi_root))?;
-                        if self
-                            .solver_state
-                            .nelson_oppen_ineq_literals
-                            .contains(&(x_uid, y_uid))
-                        {
-                            None
-                        } else {
-                            Some((x_uid, y_uid))
-                        }
-                    });
+                    let fresh_probe_pair =
+                        conflict.equalities().iter().rev().find_map(|&(a, b)| {
+                            let (lo_root, hi_root) = if a < b { (a, b) } else { (b, a) };
+                            let (x_uid, y_uid) = *probe_pair_uids.get(&(lo_root, hi_root))?;
+                            if self
+                                .solver_state
+                                .nelson_oppen_ineq_literals
+                                .contains(&(x_uid, y_uid))
+                            {
+                                None
+                            } else {
+                                Some((x_uid, y_uid))
+                            }
+                        });
                     if let Some((x_uid, y_uid)) = fresh_probe_pair {
                         self.emit_trichotomy_for_pair(x_uid, y_uid);
                     }
 
-                    let mut conflict_clause: Vec<i32> = conflict
-                        .equalities
-                        .iter()
-                        .map(|(a, b)| -self.solver_state.make_eq(*a, *b))
-                        .collect();
-                    if let Some(lit) = conflict.diseq_lit {
+                    let mut conflict_clause: Vec<i32> =
+                        self.solver_state.explanation_lits(conflict.equalities());
+                    if let Some(lit) = conflict.diseq_lit() {
                         conflict_clause.push(-lit);
                     }
 

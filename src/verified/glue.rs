@@ -7,7 +7,8 @@
 //! clause that reaches CaDiCaL passes through one of its methods:
 //! * input clauses (before `solve()`): `main` buffers the input CNF ([`Glue::encode_input`]) and the side constraints ([`Glue::side_constraints`]), and `cdcl.rs` gives
 //!   them to CaDiCaL with [`Glue::add_buffered`], which calls `cadical_spec::add_clause`;
-//! * external clauses (the propagator, during `solve()`): [`Glue::push_valid`] and
+//! * external clauses (the propagator, during `solve()`): [`Glue::push_valid`],
+//!   [`Glue::push_proved`] (e-graph conflicts, `euf::conflict_clause`) and
 //!   [`Glue::push_buffered`] (quantifier instances, `instance.rs`), and the admitted choke
 //!   points [`Glue::push_theory`] and [`Glue::push_buffered`], and the Skolemization batch
 //!   [`Glue::push_skolem_batch`]. CaDiCaL pulls them with [`Glue::next_lit`].
@@ -643,6 +644,35 @@ impl Glue {
             lemma_add_valid(self.sig0@, self.inputs@, self.sig@, self.lits@, self.db(), cl);
         }
         self.push_sound(cache, c);
+    }
+
+    /// Queue clause `j` of a buffer of proved clauses without hypotheses (an e-graph conflict,
+    /// `euf::conflict_clause`). It needs no admit. The buffer was written with an older
+    /// snapshot of `cache` (S3).
+    pub fn push_proved(&mut self, cache: &CNFCache, b: &ClauseBuf, j: usize)
+        requires
+            old(self).inv(),
+            old(self).tracks(cache),
+            b.wf(),
+            b.hyps() == Seq::<STerm>::empty(),
+            b.sig() == old(self).sig(),
+            lits_extend(b.lits(), cache.lits()),
+            j < b.view().len(),
+            b.proved()[j as int],
+        ensures
+            final(self).inv(),
+            final(self).same_top(*old(self)),
+            final(self).tracks(cache),
+            final(self).base() == old(self).base(),
+    {
+        let c = b.get(j).clone();
+        let ghost cl = clause_of(c@);
+        proof {
+            b.lemma_proved(j as int);
+            lemma_entailed_extend(self.sig@, Seq::empty(), b.lits(), cache.lits(), cl);
+            lemma_entailed_empty_valid(self.sig@, cache.lits(), cl);
+        }
+        self.push_valid(cache, c);
     }
 
     /// The signature is well-formed.

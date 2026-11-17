@@ -169,9 +169,7 @@ fn build_conflict_clause(solver_state: &mut SolverState, cycle_edges: &[Edge]) -
             .egraph
             .explain_equality(this_child, next_parent)
         {
-            for (a, b) in equalities {
-                clause.push(-solver_state.make_eq(a, b));
-            }
+            clause.extend(solver_state.explanation_lits(&equalities));
         }
     }
 

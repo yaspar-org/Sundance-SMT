@@ -9,33 +9,27 @@
 
 use crate::egraphs::repr::{Pattern, PatternId};
 use std::hash::Hash;
+use std::marker::PhantomData;
 use yaspar_ir::ast::Local;
 
 /// A SAT literal: positive means the variable is true, negative means false.
 /// Zero means "no decision" when returned from decision methods.
 pub type Lit = i32;
 
-/// Conflict explanation: the equalities that were asserted (and their
-/// congruence consequences) that together violate a disequality.
-/// T is a generic parameter for the Term type that we use
-#[derive(Debug, Clone)]
-pub struct Conflict<T> {
-    /// Equalities forming the proof path that made the two disequal terms equal.
-    pub equalities: Vec<(T, T)>,
-    /// The disequality that was violated.
-    pub disequality: (T, T),
-    /// The SAT literal that asserted the disequality (if one exists).
-    pub diseq_lit: Option<Lit>,
-}
+/// Conflict explanation: the equalities that were asserted (and their congruence
+/// consequences) that together violate a disequality, or merge two distinct constants. Built
+/// by verified code (`verified::conflict`), which also records why the conflict clause is valid.
+pub use crate::verified::conflict::EufConflict as Conflict;
 
 /// Result of a mutating egraph operation (assert_equal, assert_disequal, etc.).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct EgraphResult<T> {
     /// A conflict, if the operation caused a disequality violation.
-    pub conflict: Option<Conflict<T>>,
+    pub conflict: Option<Conflict>,
     /// SAT literals to propagate (from watched equalities that became true).
     /// This currently unused, but is useful for future optimizations
     pub propagations: Vec<Lit>,
+    _term_id: PhantomData<T>,
 }
 
 impl<T> EgraphResult<T> {
@@ -43,13 +37,15 @@ impl<T> EgraphResult<T> {
         Self {
             conflict: None,
             propagations: Vec::new(),
+            _term_id: PhantomData,
         }
     }
 
-    pub fn with_conflict(conflict: Conflict<T>) -> Self {
+    pub fn with_conflict(conflict: Conflict) -> Self {
         Self {
             conflict: Some(conflict),
             propagations: Vec::new(),
+            _term_id: PhantomData,
         }
     }
 }

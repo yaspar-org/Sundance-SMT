@@ -22,13 +22,25 @@
 //! soundness does not need either. Explanations check the latter as they go, and panic if
 //! it fails.
 //!
+//! **Disequalities.** Each class root stores the disequalities asserted against other classes.
+//! An entry carries the literal that asserted it and the pair it was asserted for, and a
+//! violated entry ends a conflict clause with the negation of that literal. So the forest keeps
+//! a ghost set of *claims* `(l, a, b)` ("`l` implies `a ≠ b`"), recorded when the e-graph is
+//! told the disequality (`note_diseq`, `add_disequality`), and `inv()` says that every stored
+//! entry's literal and pair is a recorded claim (`diseqs_claimed`). Entries are only written by
+//! the verified methods here (`add_disequality`, `copy_diseq`, the re-rooting of `make_root` and
+//! the cut of `undo_union`), which keep each entry's literal with its pair; which entries are
+//! kept, and with what level and hash, carries no claim. That the claims are true is the
+//! call-site obligation S7 (`VERIFICATION_PLAN.md`).
+//!
 //! The call-site obligation `cong_ok(a, b)` of `link` (a congruence merge joins two terms with
 //! the same operator and arity) comes from the signature table, which is unverified: a table
 //! entry `k -> t` is only ever inserted with `k = compute_signature(t)`, whose key records
 //! `t`'s operator and arity, and the operator and arity of a registered term never change.
 
 use crate::egraphs::basic::datastructures::DisequalTerm;
-use crate::egraphs::basic::proofforest::{ProofForestEdge, valid_disequalities};
+use crate::egraphs::basic::egraph::valid_hash;
+use crate::egraphs::basic::proofforest::{ProofForestEdge, stale_disequalities};
 use crate::egraphs::basic::repr::{Children, Op, TermEntry, TermSlot};
 use crate::utils::{DeterministicHashMap, DeterministicHashSet};
 use vstd::prelude::*;
@@ -56,10 +68,31 @@ pub(crate) type StackEntry = (usize, ProofForestEdge, u32, ProofForestEdge);
 
 verus! {
 
-/// `DisequalTerm` (`datastructures.rs`): opaque. Disequalities carry no claim here.
+broadcast use vstd::std_specs::btree::group_btree_axioms;
+
+/// `DisequalTerm` (`datastructures.rs`): transparent.
 #[verifier::external_type_specification]
-#[verifier::external_body]
 pub struct ExDisequalTerm(DisequalTerm);
+
+/// The claim of a disequality entry: the literal that asserted it, and the pair it was
+/// asserted for (`original_disequality`).
+pub(crate) open spec fn claim_of(d: DisequalTerm) -> (i32, u32, u32) {
+    (d.diseq_lit, d.original_disequality.0, d.original_disequality.1)
+}
+
+/// The disequalities stored with an edge.
+pub(crate) open spec fn edge_diseqs(e: ProofForestEdge) -> Map<u32, DisequalTerm> {
+    match e {
+        ProofForestEdge::Root { disequalities, .. } => disequalities@,
+        ProofForestEdge::Equality { disequalities, .. } => disequalities@,
+        ProofForestEdge::Congruence { disequalities, .. } => disequalities@,
+    }
+}
+
+/// Every entry of `m` carries a recorded claim.
+pub(crate) open spec fn entries_claimed(m: Map<u32, DisequalTerm>, claims: Set<(i32, u32, u32)>) -> bool {
+    forall|k: u32| #[trigger] m.contains_key(k) ==> claims.contains(claim_of(m[k]))
+}
 
 /// `ProofForestEdge` (`proofforest.rs`): transparent.
 #[verifier::external_type_specification]
@@ -224,6 +257,9 @@ pub(crate) struct ProofForest {
     edges: Vec<ProofForestEdge>,
     /// The unions above level 0, to undo on backtracking (`Egraph::proof_forest_backtrack_stack`).
     stack: Vec<StackEntry>,
+    /// The disequality claims the e-graph was given (`note_diseq`, `add_disequality`): a
+    /// literal `l` and a pair `(a, b)`, for "`l` implies `a ≠ b`". Erased at run time.
+    claims: Ghost<Set<(i32, u32, u32)>>,
 }
 
 impl ProofForest {
@@ -239,8 +275,21 @@ impl ProofForest {
         self.stack@
     }
 
+    pub(crate) closed spec fn claims(&self) -> Set<(i32, u32, u32)> {
+        self.claims@
+    }
+
     pub(crate) open spec fn len_spec(&self) -> int {
         self.slots().len() as int
+    }
+
+    /// Every stored disequality carries a recorded claim.
+    pub(crate) open spec fn diseqs_claimed(&self) -> bool {
+        forall|i: int|
+            0 <= i < self.edges_view().len() ==> entries_claimed(
+                edge_diseqs(#[trigger] self.edges_view()[i]),
+                self.claims(),
+            )
     }
 
     /// Node `n` is the root of its tree.
@@ -262,13 +311,15 @@ impl ProofForest {
                 self.slots().len() as int,
                 #[trigger] self.stack_view()[j],
             )
+        &&& self.diseqs_claimed()
     }
 
-    /// The forest has only grown from `self` to `other`: the invariant holds, and every
-    /// registered term slot is unchanged.
+    /// The forest has only grown from `self` to `other`: the invariant holds, every
+    /// registered term slot is unchanged, and the claims only grew.
     pub(crate) open spec fn grows_to(&self, other: &ProofForest) -> bool {
         &&& other.inv()
         &&& slots_grow(self.slots(), other.slots())
+        &&& self.claims().subset_of(other.claims())
     }
 
     pub(crate) proof fn lemma_grows_trans(&self, b: &ProofForest, c: &ProofForest)
@@ -332,18 +383,38 @@ impl ProofForest {
         assert(t2[b as int] == t1[b as int]);
     }
 
-    /// The invariant, from its parts, after a change that keeps every label but those of the
-    /// nodes in `changed`, and the stack.
+    /// Edge `i` of `new_f` keeps its label from `old_f` or is labelled correctly, and keeps its
+    /// disequalities from `old_f` or has only claimed ones.
+    pub(crate) open spec fn edge_kept(old_f: &ProofForest, new_f: &ProofForest, i: int) -> bool {
+        &&& (i < old_f.edges_view().len() && label_eq(old_f.edges_view()[i], new_f.edges_view()[i]))
+            || edge_ok(new_f.slots(), i as u32, new_f.edges_view()[i])
+        &&& (i < old_f.edges_view().len() && edge_diseqs(new_f.edges_view()[i]) == edge_diseqs(
+            old_f.edges_view()[i],
+        )) || entries_claimed(edge_diseqs(new_f.edges_view()[i]), new_f.claims())
+    }
+
+    /// An unchanged edge is kept.
+    proof fn lemma_kept_same(old_f: &ProofForest, new_f: &ProofForest, i: int)
+        requires
+            0 <= i < old_f.edges_view().len(),
+            i < new_f.edges_view().len(),
+            new_f.edges_view()[i] == old_f.edges_view()[i],
+        ensures
+            Self::edge_kept(old_f, new_f, i),
+    {
+        Self::lemma_label_eq_refl(old_f.edges_view()[i]);
+    }
+
+    /// The invariant, from its parts, after a change that keeps every edge (`edge_kept`), and
+    /// the stack, and only adds claims.
     proof fn lemma_inv_frame(old_f: &ProofForest, new_f: &ProofForest)
         requires
             old_f.inv(),
             slots_grow(old_f.slots(), new_f.slots()),
+            old_f.claims().subset_of(new_f.claims()),
             new_f.edges_view().len() == new_f.slots().len(),
             forall|i: int|
-                0 <= i < new_f.edges_view().len() ==> (i < old_f.edges_view().len() && label_eq(
-                    old_f.edges_view()[i],
-                    #[trigger] new_f.edges_view()[i],
-                )) || edge_ok(new_f.slots(), i as u32, new_f.edges_view()[i]),
+                0 <= i < new_f.edges_view().len() ==> #[trigger] Self::edge_kept(old_f, new_f, i),
             new_f.stack_view() == old_f.stack_view() || forall|j: int|
                 0 <= j < new_f.stack_view().len() ==> stack_entry_ok(
                     new_f.slots().len() as int,
@@ -352,6 +423,15 @@ impl ProofForest {
         ensures
             old_f.grows_to(new_f),
     {
+        assert forall|i: int| 0 <= i < new_f.edges_view().len() implies entries_claimed(
+            edge_diseqs(#[trigger] new_f.edges_view()[i]),
+            new_f.claims(),
+        ) by {
+            assert(Self::edge_kept(old_f, new_f, i));
+            if !entries_claimed(edge_diseqs(new_f.edges_view()[i]), new_f.claims()) {
+                assert(entries_claimed(edge_diseqs(old_f.edges_view()[i]), old_f.claims()));
+            }
+        }
         if new_f.stack_view() == old_f.stack_view() {
             assert forall|j: int| 0 <= j < new_f.stack_view().len() implies stack_entry_ok(
                 new_f.slots().len() as int,
@@ -365,6 +445,7 @@ impl ProofForest {
             i as u32,
             #[trigger] new_f.edges_view()[i],
         ) by {
+            assert(Self::edge_kept(old_f, new_f, i));
             if !edge_ok(new_f.slots(), i as u32, new_f.edges_view()[i]) {
                 assert(edge_ok(old_f.slots(), i as u32, old_f.edges_view()[i]));
                 Self::lemma_edge_ok_grow(old_f.slots(), new_f.slots(), i as u32, old_f.edges_view()[i]);
@@ -382,9 +463,11 @@ impl ProofForest {
             terms: vec![TermSlot::Empty],
             edges: vec![unused_root()],
             stack: Vec::new(),
+            claims: Ghost(Set::empty()),
         };
         proof {
             assert(is_root_edge(r.edges@[0]));
+            assert(entries_claimed(edge_diseqs(r.edges@[0]), r.claims()));
         }
         r
     }
@@ -420,6 +503,7 @@ impl ProofForest {
                 forall|i: int| 0 <= i < l ==> #[trigger] self.terms@[i] == f0.terms@[i],
                 self.edges@ == f0.edges@,
                 self.stack@ == f0.stack@,
+                self.claims@ == f0.claims@,
             decreases l - k,
         {
             self.terms.push(TermSlot::Empty);
@@ -434,9 +518,14 @@ impl ProofForest {
                 self.edges@.len() == l + k,
                 forall|i: int| 0 <= i < l ==> #[trigger] self.edges@[i] == f0.edges@[i],
                 forall|i: int| l <= i < l + k ==> is_root_edge(#[trigger] self.edges@[i]),
+                forall|i: int| l <= i < l + k ==> edge_diseqs(#[trigger] self.edges@[i]) == Map::<
+                    u32,
+                    DisequalTerm,
+                >::empty(),
                 self.terms@.len() == 2 * l,
                 forall|i: int| 0 <= i < l ==> #[trigger] self.terms@[i] == f0.terms@[i],
                 self.stack@ == f0.stack@,
+                self.claims@ == f0.claims@,
             decreases l - k,
         {
             self.edges.push(unused_root());
@@ -444,14 +533,16 @@ impl ProofForest {
         }
         proof {
             assert(slots_grow(f0.slots(), self.slots()));
-            assert forall|i: int| 0 <= i < self.edges_view().len() implies (i < f0.edges_view().len()
-                && label_eq(f0.edges_view()[i], #[trigger] self.edges_view()[i])) || edge_ok(
-                self.slots(),
-                i as u32,
-                self.edges_view()[i],
+            assert forall|i: int| 0 <= i < self.edges_view().len() implies #[trigger] Self::edge_kept(
+                &f0,
+                &*self,
+                i,
             ) by {
                 if i >= l {
                     assert(is_root_edge(self.edges@[i]));
+                    assert(edge_diseqs(self.edges@[i]) == Map::<u32, DisequalTerm>::empty());
+                } else {
+                    Self::lemma_kept_same(&f0, &*self, i);
                 }
             }
             Self::lemma_inv_frame(&f0, &*self);
@@ -529,16 +620,17 @@ impl ProofForest {
                     assert(i != id as int);
                 }
             }
-            assert forall|i: int| 0 <= i < self.edges_view().len() implies (i
-                < f0.edges_view().len() && label_eq(
-                f0.edges_view()[i],
-                #[trigger] self.edges_view()[i],
-            )) || edge_ok(self.slots(), i as u32, self.edges_view()[i]) by {
+            assert forall|i: int| 0 <= i < self.edges_view().len() implies #[trigger] Self::edge_kept(
+                &f0,
+                &*self,
+                i,
+            ) by {
                 if i == id as int {
                     assert(is_root_edge(self.edges_view()[i]));
+                    assert(entries_claimed(edge_diseqs(self.edges_view()[i]), self.claims()));
                 } else {
                     assert(self.edges_view()[i] == f0.edges_view()[i]);
-                    Self::lemma_label_eq_refl(f0.edges_view()[i]);
+                    Self::lemma_kept_same(&f0, &*self, i);
                 }
             }
             Self::lemma_inv_frame(&f0, &*self);
@@ -616,16 +708,24 @@ impl ProofForest {
         }
     }
 
-    /// Swap `d` with the disequalities of node `x` (labels are unchanged).
+    /// Swap `d` with the disequalities of node `x` (labels are unchanged). The entries put in
+    /// must carry recorded claims.
     fn swap_diseqs(&mut self, x: u32, d: &mut DeterministicHashMap<u32, DisequalTerm>)
         requires
             old(self).inv(),
             (x as int) < old(self).len_spec(),
+            entries_claimed(old(d)@, old(self).claims()),
         ensures
             old(self).grows_to(&*final(self)),
             final(self).slots() == old(self).slots(),
+            final(self).claims() == old(self).claims(),
+            final(self).stack_view() == old(self).stack_view(),
+            final(d)@ == edge_diseqs(old(self).edges_view()[x as int]),
+            edge_diseqs(final(self).edges_view()[x as int]) == old(d)@,
+            entries_claimed(final(d)@, final(self).claims()),
     {
         let ghost f0 = *self;
+        let ghost d0 = d@;
         match &mut self.edges[x as usize] {
             ProofForestEdge::Root { disequalities, .. } => std::mem::swap(disequalities, d),
             ProofForestEdge::Equality { disequalities, .. } => std::mem::swap(disequalities, d),
@@ -633,49 +733,213 @@ impl ProofForest {
         }
         proof {
             assert(label_eq(f0.edges_view()[x as int], self.edges_view()[x as int]));
-            assert forall|i: int| 0 <= i < self.edges_view().len() implies (i
-                < f0.edges_view().len() && label_eq(
-                f0.edges_view()[i],
-                #[trigger] self.edges_view()[i],
-            )) || edge_ok(self.slots(), i as u32, self.edges_view()[i]) by {
+            assert(f0.diseqs_claimed());
+            assert(entries_claimed(edge_diseqs(f0.edges_view()[x as int]), f0.claims()));
+            assert forall|i: int| 0 <= i < self.edges_view().len() implies #[trigger] Self::edge_kept(
+                &f0,
+                &*self,
+                i,
+            ) by {
                 if i != x as int {
                     assert(self.edges_view()[i] == f0.edges_view()[i]);
-                    Self::lemma_label_eq_refl(f0.edges_view()[i]);
+                    Self::lemma_kept_same(&f0, &*self, i);
+                } else {
+                    assert(entries_claimed(edge_diseqs(self.edges_view()[i]), self.claims()));
                 }
             }
             Self::lemma_inv_frame(&f0, &*self);
         }
     }
 
-    /// Take the disequalities of node `x`, leaving none. Panics if `x` is out of range.
-    pub(crate) fn take_diseqs(&mut self, x: u32) -> (r: DeterministicHashMap<u32, DisequalTerm>)
+    /// Record the claim `c` (no run-time effect).
+    #[inline(always)]
+    #[allow(unused_variables)]
+    fn add_claim(&mut self, c: Ghost<(i32, u32, u32)>)
         requires
             old(self).inv(),
         ensures
             old(self).grows_to(&*final(self)),
             final(self).slots() == old(self).slots(),
+            final(self).edges_view() == old(self).edges_view(),
+            final(self).stack_view() == old(self).stack_view(),
+            final(self).claims() == old(self).claims().insert(c@),
     {
-        if (x as usize) >= self.edges.len() {
-            no_node(x);
+        let ghost f0 = *self;
+        self.claims = Ghost(self.claims@.insert(c@));
+        proof {
+            assert forall|i: int| 0 <= i < self.edges_view().len() implies #[trigger] Self::edge_kept(
+                &f0,
+                &*self,
+                i,
+            ) by {
+                Self::lemma_kept_same(&f0, &*self, i);
+            }
+            Self::lemma_inv_frame(&f0, &*self);
         }
-        let mut d = DeterministicHashMap::new();
-        self.swap_diseqs(x, &mut d);
-        d
     }
 
-    /// Set the disequalities of node `x` (after `take_diseqs`). Panics if `x` is out of range.
-    pub(crate) fn put_diseqs(&mut self, x: u32, d: DeterministicHashMap<u32, DisequalTerm>)
+    /// Record the claim that the literal `lit` implies `t1 ≠ t2` (`Egraph::assert_disequal`;
+    /// no run-time effect).
+    #[inline(always)]
+    #[allow(unused_variables)]
+    pub(crate) fn note_diseq(&mut self, lit: i32, t1: u32, t2: u32)
         requires
             old(self).inv(),
         ensures
             old(self).grows_to(&*final(self)),
             final(self).slots() == old(self).slots(),
+            final(self).claims() == old(self).claims().insert((lit, t1, t2)),
+    {
+        self.add_claim(Ghost((lit, t1, t2)));
+    }
+
+    /// Store `d` among the disequalities of node `x` under `key`, unless a valid entry is
+    /// there already (`add_disequality_to`). Records `d`'s claim. Panics if `x` is out of range.
+    fn insert_diseq(&mut self, x: u32, key: u32, d: DisequalTerm, predecessor_level: &[u32])
+        requires
+            old(self).inv(),
+        ensures
+            old(self).grows_to(&*final(self)),
+            final(self).slots() == old(self).slots(),
+            final(self).claims() == old(self).claims().insert(claim_of(d)),
     {
         if (x as usize) >= self.edges.len() {
             no_node(x);
         }
-        let mut d = d;
-        self.swap_diseqs(x, &mut d);
+        let ghost f0 = *self;
+        self.add_claim(Ghost(claim_of(d)));
+        let ghost f1 = *self;
+        let mut m: DeterministicHashMap<u32, DisequalTerm> = DeterministicHashMap::new();
+        self.swap_diseqs(x, &mut m);
+        let ghost f2 = *self;
+        let ghost m0 = m@;
+        let replace = match m.get(&key) {
+            Some(cur) => !hash_valid(cur.hash, cur.level, predecessor_level),
+            None => true,
+        };
+        if replace {
+            m.insert(key, d);
+        }
+        proof {
+            assert forall|k: u32| #[trigger] m@.contains_key(k) implies self.claims().contains(
+                claim_of(m@[k]),
+            ) by {
+                if !(replace && k == key) {
+                    assert(m0.contains_key(k));
+                }
+            }
+        }
+        self.swap_diseqs(x, &mut m);
+        proof {
+            f0.lemma_grows_trans(&f1, &f2);
+            f0.lemma_grows_trans(&f2, &*self);
+        }
+    }
+
+    /// Store the disequality `t1 ≠ t2` (`pair`), asserted by `lit`, at the roots
+    /// `(t1_root, t2_root)` (`roots`) of the two classes, each keyed by the other root
+    /// (`Egraph::add_disequality`). Records its claim.
+    pub(crate) fn add_disequality(
+        &mut self,
+        roots: (u32, u32),
+        pair: (u32, u32),
+        lit: i32,
+        level: usize,
+        hash: u32,
+        predecessor_level: &[u32],
+    )
+        requires
+            old(self).inv(),
+        ensures
+            old(self).grows_to(&*final(self)),
+            final(self).slots() == old(self).slots(),
+            final(self).claims() == old(self).claims().insert((lit, pair.0, pair.1)),
+    {
+        let (t1_root, t2_root) = roots;
+        let (t1, t2) = pair;
+        let ghost f0 = *self;
+        let d1 = DisequalTerm { term: t2_root, diseq_lit: lit, level, hash, original_disequality: (t1, t2) };
+        let d2 = DisequalTerm { term: t1_root, diseq_lit: lit, level, hash, original_disequality: (t1, t2) };
+        self.insert_diseq(t1_root, t2_root, d1, predecessor_level);
+        let ghost f1 = *self;
+        self.insert_diseq(t2_root, t1_root, d2, predecessor_level);
+        proof {
+            f0.lemma_grows_trans(&f1, &*self);
+            assert(self.claims() =~= f0.claims().insert((lit, t1, t2)));
+        }
+    }
+
+    /// Copy the disequality of node `y` under `key`, if any, to node `x`, with the level and
+    /// hash `level` / `hash` (the class merge of `cc_union`).
+    pub(crate) fn copy_diseq(&mut self, x: u32, y: u32, key: u32, level: usize, hash: u32)
+        requires
+            old(self).inv(),
+        ensures
+            old(self).grows_to(&*final(self)),
+            final(self).slots() == old(self).slots(),
+            final(self).claims() == old(self).claims(),
+    {
+        if (x as usize) >= self.edges.len() {
+            no_node(x);
+        }
+        if (y as usize) >= self.edges.len() {
+            no_node(y);
+        }
+        proof {
+            assert(entries_claimed(edge_diseqs(self.edges_view()[y as int]), self.claims()));
+        }
+        let entry = match diseq_map(&self.edges[y as usize]).get(&key) {
+            Some(v) => Some(
+                DisequalTerm {
+                    term: v.term,
+                    diseq_lit: v.diseq_lit,
+                    level,
+                    hash,
+                    original_disequality: v.original_disequality,
+                },
+            ),
+            None => None,
+        };
+        if let Some(nv) = entry {
+            let ghost f0 = *self;
+            let mut m: DeterministicHashMap<u32, DisequalTerm> = DeterministicHashMap::new();
+            self.swap_diseqs(x, &mut m);
+            let ghost f1 = *self;
+            let ghost m0 = m@;
+            m.insert(key, nv);
+            proof {
+                assert forall|k: u32| #[trigger] m@.contains_key(k) implies self.claims().contains(
+                    claim_of(m@[k]),
+                ) by {
+                    if k != key {
+                        assert(m0.contains_key(k));
+                    }
+                }
+            }
+            self.swap_diseqs(x, &mut m);
+            proof {
+                f0.lemma_grows_trans(&f1, &*self);
+            }
+        }
+    }
+
+    /// The claim of the disequality of node `x` under `key`, if there is one.
+    pub(crate) fn diseq_claim(&self, x: u32, key: u32) -> (r: Option<(i32, u32, u32)>)
+        requires
+            self.inv(),
+        ensures
+            r matches Some(c) ==> self.claims().contains(c),
+    {
+        if (x as usize) >= self.edges.len() {
+            return None;
+        }
+        proof {
+            assert(entries_claimed(edge_diseqs(self.edges_view()[x as int]), self.claims()));
+        }
+        match diseq_map(&self.edges[x as usize]).get(&key) {
+            Some(v) => Some((v.diseq_lit, v.original_disequality.0, v.original_disequality.1)),
+            None => None,
+        }
     }
 
     /// The argument pairs of `a` and `b`, as far as both go (`zip`); empty unless both are
@@ -874,6 +1138,7 @@ impl ProofForest {
         let ghost f1 = *self;
         proof {
             assert(old_edge == f0.edges_view()[vertex as int]);
+            assert(entries_claimed(edge_diseqs(f1.edges_view()[vertex as int]), f1.claims()));
             Self::lemma_replace_root(&f0, &f1, vertex);
         }
         let disequalities = match old_edge {
@@ -932,22 +1197,34 @@ impl ProofForest {
             },
         };
         let ghost f2 = *self;
+        proof {
+            f0.lemma_grows_trans(&f1, &f2);
+            assert(disequalities@ == edge_diseqs(f0.edges_view()[vertex as int]));
+            assert(entries_claimed(edge_diseqs(f0.edges_view()[vertex as int]), f0.claims()));
+        }
         let mut e = e;
         let mut d = disequalities;
         swap_edge_diseqs(&mut e, &mut d);
         self.edges[vertex as usize] = e;
         proof {
-            f0.lemma_grows_trans(&f1, &f2);
-            assert forall|i: int| 0 <= i < self.edges_view().len() implies (i
-                < f2.edges_view().len() && label_eq(
-                f2.edges_view()[i],
-                #[trigger] self.edges_view()[i],
-            )) || edge_ok(self.slots(), i as u32, self.edges_view()[i]) by {
+            assert forall|i: int| 0 <= i < self.edges_view().len() implies #[trigger] Self::edge_kept(
+                &f2,
+                &*self,
+                i,
+            ) by {
                 if i != vertex as int {
                     assert(self.edges_view()[i] == f2.edges_view()[i]);
-                    Self::lemma_label_eq_refl(f2.edges_view()[i]);
+                    Self::lemma_kept_same(&f2, &*self, i);
                 } else {
                     assert(self.slots() == f0.slots());
+                    assert(edge_diseqs(self.edges_view()[i]) == edge_diseqs(
+                        f0.edges_view()[vertex as int],
+                    ));
+                    assert forall|k: u32| #[trigger] edge_diseqs(self.edges_view()[i]).contains_key(
+                        k,
+                    ) implies self.claims().contains(claim_of(edge_diseqs(self.edges_view()[i])[k])) by {
+                        assert(f0.claims().contains(claim_of(edge_diseqs(self.edges_view()[i])[k])));
+                    }
                 }
             }
             Self::lemma_inv_frame(&f2, &*self);
@@ -964,17 +1241,18 @@ impl ProofForest {
             f1.stack_view() == f0.stack_view(),
             f1.edges_view() == f0.edges_view().update(n as int, f1.edges_view()[n as int]),
             is_root_edge(f1.edges_view()[n as int]),
+            f1.claims() == f0.claims(),
+            entries_claimed(edge_diseqs(f1.edges_view()[n as int]), f1.claims()),
         ensures
             f0.grows_to(f1),
     {
-        assert forall|i: int| 0 <= i < f1.edges_view().len() implies (i < f0.edges_view().len()
-            && label_eq(f0.edges_view()[i], #[trigger] f1.edges_view()[i])) || edge_ok(
-            f1.slots(),
-            i as u32,
-            f1.edges_view()[i],
+        assert forall|i: int| 0 <= i < f1.edges_view().len() implies #[trigger] Self::edge_kept(
+            f0,
+            f1,
+            i,
         ) by {
             if i != n as int {
-                Self::lemma_label_eq_refl(f0.edges_view()[i]);
+                Self::lemma_kept_same(f0, f1, i);
             }
         }
         Self::lemma_inv_frame(f0, f1);
@@ -999,12 +1277,12 @@ impl ProofForest {
         let ghost f0 = *self;
         self.stack = Vec::new();
         proof {
-            assert forall|i: int| 0 <= i < self.edges_view().len() implies (i
-                < f0.edges_view().len() && label_eq(
-                f0.edges_view()[i],
-                #[trigger] self.edges_view()[i],
-            )) || edge_ok(self.slots(), i as u32, self.edges_view()[i]) by {
-                Self::lemma_label_eq_refl(f0.edges_view()[i]);
+            assert forall|i: int| 0 <= i < self.edges_view().len() implies #[trigger] Self::edge_kept(
+                &f0,
+                &*self,
+                i,
+            ) by {
+                Self::lemma_kept_same(&f0, &*self, i);
             }
             Self::lemma_inv_frame(&f0, &*self);
         }
@@ -1043,12 +1321,12 @@ impl ProofForest {
                     ) by {
                         assert(self.stack_view()[j] == f0.stack_view()[j]);
                     }
-                    assert forall|i: int| 0 <= i < self.edges_view().len() implies (i
-                        < f0.edges_view().len() && label_eq(
-                        f0.edges_view()[i],
-                        #[trigger] self.edges_view()[i],
-                    )) || edge_ok(self.slots(), i as u32, self.edges_view()[i]) by {
-                        Self::lemma_label_eq_refl(f0.edges_view()[i]);
+                    assert forall|i: int| 0 <= i < self.edges_view().len() implies #[trigger] Self::edge_kept(
+                        &f0,
+                        &*self,
+                        i,
+                    ) by {
+                        Self::lemma_kept_same(&f0, &*self, i);
                     }
                     Self::lemma_inv_frame(&f0, &*self);
                 }
@@ -1109,14 +1387,18 @@ impl ProofForest {
         } else {
             child
         };
-        let cut_edge = &self.edges[cut as usize];
-        let childs_child = match cut_edge {
+        let childs_child = match &self.edges[cut as usize] {
             ProofForestEdge::Root { child, .. } => *child,
             ProofForestEdge::Equality { child, .. } => *child,
             ProofForestEdge::Congruence { child, .. } => *child,
         };
-        let new_disequalities = valid_diseqs(cut_edge, predecessor_level);
         let class_root = self.find(cut);
+        // The cut edge's disequalities that are still in force move to the new root.
+        let mut new_disequalities: DeterministicHashMap<u32, DisequalTerm> = DeterministicHashMap::new();
+        self.swap_diseqs(cut, &mut new_disequalities);
+        let ghost fs = *self;
+        let ghost m0 = new_disequalities@;
+        drop_stale(&mut new_disequalities, predecessor_level);
         self.edges[cut as usize] = ProofForestEdge::Root {
             size: 0,
             child: childs_child,
@@ -1125,7 +1407,12 @@ impl ProofForest {
         };
         let ghost f1 = *self;
         proof {
-            Self::lemma_replace_root(&f0, &f1, cut);
+            assert forall|k: u32| #[trigger] edge_diseqs(f1.edges_view()[cut as int]).contains_key(k)
+                implies f1.claims().contains(claim_of(edge_diseqs(f1.edges_view()[cut as int])[k])) by {
+                assert(m0.contains_key(k));
+            }
+            Self::lemma_replace_root(&fs, &f1, cut);
+            f0.lemma_grows_trans(&fs, &f1);
         }
         self.make_root(y, y_parent);
         proof {
@@ -1175,6 +1462,7 @@ fn child_at(c: &Children, i: usize) -> (r: u32)
 fn unused_root() -> (r: ProofForestEdge)
     ensures
         is_root_edge(r),
+        edge_diseqs(r) == Map::<u32, DisequalTerm>::empty(),
 {
     ProofForestEdge::Root {
         size: 1000,
@@ -1221,6 +1509,8 @@ fn swap_edge_diseqs(e: &mut ProofForestEdge, d: &mut DeterministicHashMap<u32, D
     ensures
         label_eq(*old(e), *final(e)),
         forall|t: Seq<TermSlot>, n: u32| edge_ok(t, n, *old(e)) ==> edge_ok(t, n, *final(e)),
+        edge_diseqs(*final(e)) == old(d)@,
+        final(d)@ == edge_diseqs(*old(e)),
 {
     match e {
         ProofForestEdge::Root { disequalities, .. } => std::mem::swap(disequalities, d),
@@ -1254,14 +1544,50 @@ fn same_edge(a: &ProofForestEdge, b: &ProofForestEdge) -> (r: bool) {
     }
 }
 
-/// The disequalities of `e` that are still in force (`valid_hash`). They carry no claim, so
-/// this needs no specification.
+/// The disequalities stored with `e`.
+fn diseq_map(e: &ProofForestEdge) -> (r: &DeterministicHashMap<u32, DisequalTerm>)
+    ensures
+        r@ == edge_diseqs(*e),
+{
+    match e {
+        ProofForestEdge::Root { disequalities, .. } => disequalities,
+        ProofForestEdge::Equality { disequalities, .. } => disequalities,
+        ProofForestEdge::Congruence { disequalities, .. } => disequalities,
+    }
+}
+
+/// Whether a disequality with this hash and level is still in force (`valid_hash`). Which
+/// disequalities are kept carries no claim, so this needs no specification.
 #[verifier::external_body]
-fn valid_diseqs(e: &ProofForestEdge, predecessor_level: &[u32]) -> DeterministicHashMap<
-    u32,
-    DisequalTerm,
-> {
-    valid_disequalities(e, predecessor_level)
+fn hash_valid(hash: u32, level: usize, predecessor_level: &[u32]) -> bool {
+    valid_hash(hash, level, predecessor_level)
+}
+
+/// The keys of the disequalities of `m` that are no longer in force. Which ones are dropped
+/// carries no claim, so this needs no specification.
+#[verifier::external_body]
+fn stale_keys(m: &DeterministicHashMap<u32, DisequalTerm>, predecessor_level: &[u32]) -> Vec<u32> {
+    stale_disequalities(m, predecessor_level)
+}
+
+/// Drop the disequalities of `m` that are no longer in force: what is left is part of `m`.
+fn drop_stale(m: &mut DeterministicHashMap<u32, DisequalTerm>, predecessor_level: &[u32])
+    ensures
+        forall|k: u32| #[trigger] final(m)@.contains_key(k) ==> old(m)@.contains_key(k) && final(m)@[k]
+            == old(m)@[k],
+{
+    let ghost m0 = m@;
+    let stale = stale_keys(m, predecessor_level);
+    let mut i: usize = 0;
+    while i < stale.len()
+        invariant
+            i <= stale@.len(),
+            forall|k: u32| #[trigger] m@.contains_key(k) ==> m0.contains_key(k) && m@[k] == m0[k],
+        decreases stale@.len() - i,
+    {
+        m.remove(&stale[i]);
+        i = i + 1;
+    }
 }
 
 /// TRUSTED (T-P1): `panic!` does not return.

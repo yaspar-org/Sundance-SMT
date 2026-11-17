@@ -54,7 +54,12 @@ pub mod skolem;
 // `unused_braces`: Verus's `global size_of` expands to a braced constant in plain builds.
 #[allow(dead_code, unused_braces)]
 pub mod term_table;
-// The verified proof forest of the e-graph.
+// The verified proof forest of the e-graph, its explanations and conflicts.
+#[allow(dead_code)]
+pub mod conflict;
+#[allow(dead_code)]
+pub(crate) mod euf;
+pub(crate) mod explain;
 #[allow(dead_code)]
 pub(crate) mod proof_forest;
 // The verified `make_eq` and literal -> term lookup.

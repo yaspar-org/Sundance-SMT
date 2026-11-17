@@ -22,13 +22,15 @@ use crate::datatypes::axioms::{learn_ctor_selector_clauses, learn_or_not_term_te
 use crate::datatypes::process::DatatypeInfo;
 use crate::debug_println;
 use crate::egraphs::basic::egraph::Egraph;
-use crate::egraphs::traits::EgraphTrait;
+use crate::egraphs::traits::{Conflict, EgraphTrait};
 use crate::proof::Theory;
 use crate::solver_types::{
     Assertion, ConstructorType, ConstructorType::*, Polarity, Quantifier, TermOption,
 };
 
 use crate::utils::DeterministicHashMap;
+use crate::verified::clause_buf::ClauseBuf;
+use crate::verified::euf;
 use crate::verified::term_lits;
 use crate::verified::term_table::TermTable;
 
@@ -278,6 +280,20 @@ impl SolverState {
         term_lits::make_eq(self, x, y)
     }
 
+    /// The negated equation literals `-make_eq(a, b)` of an explanation's pairs, in order
+    /// (verified, `euf::explanation_lits`): each stands for the negation of its pair's
+    /// equation in the cache after the call.
+    pub fn explanation_lits(&mut self, equalities: &[(u32, u32)]) -> Vec<i32> {
+        euf::explanation_lits(self, equalities)
+    }
+
+    /// The clause of an e-graph conflict, proved valid (verified, `euf::conflict_clause`): the
+    /// negated equations of the explanation, then the conflict's tail, without repeated
+    /// literals.
+    pub(crate) fn conflict_clause(&mut self, conflict: &Conflict) -> ClauseBuf {
+        euf::conflict_clause(self, conflict)
+    }
+
     pub fn get_term(&self, num: u64) -> Term {
         self.terms.get_term(num)
     }
@@ -322,6 +338,23 @@ impl SolverState {
         term_lits::to_solver_uid(&self.terms, egraph_id)
     }
 
+    /// The e-graph's key for a function or constant identifier. Congruence merges two
+    /// applications with the same key, so distinct identifiers need distinct keys. An
+    /// unindexed identifier is keyed by its name. An indexed one (like `(_ is C)`) is keyed by
+    /// its name, a `|` and all its indices: no symbol name contains a `|` (quoted symbols
+    /// exclude it), so this never equals the key of another identifier. (It used to be
+    /// `(is C)`, which is also the name of the quoted symbol `|(is C)|`.)
+    fn identifier_key(
+        f: &yaspar_ir::ast::alg::QualifiedIdentifier<yaspar_ir::ast::Str, yaspar_ir::ast::Sort>,
+    ) -> String {
+        let indices = &f.0.indices;
+        if indices.is_empty() {
+            f.id_str().get().to_string()
+        } else {
+            format!("{}|{:?}", f.id_str().get(), indices)
+        }
+    }
+
     /// Extract Op from a yaspar Term.
     fn extract_op(term: &Term) -> crate::egraphs::repr::Op {
         use crate::egraphs::repr::Op;
@@ -333,17 +366,8 @@ impl SolverState {
             Or(_) => Op::Or,
             Implies(_, _) => Op::Implies,
             Distinct(_) => Op::Distinct,
-            App(f, _, _) => {
-                let func_indices = &f.0.indices;
-                if func_indices.is_empty() {
-                    Op::App(f.id_str().get().to_string())
-                } else {
-                    // Indexed function (like (_ is Ctor)) — include indices in key
-                    let key = format!("({} {})", f.id_str().get(), func_indices[0]);
-                    Op::App(key)
-                }
-            }
-            Global(qid, _) => Op::App(qid.id_str().get().to_string()),
+            App(f, _, _) => Op::App(Self::identifier_key(f)),
+            Global(qid, _) => Op::App(Self::identifier_key(qid)),
             Constant(c, _) => Op::Constant(format!("{:?}", c)),
             Local(local) => Op::Local(local.clone()),
             _ => panic!("extract_op: unsupported term type {:?}", term.repr()),
@@ -611,6 +635,14 @@ where
 //     }
 // }
 
+/// The clauses that processing an assignment produced.
+pub enum AssignmentLemmas {
+    /// An e-graph conflict, as a proved clause (`euf::conflict_clause`).
+    Conflict(ClauseBuf),
+    /// Datatype lemmas (not proved).
+    Lemmas(Vec<(Vec<i32>, Theory)>),
+}
+
 /// Process a SAT literal assignment through the egraph.
 /// This is the solver-level entry point that classifies the literal and
 /// dispatches to the appropriate egraph operation (union, disequality, etc.).
@@ -618,7 +650,7 @@ pub fn process_assignment(
     lit: i32,
     solver_state: &mut SolverState,
     level: usize,
-) -> Option<Vec<(Vec<i32>, Theory)>> {
+) -> Option<AssignmentLemmas> {
     use crate::egraphs::EgraphTrait;
     let lazy_dt = solver_state.lazy_dt;
     let ddsmt = solver_state.ddsmt;
@@ -644,15 +676,9 @@ pub fn process_assignment(
         );
         let union_result = solver_state.egraph.assert_equal(egraph_t, true_egraph_id);
         if let Some(conflict) = union_result.conflict {
-            let mut model_terms: Vec<i32> = conflict
-                .equalities
-                .iter()
-                .map(|(a, b)| -solver_state.make_eq(*a, *b))
-                .collect();
-            if let Some(lit) = conflict.diseq_lit {
-                model_terms.push(-lit);
-            }
-            return Some(vec![(model_terms, Theory::QfUf)]);
+            return Some(AssignmentLemmas::Conflict(
+                solver_state.conflict_clause(&conflict),
+            ));
         }
     }
 
@@ -668,15 +694,9 @@ pub fn process_assignment(
         );
         let union_result = solver_state.egraph.assert_equal(egraph_t, false_egraph_id);
         if let Some(conflict) = union_result.conflict {
-            let mut model_terms: Vec<i32> = conflict
-                .equalities
-                .iter()
-                .map(|(a, b)| -solver_state.make_eq(*a, *b))
-                .collect();
-            if let Some(lit) = conflict.diseq_lit {
-                model_terms.push(-lit);
-            }
-            return Some(vec![(model_terms, Theory::QfUf)]);
+            return Some(AssignmentLemmas::Conflict(
+                solver_state.conflict_clause(&conflict),
+            ));
         };
     }
 
@@ -720,12 +740,12 @@ pub fn process_assignment(
                             term.clone(),
                             true,
                         );
-                        Some(
+                        Some(AssignmentLemmas::Lemmas(
                             tester_cnf
                                 .into_iter()
                                 .map(|c| (c, Theory::Datatypes))
                                 .collect(),
-                        )
+                        ))
                     }
                 }
                 _ => {
@@ -767,12 +787,12 @@ pub fn process_assignment(
                             ddsmt,
                             lazy_dt,
                         );
-                        Some(
+                        Some(AssignmentLemmas::Lemmas(
                             ctor_selector_clauses
                                 .into_iter()
                                 .map(|c| (c, Theory::Datatypes))
                                 .collect(),
-                        )
+                        ))
                     } else {
                         None
                     }
@@ -791,19 +811,9 @@ pub fn process_assignment(
             let et1 = solver_state.to_egraph_id(t1);
             let et2 = solver_state.to_egraph_id(t2);
             let union_result = solver_state.egraph.assert_equal(et1, et2);
-            if let Some(conflict) = union_result.conflict {
-                let mut model_terms: Vec<i32> = conflict
-                    .equalities
-                    .iter()
-                    .map(|(a, b)| -solver_state.make_eq(*a, *b))
-                    .collect();
-                if let Some(lit) = conflict.diseq_lit {
-                    model_terms.push(-lit);
-                }
-                Some(vec![(model_terms, Theory::QfUf)])
-            } else {
-                None
-            }
+            union_result
+                .conflict
+                .map(|conflict| AssignmentLemmas::Conflict(solver_state.conflict_clause(&conflict)))
         }
         Assertion::Disequality { t1, t2, level, .. } => {
             debug_println!(
@@ -819,23 +829,20 @@ pub fn process_assignment(
             let et2 = solver_state.to_egraph_id(t2);
             let result = solver_state.egraph.assert_disequal(et1, et2, lit);
             if let Some(conflict) = result.conflict {
-                let mut model_terms: Vec<i32> = conflict
-                    .equalities
-                    .into_iter()
-                    .map(|(a, b)| -solver_state.make_eq(a, b))
-                    .collect();
-                model_terms.push(solver_state.make_eq(et1, et2));
+                // The clause ends with the equation `make_eq(et1, et2)`.
+                let clause = solver_state.conflict_clause(&conflict);
                 debug_println!(
                     16,
                     1,
                     "Contradiction found [1]: {:?} [{:?}]",
-                    model_terms
+                    clause
+                        .get(0)
                         .iter()
                         .map(|x| solver_state.get_term_from_lit(*x))
                         .collect::<Vec<_>>(),
-                    model_terms
+                    clause.get(0)
                 );
-                return Some(vec![(model_terms, Theory::QfUf)]);
+                return Some(AssignmentLemmas::Conflict(clause));
             }
             None
         }
@@ -846,14 +853,15 @@ pub fn process_assignment(
                 .collect();
             let result = solver_state.egraph.assert_distinct(&egraph_terms, lit);
             if let Some(conflict) = result.conflict {
-                let mut model_terms: Vec<i32> = conflict
-                    .equalities
-                    .into_iter()
-                    .map(|(a, b)| -solver_state.make_eq(a, b))
-                    .collect();
-                model_terms.push(-lit);
-                debug_println!(16, 0, "Contradiction found in distinct: {:?}", model_terms);
-                return Some(vec![(model_terms, Theory::QfUf)]);
+                // The clause ends with `-lit`.
+                let clause = solver_state.conflict_clause(&conflict);
+                debug_println!(
+                    16,
+                    0,
+                    "Contradiction found in distinct: {:?}",
+                    clause.get(0)
+                );
+                return Some(AssignmentLemmas::Conflict(clause));
             }
             None
         }

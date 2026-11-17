@@ -130,6 +130,27 @@ impl TermTable {
         &&& other.true_uid_spec() == self.true_uid_spec()
         &&& other.false_uid_spec() == self.false_uid_spec()
         &&& forall|u: u64| #[trigger] self.term_at(u) is Some ==> other.term_at(u) == self.term_at(u)
+        &&& forall|u: u64| #[trigger]
+            self.ids().contains_key(u) ==> other.ids().contains_key(u) && other.ids()[u]
+                == self.ids()[u]
+    }
+
+    /// The term an e-graph id stands for never changes once it has one.
+    pub proof fn lemma_eterm_stable(&self, other: &TermTable, e: u32)
+        requires
+            self.inv(),
+            self.grows_to(other),
+            self.eterm(e) is Some,
+        ensures
+            other.eterm(e) == self.eterm(e),
+    {
+        let u = self.uid_of_eid(e);
+        assert(self.ids().contains_key(u) && self.ids()[u] == e);
+        assert(other.ids().contains_key(u) && other.ids()[u] == e);
+        let w = other.uid_of_eid(e);
+        assert(map_injective(other.ids()));
+        assert(other.ids()[w] == other.ids()[u]);
+        assert(w == u);
     }
 
     pub proof fn lemma_grows_refl(&self)
@@ -149,6 +170,10 @@ impl TermTable {
     {
         assert forall|u: u64| #[trigger] self.term_at(u) is Some implies c.term_at(u) == self.term_at(u) by {
             assert(b.term_at(u) is Some);
+        }
+        assert forall|u: u64| #[trigger] self.ids().contains_key(u) implies c.ids().contains_key(u)
+            && c.ids()[u] == self.ids()[u] by {
+            assert(b.ids().contains_key(u));
         }
     }
 
@@ -438,9 +463,15 @@ impl TermTable {
 
     /// Map `t`'s uid to the e-graph id `eid`. If `t` has no entry yet, it is stored as
     /// `Uninitialized` (callers store it right before or after, so the result is the same).
+    ///
+    /// The caller passes a term without an e-graph id and a fresh e-graph id (one the e-graph
+    /// just allocated), so that the id map only grows: an e-graph id keeps the term it stands
+    /// for.
     pub fn map_id(&mut self, t: &Term, eid: u32)
         requires
             old(self).inv(),
+            !old(self).ids().contains_key(uid_of(*t)),
+            !old(self).has_eid(eid),
         ensures
             old(self).grows_to(&*final(self)),
             final(self).term_at(uid_of(*t)) == Some(*t),
@@ -460,6 +491,13 @@ impl TermTable {
             assert(self.term_at(self.true_uid) == s1.term_at(s1.true_uid));
             assert(self.term_at(self.false_uid) == s1.term_at(s1.false_uid));
             assert(forall|w: u64| #[trigger] self.term_at(w) == s1.term_at(w));
+            assert forall|w: u64| #[trigger] s1.ids().contains_key(w) implies self.ids().contains_key(w)
+                && self.ids()[w] == s1.ids()[w] by {
+                assert(w != u);
+                if s1.ids()[w] == eid {
+                    assert(s0.ids().contains_key(w) && s0.ids()[w] == eid);
+                }
+            }
             s0.lemma_grows_trans(&s1, &*self);
         }
     }
