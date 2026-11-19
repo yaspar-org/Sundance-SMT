@@ -2,33 +2,56 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The verified basis of the simplex (`arithmetic/lia/lra_solver.rs`): the tableau, which
-//! variable owns each row and column, and the definitions the rows were derived from.
+//! variable owns each row and column, the definitions the rows were derived from, and the
+//! solver's variable records (the assignment, the bounds and the owners).
 //!
-//! **The invariant.** Every slack variable the solver adds stands for a linear form: a
-//! *definition* `s = Σ aᵢ·xᵢ` (the ghost `defs`, in the order they were added). A tableau row `r`
-//! says `x_b = Σ_c T[r][c]·y_c`, where `x_b` is the row's basic variable and `y_c` the column's
+//! **The rows.** Every slack variable the solver adds stands for a linear form: a *definition*
+//! `s = Σ aᵢ·xᵢ` (the ghost `defs`, in the order they were added). A tableau row `r` says
+//! `x_b = Σ_c T[r][c]·y_c`, where `x_b` is the row's basic variable and `y_c` the column's
 //! non-basic one. `Basis::inv` says that every row is a **linear identity implied by the
 //! definitions**: it holds under every valuation of the variables that satisfies them
-//! (`rows_ok`). This is what the conflict explanation needs: a row with its variables at
-//! their bounds is a linear combination of the definitions and the bounds.
+//! (`rows_ok`).
 //!
-//! Every change to the rows keeps it:
-//! * [`Basis::from_eqs`] starts from rows that *are* the definitions (`s_r = Σ_c E[r][c]·y_c`);
-//! * [`Basis::add_col`] adds a non-basic variable with a zero column;
+//! **The assignment.** `Basis::inv` also says that the simplex's current `Q_δ` assignment (the
+//! `val` of each variable record) **satisfies every row**: both its rational and its
+//! infinitesimal parts do (`vals_ok`). The one exception is the time between
+//! [`Basis::restore`], which puts back old rows without changing the values, and the next
+//! [`Basis::set_non_basic_values`], which recomputes the basic variables; an exec flag
+//! (`vals_fresh`) records it, and a conflict asked for in between is an error.
+//!
+//! Every change keeps both:
+//! * [`Basis::from_eqs`] starts from rows that *are* the definitions (`s_r = Σ_c E[r][c]·y_c`)
+//!   and computes the basic variables' values from them;
+//! * [`Basis::add_col`] adds a non-basic variable, valued `0`, with a zero column;
 //! * [`Basis::add_row`] adds a definition `s = Σ aᵢ·xᵢ` and its row, with every basic `xᵢ`
-//!   replaced by its own row (`Σ_c T[r][c]·y_c`), which is equal to it under the identities.
-//!   Which row or column a variable owns comes from the solver's `var_to_idx` and
-//!   `VarInfo::owner` (unverified); `add_row` checks each such hint against its own vectors;
+//!   replaced by its own row (`Σ_c T[r][c]·y_c`), which is equal to it under the identities,
+//!   and values the slack by the row. Which row or column a variable owns comes from the
+//!   solver's `var_to_idx` and the records' owners; `add_row` checks each such hint against its
+//!   own vectors;
 //! * [`Basis::pivot`] is `Matrix::pivot` (specified entry by entry) followed by the exchange of
-//!   the two variables, and every row stays an identity by `lemma_row_replace`;
+//!   the two variables, and every row stays an identity by `lemma_row_replace` (`lemma_pivot_x`
+//!   applies it to the definitions' valuations and to the assignment alike);
+//! * [`Basis::update`] moves a non-basic variable and every basic variable along its column,
+//!   and [`Basis::pivot_and_update`] does so with the step that brings a basic variable to a
+//!   target value before pivoting (`lemma_shift_rows`);
 //! * [`Basis::restore`] puts back a [`Snapshot`] taken earlier (the unit cube test undoes its
-//!   pivots this way).
+//!   pivots this way), and [`Basis::set_non_basic_values`] / [`Basis::recompute_basics`] value
+//!   the basic variables by their rows.
 //!
 //! The definitions are well founded: every slack is fresh when it is added (its id is not among
 //! the ids seen so far, `seen`), so a slack's definition mentions only variables that are not
 //! slacks of it or of any later definition (`defs_wf`). A valuation of the other variables
-//! therefore extends to the slacks, in the order they were added, which is how the conflict
-//! explanation will use the invariant.
+//! therefore extends to the slacks, in the order they were added.
+//!
+//! **Conflicts.** [`Basis::conflict`] explains a row whose basic variable is outside one of its
+//! bounds and cannot be moved back: it cites that bound and, for each non-basic variable of the
+//! row, the bound that blocks it, and it checks that the variable is at (or past) that bound.
+//! Verified: **the cited bounds are infeasible**, no rational valuation that satisfies the
+//! definitions satisfies all of them (`infeasible`). This is the Farkas argument of
+//! `sundance_spec::farkas`: under such a valuation the row holds (`rows_ok`), and so it does for
+//! the assignment (`vals_ok`), and each term of the row is on the wrong side of its current
+//! value. [`crosses_upper`] and [`crosses_lower`] decide the two-bound conflict of a new bound
+//! that crosses the opposite one.
 //!
 //! [`Basis::def_matches`] lets the slack cache of the incremental front end reuse a slack only
 //! for the same linear form: it compares the form with an exec copy of the slack's definition.
@@ -37,21 +60,30 @@
 //! keeps it. The only obligation on the (unverified) callers is that a [`Snapshot`] is restored
 //! into the basis it was taken from, with no rows or columns added in between (shim obligation
 //! S9, `VERIFICATION_PLAN.md`). Only the sparse tableau is verified; the dense one (used by the
-//! from-scratch backend's tests) has no invariant.
+//! from-scratch backend's tests) has no invariant, and its operations are the unverified code
+//! they replaced.
 
+use crate::arithmetic::lia::bounds::Bounds;
 use crate::arithmetic::lia::linear_system::Mon;
-use crate::arithmetic::lia::solver_result::{SolverError, SolverResult};
+use crate::arithmetic::lia::qdelta::QDelta;
+use crate::arithmetic::lia::solver_result::{BoundRef, BoundSide, SolverError, SolverResult};
 use crate::arithmetic::lia::tableau::{TableauError, TableauImpl, TableauKind, TableauResult};
 use crate::arithmetic::lia::tableau_dense::TableauDense;
-use crate::arithmetic::lia::variables::{Owner, Var, VarType};
+use crate::arithmetic::lia::variables::{Owner, Var, VarInfo, VarType};
 use crate::utils::FastDeterministicHashSet;
 #[cfg(verus_only)]
 use crate::verified::collections_spec::*;
 use crate::verified::dashu_spec::*;
 #[cfg(verus_only)]
 use crate::verified::linear_rel::*;
+#[cfg(verus_only)]
+use crate::verified::qdelta::lemma_qdelta_wf;
 use crate::verified::sparse::*;
 use dashu::rational::RBig;
+#[cfg(verus_only)]
+use sundance_spec::farkas::*;
+#[cfg(verus_only)]
+use sundance_spec::qdelta::*;
 #[cfg(verus_only)]
 use sundance_spec::rat::*;
 #[cfg(verus_only)]
@@ -59,6 +91,8 @@ use sundance_spec::rel::*;
 #[cfg(verus_only)]
 use sundance_spec::tableau::*;
 use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::std_specs::iter::IteratorSpec;
 
 verus! {
 
@@ -97,6 +131,20 @@ pub struct ExSolverError(SolverError);
 #[verifier::external_type_specification]
 pub struct ExOwner(Owner);
 
+/// `VarInfo` (`lia/variables.rs`): transparent. Any value, bounds and owner make a valid
+/// record; what the basis claims about its records is in `Basis::inv`.
+#[verifier::external_type_specification]
+#[verifier::reject_recursive_types(T)]
+pub struct ExVarInfo<T>(VarInfo<T>);
+
+/// `BoundSide` (`lia/solver_result.rs`): transparent.
+#[verifier::external_type_specification]
+pub struct ExBoundSide(BoundSide);
+
+/// `BoundRef` (`lia/solver_result.rs`): transparent.
+#[verifier::external_type_specification]
+pub struct ExBoundRef(BoundRef);
+
 // ---------------------------------------------------------------------------
 // The meaning of the rows
 // ---------------------------------------------------------------------------
@@ -109,9 +157,20 @@ pub open spec fn defs_hold(defs: Seq<Def>, val: spec_fn(Var) -> Rat) -> bool {
     forall|k: int| 0 <= k < defs.len() ==> req(val((#[trigger] defs[k]).0), lsum(val, defs[k].1))
 }
 
-/// The value of column `c` under `val`: the value of its non-basic variable.
+/// The value of each variable index under `val`: the value of its variable.
+pub open spec fn vx(vars: Seq<Var>, val: spec_fn(Var) -> Rat) -> spec_fn(int) -> real {
+    |i: int| rv(val(vars[i]))
+}
+
+/// The value of column `c` under the values `x` of the variable indices: the value of its
+/// non-basic variable.
+pub open spec fn colx(nb: Seq<usize>, x: spec_fn(int) -> real) -> spec_fn(int) -> real {
+    |c: int| x(nb[c] as int)
+}
+
+/// The value of column `c` under `val`.
 pub open spec fn col_vals(nb: Seq<usize>, vars: Seq<Var>, val: spec_fn(Var) -> Rat) -> spec_fn(int) -> real {
-    |c: int| rv(val(vars[nb[c] as int]))
+    colx(nb, vx(vars, val))
 }
 
 /// The coefficients of row `r`.
@@ -119,9 +178,19 @@ pub open spec fn row_coefs(m: Matrix, r: int) -> spec_fn(int) -> real {
     |c: int| m.at(r, c)
 }
 
+/// Row `r` holds under the values `x` of the variable indices: `x(x_b) = Σ_c T[r][c]·x(y_c)`.
+pub open spec fn row_holds_x(m: Matrix, basic: Seq<usize>, nb: Seq<usize>, x: spec_fn(int) -> real, r: int) -> bool {
+    x(basic[r] as int) == sumr(row_terms(row_coefs(m, r), colx(nb, x)), m.nc())
+}
+
+/// Every row holds under `x`.
+pub open spec fn rows_hold_x(m: Matrix, basic: Seq<usize>, nb: Seq<usize>, x: spec_fn(int) -> real) -> bool {
+    forall|r: int| 0 <= r < m.nr() ==> #[trigger] row_holds_x(m, basic, nb, x, r)
+}
+
 /// Row `r` holds under `val`: `val(x_b) = Σ_c T[r][c]·val(y_c)`.
 pub open spec fn row_holds(m: Matrix, basic: Seq<usize>, nb: Seq<usize>, vars: Seq<Var>, val: spec_fn(Var) -> Rat, r: int) -> bool {
-    rv(val(vars[basic[r] as int])) == sumr(row_terms(row_coefs(m, r), col_vals(nb, vars, val)), m.nc())
+    row_holds_x(m, basic, nb, vx(vars, val), r)
 }
 
 /// Every row holds under every valuation that satisfies the definitions.
@@ -160,6 +229,373 @@ pub open spec fn terms_req(a: Seq<(Var, Rat)>, b: Seq<(Var, Rat)>) -> bool {
     &&& forall|i: int| 0 <= i < a.len() ==> (#[trigger] a[i]).0 == b[i].0 && req(a[i].1, b[i].1)
 }
 
+/// No variable index owns two rows, two columns, or a row and a column.
+pub open spec fn owners_distinct(basic: Seq<usize>, nb: Seq<usize>) -> bool {
+    &&& forall|r1: int, r2: int|
+        0 <= r1 < basic.len() && 0 <= r2 < basic.len() && r1 != r2 ==> #[trigger] basic[r1] != #[trigger] basic[r2]
+    &&& forall|c1: int, c2: int| 0 <= c1 < nb.len() && 0 <= c2 < nb.len() && c1 != c2 ==> #[trigger] nb[c1] != #[trigger] nb[c2]
+    &&& forall|r: int, c: int| 0 <= r < basic.len() && 0 <= c < nb.len() ==> #[trigger] basic[r] != #[trigger] nb[c]
+}
+
+/// The `Q_δ` value `x` satisfies the `side` bound of `b` (an absent bound is satisfied).
+pub open spec fn bound_sat(b: Bounds<QDelta>, side: BoundSide, x: QD) -> bool {
+    match side {
+        BoundSide::Lower => b.lower is Some ==> qle(b.lower->Some_0@, x),
+        BoundSide::Upper => b.upper is Some ==> qle(x, b.upper->Some_0@),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rows under values of the variable indices
+// ---------------------------------------------------------------------------
+
+/// Rows that hold under `x` hold under any `y` that agrees with `x` on the variable indices.
+pub proof fn lemma_rows_hold_ext(m: Matrix, basic: Seq<usize>, nb: Seq<usize>, n: int, x: spec_fn(int) -> real, y: spec_fn(int) -> real)
+    requires
+        rows_hold_x(m, basic, nb, x),
+        basic.len() == m.nr(),
+        nb.len() == m.nc(),
+        forall|r: int| 0 <= r < basic.len() ==> (#[trigger] basic[r]) < n,
+        forall|c: int| 0 <= c < nb.len() ==> (#[trigger] nb[c]) < n,
+        forall|i: int| 0 <= i < n ==> #[trigger] x(i) == y(i),
+    ensures
+        rows_hold_x(m, basic, nb, y),
+{
+    assert forall|r: int| 0 <= r < m.nr() implies #[trigger] row_holds_x(m, basic, nb, y, r) by {
+        assert(row_holds_x(m, basic, nb, x, r));
+        let (fx, fy) = (row_terms(row_coefs(m, r), colx(nb, x)), row_terms(row_coefs(m, r), colx(nb, y)));
+        assert forall|c: int| 0 <= c < m.nc() implies #[trigger] fx(c) == fy(c) by {
+            assert(nb[c] < n);
+            assert(x(nb[c] as int) == y(nb[c] as int));
+        }
+        lemma_sumr_ext(fx, fy, m.nc());
+        assert(basic[r] < n);
+        assert(x(basic[r] as int) == y(basic[r] as int));
+    }
+}
+
+/// **Shifting a column.** Moving the non-basic variable of `col` by `d`, and the basic variable
+/// of every row `r` by `T[r][col]·d`, keeps every row.
+pub proof fn lemma_shift_rows(m: Matrix, basic: Seq<usize>, nb: Seq<usize>, x0: spec_fn(int) -> real, x1: spec_fn(int) -> real, col: int, d: real)
+    requires
+        rows_hold_x(m, basic, nb, x0),
+        basic.len() == m.nr(),
+        nb.len() == m.nc(),
+        0 <= col < m.nc(),
+        x1(nb[col] as int) == x0(nb[col] as int) + d,
+        forall|c: int| 0 <= c < m.nc() && c != col ==> x1(#[trigger] nb[c] as int) == x0(nb[c] as int),
+        forall|r: int| 0 <= r < m.nr() ==> x1(#[trigger] basic[r] as int) == x0(basic[r] as int) + m.at(r, col) * d,
+    ensures
+        rows_hold_x(m, basic, nb, x1),
+{
+    assert forall|r: int| 0 <= r < m.nr() implies #[trigger] row_holds_x(m, basic, nb, x1, r) by {
+        assert(row_holds_x(m, basic, nb, x0, r));
+        let f0 = row_terms(row_coefs(m, r), colx(nb, x0));
+        let f1 = row_terms(row_coefs(m, r), colx(nb, x1));
+        assert forall|c: int| 0 <= c < m.nc() && c != col implies #[trigger] f0(c) == f1(c) by {
+            assert(x1(nb[c] as int) == x0(nb[c] as int));
+        }
+        lemma_sumr_update(f0, f1, col, m.nc());
+        let (a, v) = (m.at(r, col), x0(nb[col] as int));
+        assert(a * (v + d) == a * v + a * d) by (nonlinear_arith);
+        assert(x1(basic[r] as int) == x0(basic[r] as int) + m.at(r, col) * d);
+    }
+}
+
+/// **The rows after a pivot.** If every row of `m0` (owned by `basic0` and `nb0`) holds under
+/// `x`, so does every row of the pivoted matrix `m`, with the basic variable of `row` and the
+/// non-basic variable of `col` exchanged (`lemma_row_replace`, row by row).
+pub proof fn lemma_pivot_x(
+    m0: Matrix,
+    m: Matrix,
+    basic0: Seq<usize>,
+    nb0: Seq<usize>,
+    basic: Seq<usize>,
+    nb: Seq<usize>,
+    row: int,
+    col: int,
+    x: spec_fn(int) -> real,
+)
+    requires
+        0 <= row < m0.nr(),
+        0 <= col < m0.nc(),
+        m0.at(row, col) != 0real,
+        m.nr() == m0.nr(),
+        m.nc() == m0.nc(),
+        forall|i: int, j: int| 0 <= i < m0.nr() && 0 <= j < m0.nc() ==> #[trigger] m.at(i, j) == pivot_at(m0.ats(), row, col, i, j),
+        basic0.len() == m0.nr(),
+        nb0.len() == m0.nc(),
+        basic == basic0.update(row, nb0[col]),
+        nb == nb0.update(col, basic0[row]),
+        rows_hold_x(m0, basic0, nb0, x),
+    ensures
+        rows_hold_x(m, basic, nb, x),
+{
+    let a = m0.ats();
+    let n = m0.nc();
+    let ac = a(row, col);
+    let ia = 1real / ac;
+    assert(ia * ac == 1real) by (nonlinear_arith)
+        requires
+            ac != 0real,
+            ia == 1real / ac,
+    ;
+    let v = colx(nb0, x);
+    let v2 = colx(nb, x);
+    let ar = row_coefs(m0, row);
+    assert(row_holds_x(m0, basic0, nb0, x, row));
+    let xr = x(basic0[row] as int);
+    assert(v2(col) == xr);
+    assert forall|c: int| 0 <= c < n && c != col implies #[trigger] v2(c) == v(c) by {
+        assert(nb[c] == nb0[c]);
+    }
+    assert forall|i: int| 0 <= i < m.nr() implies #[trigger] row_holds_x(m, basic, nb, x, i) by {
+        let d2 = row_coefs(m, i);
+        if i == row {
+            let e = unit(col);
+            assert(d2(col) == ia);
+            assert forall|c: int| 0 <= c < n && c != col implies #[trigger] d2(c) == e(c) - ar(c) * ia by {
+                assert(m.at(i, c) == pivot_at(a, row, col, i, c));
+            }
+            lemma_row_replace(ar, e, d2, v, v2, n, col, xr, ia);
+            lemma_unit_row(v, col, n);
+            assert(basic[row] == nb0[col]);
+        } else {
+            let d = row_coefs(m0, i);
+            let t = a(i, col) * ia;
+            let ai = a(i, col);
+            assert(t * ac == ai) by (nonlinear_arith)
+                requires
+                    t == ai * ia,
+                    ia * ac == 1real,
+            ;
+            assert(d2(col) == t);
+            assert forall|c: int| 0 <= c < n && c != col implies #[trigger] d2(c) == d(c) - ar(c) * t by {
+                assert(m.at(i, c) == pivot_at(a, row, col, i, c));
+            }
+            lemma_row_replace(ar, d, d2, v, v2, n, col, xr, t);
+            assert(row_holds_x(m0, basic0, nb0, x, i));
+            assert(basic[i] == basic0[i]);
+        }
+    }
+}
+
+/// **Adding a column** with zero entries: rows that held under `x0` hold under any `x1` that
+/// agrees with `x0` on the indices below `n`, which include every old owner.
+pub proof fn lemma_add_col_x(
+    m0: Matrix,
+    m: Matrix,
+    basic: Seq<usize>,
+    nb0: Seq<usize>,
+    nb: Seq<usize>,
+    n: int,
+    x0: spec_fn(int) -> real,
+    x1: spec_fn(int) -> real,
+)
+    requires
+        m0.wf(),
+        rows_hold_x(m0, basic, nb0, x0),
+        m.nr() == m0.nr(),
+        m.nc() == m0.nc() + 1,
+        forall|i: int, j: int| #[trigger] m.at(i, j) == m0.at(i, j),
+        basic.len() == m0.nr(),
+        nb0.len() == m0.nc(),
+        nb.len() == nb0.len() + 1,
+        forall|c: int| 0 <= c < nb0.len() ==> nb[c] == #[trigger] nb0[c],
+        forall|r: int| 0 <= r < basic.len() ==> (#[trigger] basic[r]) < n,
+        forall|c: int| 0 <= c < nb0.len() ==> (#[trigger] nb0[c]) < n,
+        forall|i: int| 0 <= i < n ==> #[trigger] x0(i) == x1(i),
+    ensures
+        rows_hold_x(m, basic, nb, x1),
+{
+    let n0 = m0.nc();
+    assert forall|r: int| 0 <= r < m.nr() implies #[trigger] row_holds_x(m, basic, nb, x1, r) by {
+        assert(row_holds_x(m0, basic, nb0, x0, r));
+        let f0 = row_terms(row_coefs(m0, r), colx(nb0, x0));
+        let f = row_terms(row_coefs(m, r), colx(nb, x1));
+        assert forall|c: int| 0 <= c < n0 implies #[trigger] f(c) == f0(c) by {
+            assert(nb[c] == nb0[c]);
+            assert(nb0[c] < n);
+            assert(x0(nb0[c] as int) == x1(nb0[c] as int));
+        }
+        lemma_sumr_ext(f, f0, n0);
+        m0.lemma_at_out(r, n0);
+        let v = colx(nb, x1)(n0);
+        assert(0real * v == 0real) by (nonlinear_arith);
+        lemma_sumr_zero_last(f, n0);
+        assert(basic[r] < n);
+        assert(x0(basic[r] as int) == x1(basic[r] as int));
+    }
+}
+
+/// The coefficients of a dense row, as reals.
+pub open spec fn rbvs(row: Seq<RBig>) -> spec_fn(int) -> real {
+    |c: int| rbv(row[c])
+}
+
+/// The rational parts of the values of variable records, as reals.
+pub open spec fn vrs(vs: Seq<VarInfo<QDelta>>) -> spec_fn(int) -> real {
+    |i: int| rv(vs[i].val@.rat)
+}
+
+/// The infinitesimal parts of the values of variable records, as reals.
+pub open spec fn vis(vs: Seq<VarInfo<QDelta>>) -> spec_fn(int) -> real {
+    |i: int| rv(vs[i].val@.inf)
+}
+
+/// **Adding a row** `coef` owned by the new index `n0`: the old rows still hold under any `x1`
+/// that agrees with `x0` below `n0`, and so does the new one if `x1(n0)` is its value.
+pub proof fn lemma_add_row_x(
+    m0: Matrix,
+    m: Matrix,
+    basic0: Seq<usize>,
+    basic: Seq<usize>,
+    nb: Seq<usize>,
+    n0: int,
+    x0: spec_fn(int) -> real,
+    x1: spec_fn(int) -> real,
+    coef: spec_fn(int) -> real,
+)
+    requires
+        rows_hold_x(m0, basic0, nb, x0),
+        m.nr() == m0.nr() + 1,
+        m.nc() == m0.nc(),
+        forall|i: int, j: int| 0 <= i < m0.nr() ==> #[trigger] m.at(i, j) == m0.at(i, j),
+        forall|j: int| 0 <= j < m0.nc() ==> #[trigger] m.at(m0.nr(), j) == coef(j),
+        basic0.len() == m0.nr(),
+        nb.len() == m0.nc(),
+        basic == basic0.push(n0 as usize),
+        forall|r: int| 0 <= r < basic0.len() ==> (#[trigger] basic0[r]) < n0,
+        forall|c: int| 0 <= c < nb.len() ==> (#[trigger] nb[c]) < n0,
+        forall|i: int| 0 <= i < n0 ==> #[trigger] x0(i) == x1(i),
+        x1(n0) == sumr(row_terms(coef, colx(nb, x0)), m0.nc()),
+        0 <= n0 <= usize::MAX,
+    ensures
+        rows_hold_x(m, basic, nb, x1),
+{
+    let nc = m0.nc();
+    assert forall|c: int| 0 <= c < nc implies #[trigger] colx(nb, x0)(c) == colx(nb, x1)(c) by {
+        assert(nb[c] < n0);
+        assert(x0(nb[c] as int) == x1(nb[c] as int));
+    }
+    assert forall|r: int| 0 <= r < m.nr() implies #[trigger] row_holds_x(m, basic, nb, x1, r) by {
+        let f1 = row_terms(row_coefs(m, r), colx(nb, x1));
+        if r < m0.nr() {
+            assert(row_holds_x(m0, basic0, nb, x0, r));
+            let f0 = row_terms(row_coefs(m0, r), colx(nb, x0));
+            assert forall|c: int| 0 <= c < nc implies #[trigger] f1(c) == f0(c) by {}
+            lemma_sumr_ext(f1, f0, nc);
+            assert(basic[r] == basic0[r]);
+            assert(basic0[r] < n0);
+            assert(x0(basic0[r] as int) == x1(basic0[r] as int));
+        } else {
+            let f0 = row_terms(coef, colx(nb, x0));
+            assert forall|c: int| 0 <= c < nc implies #[trigger] f1(c) == f0(c) by {}
+            lemma_sumr_ext(f1, f0, nc);
+            assert(basic[r] == n0 as usize);
+        }
+    }
+}
+
+/// `Σ_c row[c]·v(nb[c])` under the values of `variables`.
+fn dot_row(row: &Vec<RBig>, nb: &Vec<usize>, variables: &Vec<VarInfo<QDelta>>) -> (beta: QDelta)
+    requires
+        row@.len() == nb@.len(),
+        forall|c: int| 0 <= c < nb@.len() ==> (#[trigger] nb@[c]) < variables@.len(),
+    ensures
+        rv(beta@.rat) == sumr(row_terms(rbvs(row@), colx(nb@, vrs(variables@))), nb@.len() as int),
+        rv(beta@.inf) == sumr(row_terms(rbvs(row@), colx(nb@, vis(variables@))), nb@.len() as int),
+{
+    let ghost fr = row_terms(rbvs(row@), colx(nb@, vrs(variables@)));
+    let ghost fi = row_terms(rbvs(row@), colx(nb@, vis(variables@)));
+    let mut beta = QDelta::zero_value();
+    proof {
+        lemma_qd_parts(beta@, qzero(), qzero(), rzero());
+        lemma_rv_int(0);
+    }
+    let mut c: usize = 0;
+    while c < row.len()
+        invariant
+            c <= row@.len(),
+            row@.len() == nb@.len(),
+            forall|c: int| 0 <= c < nb@.len() ==> (#[trigger] nb@[c]) < variables@.len(),
+            fr == row_terms(rbvs(row@), colx(nb@, vrs(variables@))),
+            fi == row_terms(rbvs(row@), colx(nb@, vis(variables@))),
+            rv(beta@.rat) == sumr(fr, c as int),
+            rv(beta@.inf) == sumr(fi, c as int),
+        decreases row@.len() - c,
+    {
+        let ghost b0 = beta@;
+        let v = &variables[nb[c]].val;
+        let ghost (vr, vi, a) = (rv(v@.rat), rv(v@.inf), rbv(row@[c as int]));
+        if !rbig_is_zero(&row[c]) {
+            let t = v.scaled(&row[c]);
+            beta.add_in_place(&t);
+            proof {
+                lemma_qdelta_wf(*v);
+                lemma_qd_parts(t@, v@, v@, rbig_view(row@[c as int]));
+                lemma_qd_parts(beta@, b0, t@, rzero());
+                assert(vr * a == a * vr && vi * a == a * vi) by (nonlinear_arith);
+            }
+        } else {
+            proof {
+                lemma_rbv_ops(row@[c as int], row@[c as int], row@[c as int]);
+                assert(a * vr == 0real && a * vi == 0real) by (nonlinear_arith)
+                    requires
+                        a == 0real,
+                ;
+            }
+        }
+        c = c + 1;
+    }
+    beta
+}
+
+/// Rows hold in a matrix with the same entries.
+pub proof fn lemma_rows_same_tab(m0: Matrix, m: Matrix, basic: Seq<usize>, nb: Seq<usize>, x: spec_fn(int) -> real)
+    requires
+        rows_hold_x(m0, basic, nb, x),
+        m.same(&m0),
+    ensures
+        rows_hold_x(m, basic, nb, x),
+{
+    assert forall|r: int| 0 <= r < m.nr() implies #[trigger] row_holds_x(m, basic, nb, x, r) by {
+        assert(row_holds_x(m0, basic, nb, x, r));
+        lemma_sumr_ext(row_terms(row_coefs(m, r), colx(nb, x)), row_terms(row_coefs(m0, r), colx(nb, x)), m.nc());
+    }
+}
+
+/// The parts of `Q_δ` results, as reals.
+pub proof fn lemma_qd_parts(r: QD, x: QD, y: QD, k: Rat)
+    requires
+        x.wf(),
+        y.wf(),
+        k.wf(),
+        r.wf(),
+    ensures
+        qeq(r, qadd(x, y)) ==> rv(r.rat) == rv(x.rat) + rv(y.rat) && rv(r.inf) == rv(x.inf) + rv(y.inf),
+        qeq(r, qsub(x, y)) ==> rv(r.rat) == rv(x.rat) - rv(y.rat) && rv(r.inf) == rv(x.inf) - rv(y.inf),
+        qeq(r, qscale(x, k)) ==> rv(r.rat) == rv(x.rat) * rv(k) && rv(r.inf) == rv(x.inf) * rv(k),
+        qeq(r, x) ==> rv(r.rat) == rv(x.rat) && rv(r.inf) == rv(x.inf),
+{
+    lemma_rat_ops_wf(x.rat, y.rat);
+    lemma_rat_ops_wf(x.inf, y.inf);
+    lemma_rat_ops_wf(x.rat, k);
+    lemma_rat_ops_wf(x.inf, k);
+    lemma_rv_ops(x.rat, y.rat);
+    lemma_rv_ops(x.inf, y.inf);
+    lemma_rv_ops(x.rat, k);
+    lemma_rv_ops(x.inf, k);
+    lemma_rv_req(r.rat, radd(x.rat, y.rat));
+    lemma_rv_req(r.inf, radd(x.inf, y.inf));
+    lemma_rv_req(r.rat, rsub(x.rat, y.rat));
+    lemma_rv_req(r.inf, rsub(x.inf, y.inf));
+    lemma_rv_req(r.rat, rmul(x.rat, k));
+    lemma_rv_req(r.inf, rmul(x.inf, k));
+    lemma_rv_req(r.rat, x.rat);
+    lemma_rv_req(r.inf, x.inf);
+}
+
 // ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
@@ -176,9 +612,25 @@ pub fn var_eq(a: Var, b: Var) -> (r: bool)
     }
 }
 
+/// A copy of an owner.
+fn owner_copy(o: &Owner) -> (r: Owner)
+    ensures
+        r == *o,
+{
+    match o {
+        Owner::Basic(r) => Owner::Basic(*r),
+        Owner::NonBasic(c) => Owner::NonBasic(*c),
+    }
+}
+
 #[verifier::external_body]
 fn solver_error(msg: &str) -> SolverError {
     SolverError(msg.to_string())
+}
+
+#[verifier::external_body]
+fn solver_error_of(e: TableauError) -> SolverError {
+    SolverError::from(e)
 }
 
 #[verifier::external_body]
@@ -262,6 +714,212 @@ pub proof fn lemma_lsum_terms_req(val: spec_fn(Var) -> Rat, a: Seq<(Var, Rat)>, 
     lemma_rv_req(lsum(val, a), lsum(val, b));
 }
 
+/// The value of a row of a dense tableau under the current assignment (no claim).
+#[verifier::external_body]
+fn dense_row_value(t: &TableauImpl, nb: &Vec<usize>, variables: &Vec<VarInfo<QDelta>>, row: usize) -> QDelta {
+    let mut rhs = QDelta::ZERO;
+    for (col, coeff) in t.row_entries(row) {
+        rhs += &variables[nb[col]].val * coeff;
+    }
+    rhs
+}
+
+/// Shift the basic variables of a dense tableau along `col` by `adj` (no claim).
+#[verifier::external_body]
+fn dense_shift_col(t: &TableauImpl, basic: &Vec<usize>, variables: &mut Vec<VarInfo<QDelta>>, col: usize, adj: &QDelta, skip: usize) {
+    for (row, a) in t.col_entries(col) {
+        if row != skip {
+            let basic_idx = basic[row];
+            let new_val = &variables[basic_idx].val + &(adj * a);
+            variables[basic_idx].val = new_val;
+        }
+    }
+}
+
+/// The coefficient `(row, col)` of a dense tableau (no claim).
+#[verifier::external_body]
+fn dense_coef(t: &TableauImpl, row: usize, col: usize) -> Option<RBig> {
+    crate::arithmetic::lia::tableau::Tableau::get(t, row, col).ok().cloned()
+}
+
+/// The conflict of a dense tableau's row, computed as before verification (no claim).
+#[verifier::external_body]
+fn dense_conflict(t: &TableauImpl, nb: &Vec<usize>, variables: &Vec<VarInfo<QDelta>>, row: usize, below_lower: bool) -> Vec<BoundRef> {
+    let mut out = Vec::new();
+    for (col, a) in t.row_entries(row) {
+        let v = variables[nb[col]].var;
+        out.push(if (a > &RBig::ZERO) == below_lower { BoundRef::upper(v) } else { BoundRef::lower(v) });
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Crossing bounds
+// ---------------------------------------------------------------------------
+
+/// A new lower bound `l` crosses the upper bound of `b` (`Bounds::above_upper`: `U < l`).
+/// Verified: then no value is both at least `l` and at most `U`, so the two bounds are a
+/// conflict on their own.
+pub fn crosses_upper(b: &Bounds<QDelta>, l: &QDelta) -> (r: bool)
+    ensures
+        r ==> b.upper is Some && forall|x: QD| x.wf() ==> !(qle(l@, x) && #[trigger] qle(x, b.upper->Some_0@)),
+{
+    match &b.upper {
+        Some(u) => {
+            let r = matches!(u.compare(l), std::cmp::Ordering::Less);
+            proof {
+                if r {
+                    lemma_qdelta_wf(*u);
+                    lemma_qdelta_wf(*l);
+                    assert forall|x: QD| x.wf() implies !(qle(l@, x) && #[trigger] qle(x, u@)) by {
+                        if qle(l@, x) && qle(x, u@) {
+                            lemma_qle_trans(l@, x, u@);
+                            lemma_qle_total(u@, l@);
+                        }
+                    }
+                }
+            }
+            r
+        },
+        None => false,
+    }
+}
+
+/// A new upper bound `u` crosses the lower bound of `b` (`Bounds::below_lower`: `u < L`).
+/// Verified: then no value is both at least `L` and at most `u`.
+pub fn crosses_lower(b: &Bounds<QDelta>, u: &QDelta) -> (r: bool)
+    ensures
+        r ==> b.lower is Some && forall|x: QD| x.wf() ==> !(#[trigger] qle(b.lower->Some_0@, x) && qle(x, u@)),
+{
+    match &b.lower {
+        Some(l) => {
+            let r = matches!(u.compare(l), std::cmp::Ordering::Less);
+            proof {
+                if r {
+                    lemma_qdelta_wf(*u);
+                    lemma_qdelta_wf(*l);
+                    assert forall|x: QD| x.wf() implies !(#[trigger] qle(l@, x) && qle(x, u@)) by {
+                        if qle(l@, x) && qle(x, u@) {
+                            lemma_qle_trans(l@, x, u@);
+                            lemma_qle_total(u@, l@);
+                        }
+                    }
+                }
+            }
+            r
+        },
+        None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sums over the entries of a sparse line
+// ---------------------------------------------------------------------------
+
+/// Some entry among the first `n` of `all` has index `c`.
+pub open spec fn seen_in(all: Seq<(&usize, &RBig)>, n: int, c: int) -> bool {
+    exists|q: int| 0 <= q < n && *all[q].0 == c
+}
+
+/// `f` on the indices among the first `n` entries of `all`, `0` elsewhere.
+pub open spec fn part(f: spec_fn(int) -> real, all: Seq<(&usize, &RBig)>, n: int) -> spec_fn(int) -> real {
+    |c: int| if seen_in(all, n, c) { f(c) } else { 0real }
+}
+
+/// The iteration of a line `m`: `all` lists its entries once each.
+pub open spec fn lists(all: Seq<(&usize, &RBig)>, m: Map<usize, RBig>) -> bool {
+    &&& all.len() == m.dom().len()
+    &&& forall|q: int| 0 <= q < all.len() ==> m.contains_key(*(#[trigger] all[q]).0) && m[*all[q].0] == *all[q].1
+    &&& forall|k: usize| #[trigger] m.contains_key(k) ==> all.contains((&k, &m[k]))
+    &&& all.no_duplicates()
+}
+
+/// The entries of a line have distinct indices.
+pub proof fn lemma_lists_distinct(all: Seq<(&usize, &RBig)>, m: Map<usize, RBig>, q1: int, q2: int)
+    requires
+        lists(all, m),
+        0 <= q1 < all.len(),
+        0 <= q2 < all.len(),
+        *all[q1].0 == *all[q2].0,
+    ensures
+        q1 == q2,
+{
+    assert(m[*all[q1].0] == *all[q1].1);
+    assert(m[*all[q2].0] == *all[q2].1);
+    assert(all[q1] == all[q2]);
+}
+
+/// Every key of the line is the index of some entry.
+pub proof fn lemma_lists_key(all: Seq<(&usize, &RBig)>, m: Map<usize, RBig>, k: usize)
+    requires
+        lists(all, m),
+        m.contains_key(k),
+    ensures
+        seen_in(all, all.len() as int, k as int),
+        exists|q: int| 0 <= q < all.len() && *all[q].0 == k && *all[q].1 == m[k],
+{
+    assert(all.contains((&k, &m[k])));
+    let q = choose|q: int| 0 <= q < all.len() && all[q] == (&k, &m[k]);
+    assert(*all[q].0 == k);
+}
+
+/// One more entry adds its term to the partial sum.
+pub proof fn lemma_part_step(f: spec_fn(int) -> real, all: Seq<(&usize, &RBig)>, m: Map<usize, RBig>, n: int, nc: int)
+    requires
+        lists(all, m),
+        0 <= n < all.len(),
+        0 <= *all[n].0 < nc,
+    ensures
+        sumr(part(f, all, n + 1), nc) == sumr(part(f, all, n), nc) + f(*all[n].0 as int),
+{
+    let k = *all[n].0 as int;
+    let (g0, g1) = (part(f, all, n), part(f, all, n + 1));
+    assert(!seen_in(all, n, k)) by {
+        if seen_in(all, n, k) {
+            let q = choose|q: int| 0 <= q < n && *all[q].0 == k;
+            lemma_lists_distinct(all, m, q, n);
+        }
+    }
+    assert(seen_in(all, n + 1, k));
+    assert forall|c: int| 0 <= c < nc && c != k implies #[trigger] g0(c) == g1(c) by {
+        assert(seen_in(all, n + 1, c) == seen_in(all, n, c)) by {
+            if seen_in(all, n + 1, c) {
+                let q = choose|q: int| 0 <= q < n + 1 && *all[q].0 == c;
+                assert(q != n);
+            }
+        }
+    }
+    lemma_sumr_update(g0, g1, k, nc);
+}
+
+/// With every entry seen, the partial sum of a function that is zero off the line's keys is the
+/// whole sum.
+pub proof fn lemma_part_full(f: spec_fn(int) -> real, all: Seq<(&usize, &RBig)>, m: Map<usize, RBig>, nc: int)
+    requires
+        lists(all, m),
+        nc <= usize::MAX + 1,
+        forall|c: int| 0 <= c < nc && !m.contains_key(c as usize) ==> #[trigger] f(c) == 0real,
+    ensures
+        sumr(part(f, all, all.len() as int), nc) == sumr(f, nc),
+{
+    let g = part(f, all, all.len() as int);
+    assert forall|c: int| 0 <= c < nc implies #[trigger] g(c) == f(c) by {
+        if m.contains_key(c as usize) {
+            lemma_lists_key(all, m, c as usize);
+        }
+    }
+    lemma_sumr_ext(g, f, nc);
+}
+
+/// Nothing seen: the partial sum is zero.
+pub proof fn lemma_part_zero(f: spec_fn(int) -> real, all: Seq<(&usize, &RBig)>, nc: int)
+    ensures
+        sumr(part(f, all, 0), nc) == 0real,
+{
+    assert forall|c: int| 0 <= c < nc implies #[trigger] part(f, all, 0)(c) == 0real by {}
+    lemma_sumr_zeros(part(f, all, 0), nc);
+}
+
 // ---------------------------------------------------------------------------
 // Snapshots
 // ---------------------------------------------------------------------------
@@ -272,6 +930,8 @@ pub struct Snapshot {
     tableau: TableauImpl,
     basic: Vec<usize>,
     non_basic: Vec<usize>,
+    /// The owner recorded in each variable.
+    owners: Vec<Owner>,
     vars: Ghost<Seq<Var>>,
     defs: Ghost<Seq<Def>>,
 }
@@ -296,6 +956,7 @@ impl Snapshot {
     pub closed spec fn valid(&self) -> bool {
         &&& self.tableau is Sparse
         &&& shape_ok(self.tab(), self.basic@, self.non_basic@, self.vars@)
+        &&& owners_distinct(self.basic@, self.non_basic@)
         &&& rows_ok(self.tab(), self.basic@, self.non_basic@, self.vars@, self.defs@)
     }
 
@@ -338,6 +999,12 @@ pub struct Basis {
     forms: Vec<(Var, Vec<Mon<RBig>>)>,
     /// The definitions of the rows `from_eqs` built (they come first in `defs`).
     seed: Ghost<Seq<Def>>,
+    /// The solver's variables, by index: the value the simplex assigns to each, its bounds, and
+    /// whether it is basic or non-basic (`variables[i].var` is `vars[i]`).
+    variables: Vec<VarInfo<QDelta>>,
+    /// The assignment satisfies every row (`Basis::vals_ok`). It is false only from
+    /// [`Basis::restore`] to the next [`Basis::set_non_basic_values`].
+    vals_fresh: bool,
 }
 
 impl Basis {
@@ -399,12 +1066,57 @@ impl Basis {
         self.tab().at(r, c)
     }
 
-    /// Every row is a linear identity implied by the definitions.
+    /// The solver's variable records, by index.
+    pub closed spec fn vinfo(&self) -> Seq<VarInfo<QDelta>> {
+        self.variables@
+    }
+
+    pub closed spec fn fresh(&self) -> bool {
+        self.vals_fresh
+    }
+
+    /// The rational part of the assignment, by variable index.
+    pub open spec fn xr(&self) -> spec_fn(int) -> real {
+        vrs(self.vinfo())
+    }
+
+    /// The infinitesimal part of the assignment, by variable index.
+    pub open spec fn xi(&self) -> spec_fn(int) -> real {
+        vis(self.vinfo())
+    }
+
+    /// The assignment satisfies every row: both of its parts do.
+    pub open spec fn vals_ok(&self) -> bool {
+        &&& rows_hold_x(self.tab(), self.basic_s(), self.nb_s(), self.xr())
+        &&& rows_hold_x(self.tab(), self.basic_s(), self.nb_s(), self.xi())
+    }
+
+    /// Every row is a linear identity implied by the definitions, and, unless a snapshot was
+    /// just restored, the assignment satisfies every row.
     pub open spec fn inv(&self) -> bool {
         &&& self.is_sparse()
         &&& shape_ok(self.tab(), self.basic_s(), self.nb_s(), self.vars_s())
         &&& defs_wf(self.defs(), self.vars_s(), self.seen_s())
         &&& rows_ok(self.tab(), self.basic_s(), self.nb_s(), self.vars_s(), self.defs())
+        &&& owners_distinct(self.basic_s(), self.nb_s())
+        &&& self.vinfo().len() == self.vars_s().len()
+        &&& forall|i: int| 0 <= i < self.vinfo().len() ==> (#[trigger] self.vinfo()[i]).var == self.vars_s()[i]
+        &&& self.fresh() ==> self.vals_ok()
+    }
+
+    /// Only the values of the variables changed: the rows, owners, definitions, bounds and
+    /// variables are those of `old`.
+    pub open spec fn same_but_vals(&self, old: &Basis) -> bool {
+        &&& self.tab() == old.tab()
+        &&& self.basic_s() == old.basic_s()
+        &&& self.nb_s() == old.nb_s()
+        &&& self.vars_s() == old.vars_s()
+        &&& self.defs() == old.defs()
+        &&& self.nforms() == old.nforms()
+        &&& self.vinfo().len() == old.vinfo().len()
+        &&& forall|i: int|
+            0 <= i < self.vinfo().len() ==> (#[trigger] self.vinfo()[i]).bounds == old.vinfo()[i].bounds && self.vinfo()[i].owner
+                == old.vinfo()[i].owner && self.vinfo()[i].var == old.vinfo()[i].var
     }
 
     /// Row `r` holds under `val`.
@@ -444,15 +1156,1107 @@ impl Basis {
         self.forms.len()
     }
 
-    /// Build the basis of the rows `basic_vars[r] = Σ_c equations[r][c]·non_basic_vars[c]`.
-    /// The variables are numbered non-basic first. Every variable id must be distinct (and below
-    /// `usize::MAX`); otherwise this is an error.
+    /// Read access to the variable records, by index.
+    pub fn variables(&self) -> (r: &Vec<VarInfo<QDelta>>)
+        ensures
+            r@ == self.vinfo(),
+    {
+        &self.variables
+    }
+
+    /// The basis is `b0` with other bounds and owners, and the same values: the invariant
+    /// carries over.
+    proof fn lemma_frame(b0: &Basis, b1: &Basis)
+        requires
+            b0.inv(),
+            b1.tableau == b0.tableau,
+            b1.basic == b0.basic,
+            b1.non_basic == b0.non_basic,
+            b1.vars == b0.vars,
+            b1.seen == b0.seen,
+            b1.forms == b0.forms,
+            b1.seed == b0.seed,
+            b1.vals_fresh == b0.vals_fresh,
+            b1.variables@.len() == b0.variables@.len(),
+            forall|i: int|
+                0 <= i < b1.variables@.len() ==> (#[trigger] b1.variables@[i]).val == b0.variables@[i].val && b1.variables@[i].var
+                    == b0.variables@[i].var,
+        ensures
+            b1.inv(),
+    {
+        let n = b0.variables@.len() as int;
+        assert forall|i: int| 0 <= i < n implies #[trigger] b0.xr()(i) == b1.xr()(i) && b0.xi()(i) == b1.xi()(i) by {
+            assert(b1.variables@[i].val == b0.variables@[i].val);
+        }
+        if b0.vals_fresh {
+            lemma_rows_hold_ext(b0.tab(), b0.basic_s(), b0.nb_s(), n, b0.xr(), b1.xr());
+            lemma_rows_hold_ext(b0.tab(), b0.basic_s(), b0.nb_s(), n, b0.xi(), b1.xi());
+        }
+        assert forall|i: int| 0 <= i < n implies (#[trigger] b1.vinfo()[i]).var == b1.vars_s()[i] by {
+            assert(b1.variables@[i].var == b0.variables@[i].var);
+        }
+    }
+
+    /// Set the lower bound of variable `idx` (nothing happens if there is no such variable).
+    pub fn set_lower(&mut self, idx: usize, bound: Option<QDelta>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).defs() == old(self).defs(),
+    {
+        let ghost b0 = *self;
+        if idx < self.variables.len() {
+            self.variables[idx].bounds.lower = bound;
+        }
+        proof {
+            Self::lemma_frame(&b0, self);
+        }
+    }
+
+    /// Set the upper bound of variable `idx` (nothing happens if there is no such variable).
+    pub fn set_upper(&mut self, idx: usize, bound: Option<QDelta>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).defs() == old(self).defs(),
+    {
+        let ghost b0 = *self;
+        if idx < self.variables.len() {
+            self.variables[idx].bounds.upper = bound;
+        }
+        proof {
+            Self::lemma_frame(&b0, self);
+        }
+    }
+
+    /// `x_b += T[r][col]·adj` for the basic variable `x_b` of every row `r` other than `skip`.
+    /// Nothing else changes.
+    fn shift_col(&mut self, col: usize, adj: &QDelta, skip: usize)
+        requires
+            old(self).inv(),
+            col < old(self).nc(),
+        ensures
+            final(self).tableau == old(self).tableau,
+            final(self).basic == old(self).basic,
+            final(self).non_basic == old(self).non_basic,
+            final(self).vars == old(self).vars,
+            final(self).seen == old(self).seen,
+            final(self).forms == old(self).forms,
+            final(self).seed == old(self).seed,
+            final(self).vals_fresh == old(self).vals_fresh,
+            final(self).variables@.len() == old(self).variables@.len(),
+            forall|i: int|
+                0 <= i < final(self).variables@.len() ==> (#[trigger] final(self).variables@[i]).var == old(self).variables@[i].var
+                    && final(self).variables@[i].bounds == old(self).variables@[i].bounds && final(self).variables@[i].owner
+                    == old(self).variables@[i].owner,
+            forall|c: int| 0 <= c < old(self).nc() ==> final(self).variables@[#[trigger] old(self).nb_s()[c] as int].val == old(
+                self,
+            ).variables@[old(self).nb_s()[c] as int].val,
+            forall|r: int|
+                0 <= r < old(self).nr() && r != skip ==> final(self).xr()(#[trigger] old(self).basic_s()[r] as int) == old(self).xr()(
+                    old(self).basic_s()[r] as int,
+                ) + old(self).tab().at(r, col as int) * rv(adj@.rat) && final(self).xi()(old(self).basic_s()[r] as int) == old(
+                    self,
+                ).xi()(old(self).basic_s()[r] as int) + old(self).tab().at(r, col as int) * rv(adj@.inf),
+            0 <= skip < old(self).nr() ==> final(self).variables@[old(self).basic_s()[skip as int] as int].val == old(
+                self,
+            ).variables@[old(self).basic_s()[skip as int] as int].val,
+    {
+        let ghost b0 = *self;
+        match &self.tableau {
+            TableauImpl::Sparse(t) => {
+                let line = t.matrix.col_line(col);
+                let ghost m = line@;
+                let ghost mat = t.matrix;
+                let mut it = line.iter();
+                let ghost all = it.remaining();
+                let ghost mut n: int = 0;
+                proof {
+                    assert(lists(all, m));
+                }
+                loop
+                    invariant
+                        0 <= n <= all.len(),
+                        it.remaining() == all.skip(n),
+                        it.obeys_prophetic_iter_laws(),
+                        lists(all, m),
+                        mat == b0.tab(),
+                        b0.inv(),
+                        col < b0.nc(),
+                        forall|i: usize| #[trigger] m.contains_key(i) ==> (i as int) < mat.nr() && mat.at(i as int, col as int) == rbv(m[i]),
+                        self.tableau == b0.tableau,
+                        self.basic == b0.basic,
+                        self.non_basic == b0.non_basic,
+                        self.vars == b0.vars,
+                        self.seen == b0.seen,
+                        self.forms == b0.forms,
+                        self.seed == b0.seed,
+                        self.vals_fresh == b0.vals_fresh,
+                        self.variables@.len() == b0.variables@.len(),
+                        forall|i: int|
+                            0 <= i < self.variables@.len() ==> (#[trigger] self.variables@[i]).var == b0.variables@[i].var
+                                && self.variables@[i].bounds == b0.variables@[i].bounds && self.variables@[i].owner
+                                == b0.variables@[i].owner,
+                        forall|c: int| 0 <= c < b0.nc() ==> self.variables@[#[trigger] b0.nb_s()[c] as int].val == b0.variables@[b0.nb_s()[c] as int].val,
+                        forall|r: int|
+                            0 <= r < b0.nr() ==> self.xr()(#[trigger] b0.basic_s()[r] as int) == b0.xr()(b0.basic_s()[r] as int) + (if seen_in(
+                                all,
+                                n,
+                                r,
+                            ) && r != skip {
+                                mat.at(r, col as int)
+                            } else {
+                                0real
+                            }) * rv(adj@.rat) && self.xi()(b0.basic_s()[r] as int) == b0.xi()(b0.basic_s()[r] as int) + (if seen_in(
+                                all,
+                                n,
+                                r,
+                            ) && r != skip {
+                                mat.at(r, col as int)
+                            } else {
+                                0real
+                            }) * rv(adj@.inf),
+                        0 <= skip < b0.nr() ==> self.variables@[b0.basic_s()[skip as int] as int].val == b0.variables@[b0.basic_s()[skip as int] as int].val,
+                    ensures
+                        n == all.len(),
+                    decreases m.dom().len() - n,
+                {
+                    match it.next() {
+                        Some((r, a)) => {
+                            let ghost rq = *r as int;
+                            proof {
+                                assert(all.skip(n)[0] == all[n]);
+                                assert(all[n] == (r, a));
+                                assert(m.contains_key(*r));
+                                assert(!seen_in(all, n, rq)) by {
+                                    if seen_in(all, n, rq) {
+                                        let q = choose|q: int| 0 <= q < n && *all[q].0 == rq;
+                                        lemma_lists_distinct(all, m, q, n);
+                                    }
+                                }
+                            }
+                            if *r != skip {
+                                let bidx = self.basic[*r];
+                                let ghost before = self.variables@;
+                                let delta = adj.scaled(a);
+                                let nv = self.variables[bidx].val.sum(&delta);
+                                self.variables[bidx].val = nv;
+                                proof {
+                                    let k = bidx as int;
+                                    lemma_qdelta_wf(*adj);
+                                    lemma_qdelta_wf(before[k].val);
+                                    lemma_qd_parts(delta@, adj@, adj@, rbig_view(*a));
+                                    lemma_qd_parts(nv@, before[k].val@, delta@, rzero());
+                                    assert(self.xr()(k) == vrs(before)(k) + rv(adj@.rat) * mat.at(rq, col as int));
+                                    let (p, q1, q2) = (rv(adj@.rat), rv(adj@.inf), mat.at(rq, col as int));
+                                    assert(p * q2 == q2 * p && q1 * q2 == q2 * q1) by (nonlinear_arith);
+                                    assert forall|r2: int| 0 <= r2 < b0.nr() && r2 != rq implies b0.basic_s()[r2] != bidx by {}
+                                    assert forall|c: int| 0 <= c < b0.nc() implies b0.nb_s()[c] != bidx by {}
+                                }
+                            } else {
+                                proof {
+                                    assert(self.variables@ == self.variables@);
+                                }
+                            }
+                            proof {
+                                assert forall|r2: int| 0 <= r2 < b0.nr() implies seen_in(all, n + 1, r2) == (seen_in(all, n, r2) || r2 == rq) by {
+                                    if seen_in(all, n + 1, r2) && r2 != rq {
+                                        let q = choose|q: int| 0 <= q < n + 1 && *all[q].0 == r2;
+                                        assert(q != n);
+                                    }
+                                    if r2 == rq {
+                                        assert(*all[n].0 == r2);
+                                    }
+                                }
+                                n = n + 1;
+                            }
+                        },
+                        None => {
+                            proof {
+                                assert(all.skip(n).len() == 0);
+                            }
+                            break ;
+                        },
+                    }
+                }
+                proof {
+                    assert(b0.basic.len() == b0.basic@.len());
+                    assert forall|r: int| 0 <= r < b0.nr() && !seen_in(all, n, r) implies mat.at(r, col as int) == 0real by {
+                        if m.contains_key(r as usize) {
+                            lemma_lists_key(all, m, r as usize);
+                        }
+                    }
+                    let (p, q) = (rv(adj@.rat), rv(adj@.inf));
+                    assert(0real * p == 0real && 0real * q == 0real) by (nonlinear_arith);
+                }
+            },
+            TableauImpl::Dense(_) => {
+                dense_shift_col(&self.tableau, &self.basic, &mut self.variables, col, adj, skip);
+            },
+        }
+    }
+
+    /// Move the non-basic variable of `col` to `val`, and every basic variable along with it
+    /// (`x_b += T[r][col]·(val − y)`), so the assignment still satisfies every row. An error if
+    /// there is no column `col`.
+    pub fn update(&mut self, col: usize, val: &QDelta) -> (r: SolverResult<()>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).same_but_vals(old(self)),
+            final(self).fresh() == old(self).fresh(),
+    {
+        if col >= self.non_basic.len() {
+            return Err(solver_error("update: column out of range"));
+        }
+        let ghost b0 = *self;
+        let nb_idx = self.non_basic[col];
+        let adjustment = val.difference(&self.variables[nb_idx].val);
+        self.shift_col(col, &adjustment, usize::MAX);
+        let ghost b1 = *self;
+        self.variables[nb_idx].val = val.duplicate();
+        proof {
+            let n = self.vinfo().len() as int;
+            let (bs, nbs, m) = (b0.basic_s(), b0.nb_s(), b0.tab());
+            assert forall|i: int| 0 <= i < n implies (#[trigger] self.vinfo()[i]).var == self.vars_s()[i] by {
+                assert(self.vinfo()[i].var == b1.vinfo()[i].var);
+            }
+            assert(self.same_but_vals(&b0)) by {
+                assert forall|i: int| 0 <= i < n implies (#[trigger] self.vinfo()[i]).bounds == b0.vinfo()[i].bounds && self.vinfo()[i].owner
+                    == b0.vinfo()[i].owner && self.vinfo()[i].var == b0.vinfo()[i].var by {
+                    assert(self.vinfo()[i].var == b1.vinfo()[i].var);
+                }
+            }
+            if self.vals_fresh {
+                let old_v = b0.vinfo()[nb_idx as int].val;
+                lemma_qdelta_wf(*val);
+                lemma_qdelta_wf(old_v);
+                lemma_qd_parts(adjustment@, val@, old_v@, rzero());
+                assert forall|c: int| 0 <= c < b0.nc() && c != col implies self.xr()(#[trigger] nbs[c] as int) == b0.xr()(nbs[c] as int) && self.xi()(
+                    nbs[c] as int,
+                ) == b0.xi()(nbs[c] as int) by {
+                    assert(nbs[c] != nb_idx);
+                    assert(b1.variables@[nbs[c] as int].val == b0.variables@[nbs[c] as int].val);
+                }
+                assert forall|r: int| 0 <= r < b0.nr() implies self.xr()(#[trigger] bs[r] as int) == b0.xr()(bs[r] as int) + m.at(r, col as int)
+                    * rv(adjustment@.rat) && self.xi()(bs[r] as int) == b0.xi()(bs[r] as int) + m.at(r, col as int) * rv(adjustment@.inf) by {
+                    assert(bs[r] != nb_idx);
+                    assert(b0.basic.len() == b0.basic@.len());
+                    assert(r != usize::MAX);
+                }
+                lemma_shift_rows(m, bs, nbs, b0.xr(), self.xr(), col as int, rv(adjustment@.rat));
+                lemma_shift_rows(m, bs, nbs, b0.xi(), self.xi(), col as int, rv(adjustment@.inf));
+            }
+        }
+        Ok(())
+    }
+
+    /// Pivot on `(row, col)` and update the assignment: the basic variable of `row` is set to
+    /// `val`, the non-basic variable of `col` moves by `θ = (val − x_b)/T[row][col]`, every other
+    /// basic variable by `T[r][col]·θ`, and the two variables exchange places. The assignment
+    /// still satisfies every row. An error if `(row, col)` is out of range or its entry is zero.
+    pub fn pivot_and_update(&mut self, row: usize, col: usize, val: &QDelta) -> (r: SolverResult<()>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).defs() == old(self).defs(),
+            final(self).vars_s() == old(self).vars_s(),
+            final(self).nforms() == old(self).nforms(),
+            final(self).nr() == old(self).nr(),
+            final(self).nc() == old(self).nc(),
+            final(self).fresh() == old(self).fresh(),
+    {
+        if row >= self.basic.len() || col >= self.non_basic.len() {
+            return Err(solver_error("pivot_and_update: position out of range"));
+        }
+        let ghost b0 = *self;
+        let one = rbig_one();
+        let a_inv = match &self.tableau {
+            TableauImpl::Sparse(t) => match t.matrix.get(row, col) {
+                Some(a) => {
+                    if rbig_is_zero(a) {
+                        return Err(solver_error("pivot_and_update: zero pivot"));
+                    }
+                    let ai = rbig_div(&one, a);
+                    proof {
+                        lemma_rbv_ops(*a, *a, *a);
+                        lemma_rbv_inv(ai, *a, one);
+                    }
+                    ai
+                },
+                None => return Err(solver_error("pivot_and_update: position out of range")),
+            },
+            TableauImpl::Dense(_) => match dense_coef(&self.tableau, row, col) {
+                Some(a) => {
+                    if rbig_is_zero(&a) {
+                        return Err(solver_error("pivot_and_update: zero pivot"));
+                    }
+                    rbig_div(&one, &a)
+                },
+                None => return Err(solver_error("pivot_and_update: position out of range")),
+            },
+        };
+        let ghost ac = b0.tab().at(row as int, col as int);
+        assert(ac != 0real && rbv(a_inv) == 1real / ac);
+        let basic_idx = self.basic[row];
+        let nb_idx = self.non_basic[col];
+        // theta = (val - x_b) / a
+        let diff = val.difference(&self.variables[basic_idx].val);
+        let ghost dq = diff@;
+        let theta = diff.scaled_owned(&a_inv);
+        let ghost old_b = self.variables@[basic_idx as int].val;
+        let ghost old_nb = self.variables@[nb_idx as int].val;
+        // Update basic var assignment
+        self.variables[basic_idx].val = val.duplicate();
+        // Update non-basic var assignment and re-compute all basic variable assignments except for
+        // the one of `row`
+        let new_non_basic_val = self.variables[nb_idx].val.sum(&theta);
+        self.variables[nb_idx].val = new_non_basic_val;
+        let fresh0 = self.vals_fresh;
+        self.vals_fresh = false;
+        let ghost b1 = *self;
+        proof {
+            let n = self.vinfo().len() as int;
+            assert forall|i: int| 0 <= i < n implies (#[trigger] self.vinfo()[i]).var == self.vars_s()[i] && self.vinfo()[i].bounds
+                == b0.vinfo()[i].bounds && self.vinfo()[i].owner == b0.vinfo()[i].owner by {
+                assert(self.vinfo()[i].var == b0.vinfo()[i].var);
+            }
+        }
+        self.shift_col(col, &theta, row);
+        self.vals_fresh = fresh0;
+        proof {
+            let n = self.vinfo().len() as int;
+            let (bs, nbs, m) = (b0.basic_s(), b0.nb_s(), b0.tab());
+            assert forall|i: int| 0 <= i < n implies (#[trigger] self.vinfo()[i]).var == self.vars_s()[i] by {
+                assert(self.vinfo()[i].var == b1.vinfo()[i].var);
+            }
+            assert(b1.variables@[basic_idx as int].val@ == val@);
+            assert(b1.variables@[nb_idx as int].val == new_non_basic_val);
+            assert forall|i: int| 0 <= i < n && i != basic_idx && i != nb_idx implies #[trigger] b1.variables@[i].val == b0.variables@[i].val by {}
+            if self.vals_fresh {
+                lemma_qdelta_wf(*val);
+                lemma_qdelta_wf(old_b);
+                lemma_qdelta_wf(old_nb);
+                lemma_qd_parts(dq, val@, old_b@, rzero());
+                lemma_qd_parts(theta@, dq, dq, rbig_view(a_inv));
+                lemma_qd_parts(new_non_basic_val@, old_nb@, theta@, rzero());
+                let (tr, ti) = (rv(theta@.rat), rv(theta@.inf));
+                let ia = rbv(a_inv);
+                let (dr, di) = (rv(val@.rat) - rv(old_b@.rat), rv(val@.inf) - rv(old_b@.inf));
+                assert(ac * tr == dr && ac * ti == di) by (nonlinear_arith)
+                    requires
+                        tr == dr * ia,
+                        ti == di * ia,
+                        ia == 1real / ac,
+                        ac != 0real,
+                ;
+                assert(basic_idx != nb_idx);
+                assert(bs[row as int] == basic_idx && nbs[col as int] == nb_idx);
+                assert(self.variables@[nb_idx as int].val == b1.variables@[nb_idx as int].val);
+                assert forall|c: int| 0 <= c < b0.nc() && c != col implies self.xr()(#[trigger] nbs[c] as int) == b0.xr()(nbs[c] as int) && self.xi()(
+                    nbs[c] as int,
+                ) == b0.xi()(nbs[c] as int) by {
+                    assert(nbs[c] != nb_idx);
+                    assert(nbs[c] != basic_idx);
+                    assert(self.variables@[nbs[c] as int].val == b1.variables@[nbs[c] as int].val);
+                    assert(b1.variables@[nbs[c] as int].val == b0.variables@[nbs[c] as int].val);
+                }
+                assert forall|r: int| 0 <= r < b0.nr() implies self.xr()(#[trigger] bs[r] as int) == b0.xr()(bs[r] as int) + m.at(r, col as int)
+                    * tr && self.xi()(bs[r] as int) == b0.xi()(bs[r] as int) + m.at(r, col as int) * ti by {
+                    assert(bs[r] != nb_idx);
+                    if r != row {
+                        assert(bs[r] != basic_idx);
+                        assert(b1.variables@[bs[r] as int].val == b0.variables@[bs[r] as int].val);
+                        assert(self.xr()(bs[r] as int) == b1.xr()(bs[r] as int) + b1.tab().at(r, col as int) * tr);
+                    } else {
+                        assert(self.variables@[basic_idx as int].val == b1.variables@[basic_idx as int].val);
+                    }
+                }
+                lemma_shift_rows(m, bs, nbs, b0.xr(), self.xr(), col as int, tr);
+                lemma_shift_rows(m, bs, nbs, b0.xi(), self.xi(), col as int, ti);
+            }
+        }
+        match self.pivot(row, col) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(solver_error_of(e)),
+        }
+    }
+
+    /// The value of row `r`'s linear form under the current assignment, `Σ_c T[r][c]·v(y_c)`.
+    pub fn row_value(&self, r: usize) -> (v: QDelta)
+        requires
+            self.inv(),
+            r < self.nr(),
+        ensures
+            rv(v@.rat) == sumr(row_terms(row_coefs(self.tab(), r as int), colx(self.nb_s(), self.xr())), self.nc()),
+            rv(v@.inf) == sumr(row_terms(row_coefs(self.tab(), r as int), colx(self.nb_s(), self.xi())), self.nc()),
+    {
+        match &self.tableau {
+            TableauImpl::Sparse(t) => {
+                let line = t.matrix.row_line(r);
+                let ghost m = line@;
+                let ghost mat = t.matrix;
+                let ghost nc = self.nc();
+                let ghost fr = row_terms(row_coefs(mat, r as int), colx(self.nb_s(), self.xr()));
+                let ghost fi = row_terms(row_coefs(mat, r as int), colx(self.nb_s(), self.xi()));
+                let mut acc = QDelta::zero_value();
+                let mut it = line.iter();
+                let ghost all = it.remaining();
+                let ghost mut n: int = 0;
+                proof {
+                    assert(lists(all, m));
+                    lemma_qd_parts(acc@, qzero(), qzero(), rzero());
+                    lemma_rv_int(0);
+                    lemma_part_zero(fr, all, nc);
+                    lemma_part_zero(fi, all, nc);
+                }
+                loop
+                    invariant
+                        0 <= n <= all.len(),
+                        it.remaining() == all.skip(n),
+                        it.obeys_prophetic_iter_laws(),
+                        lists(all, m),
+                        mat == self.tab(),
+                        self.inv(),
+                        r < self.nr(),
+                        nc == self.nc(),
+                        fr == row_terms(row_coefs(mat, r as int), colx(self.nb_s(), self.xr())),
+                        fi == row_terms(row_coefs(mat, r as int), colx(self.nb_s(), self.xi())),
+                        forall|j: usize| #[trigger] m.contains_key(j) ==> (j as int) < mat.nc() && mat.at(r as int, j as int) == rbv(m[j]),
+                        rv(acc@.rat) == sumr(part(fr, all, n), nc),
+                        rv(acc@.inf) == sumr(part(fi, all, n), nc),
+                    ensures
+                        n == all.len(),
+                    decreases m.dom().len() - n,
+                {
+                    match it.next() {
+                        Some((c, a)) => {
+                            proof {
+                                assert(all.skip(n)[0] == all[n]);
+                                assert(all[n] == (c, a));
+                                assert(m.contains_key(*c));
+                            }
+                            let ghost a0 = acc@;
+                            let v = &self.variables[self.non_basic[*c]].val;
+                            let t = v.scaled(a);
+                            acc.add_in_place(&t);
+                            proof {
+                                lemma_qdelta_wf(*v);
+                                lemma_qd_parts(t@, v@, v@, rbig_view(*a));
+                                lemma_qd_parts(acc@, a0, t@, rzero());
+                                lemma_part_step(fr, all, m, n, nc);
+                                lemma_part_step(fi, all, m, n, nc);
+                                let (p, q, w) = (rv(v@.rat), rv(v@.inf), rbv(*a));
+                                assert(p * w == w * p && q * w == w * q) by (nonlinear_arith);
+                                n = n + 1;
+                            }
+                        },
+                        None => {
+                            proof {
+                                assert(all.skip(n).len() == 0);
+                            }
+                            break ;
+                        },
+                    }
+                }
+                proof {
+                    assert forall|c: int| 0 <= c < nc && !m.contains_key(c as usize) implies #[trigger] fr(c) == 0real && fi(c) == 0real by {
+                        let (p, q) = (colx(self.nb_s(), self.xr())(c), colx(self.nb_s(), self.xi())(c));
+                        assert(0real * p == 0real && 0real * q == 0real) by (nonlinear_arith);
+                    }
+                    lemma_part_full(fr, all, m, nc);
+                    lemma_part_full(fi, all, m, nc);
+                }
+                acc
+            },
+            TableauImpl::Dense(_) => dense_row_value(&self.tableau, &self.non_basic, &self.variables, r),
+        }
+    }
+
+    /// Set the value of every basic variable to the value of its row, so the assignment
+    /// satisfies every row.
+    pub fn recompute_basics(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).fresh(),
+            final(self).same_but_vals(old(self)),
+    {
+        let ghost b0 = *self;
+        self.vals_fresh = false;
+        let mut row: usize = 0;
+        while row < self.basic.len()
+            invariant
+                row <= b0.nr(),
+                b0.inv(),
+                self.inv(),
+                !self.vals_fresh,
+                self.same_but_vals(&b0),
+                self.tableau == b0.tableau,
+                self.basic == b0.basic,
+                self.non_basic == b0.non_basic,
+                self.vars == b0.vars,
+                self.seen == b0.seen,
+                self.forms == b0.forms,
+                self.seed == b0.seed,
+                forall|c: int| 0 <= c < b0.nc() ==> self.variables@[#[trigger] b0.nb_s()[c] as int].val == b0.variables@[b0.nb_s()[c] as int].val,
+                forall|r: int| 0 <= r < row ==> #[trigger] row_holds_x(self.tab(), self.basic_s(), self.nb_s(), self.xr(), r)
+                    && row_holds_x(self.tab(), self.basic_s(), self.nb_s(), self.xi(), r),
+            decreases b0.nr() - row,
+        {
+            let v = self.row_value(row);
+            let bidx = self.basic[row];
+            let ghost before = *self;
+            self.variables[bidx].val = v;
+            proof {
+                let n = self.vinfo().len() as int;
+                let (bs, nbs, m) = (b0.basic_s(), b0.nb_s(), b0.tab());
+                assert forall|c: int| 0 <= c < b0.nc() implies self.variables@[#[trigger] nbs[c] as int].val == b0.variables@[nbs[c] as int].val by {
+                    assert(nbs[c] != bidx);
+                }
+                assert forall|i: int| 0 <= i < n implies (#[trigger] self.vinfo()[i]).var == self.vars_s()[i] by {
+                    assert(self.vinfo()[i].var == before.vinfo()[i].var);
+                }
+                assert(self.same_but_vals(&b0)) by {
+                    assert forall|i: int| 0 <= i < n implies (#[trigger] self.vinfo()[i]).bounds == b0.vinfo()[i].bounds
+                        && self.vinfo()[i].owner == b0.vinfo()[i].owner && self.vinfo()[i].var == b0.vinfo()[i].var by {
+                        assert(self.vinfo()[i].var == before.vinfo()[i].var);
+                    }
+                }
+                assert forall|c: int| 0 <= c < m.nc() implies #[trigger] colx(nbs, self.xr())(c) == colx(nbs, before.xr())(c)
+                    && colx(nbs, self.xi())(c) == colx(nbs, before.xi())(c) by {
+                    assert(nbs[c] != bidx);
+                }
+                lemma_sumr_ext(row_terms(row_coefs(m, row as int), colx(nbs, self.xr())), row_terms(row_coefs(m, row as int), colx(nbs, before.xr())), m.nc());
+                lemma_sumr_ext(row_terms(row_coefs(m, row as int), colx(nbs, self.xi())), row_terms(row_coefs(m, row as int), colx(nbs, before.xi())), m.nc());
+                assert forall|r: int| 0 <= r < row + 1 implies #[trigger] row_holds_x(self.tab(), self.basic_s(), self.nb_s(), self.xr(), r)
+                    && row_holds_x(self.tab(), self.basic_s(), self.nb_s(), self.xi(), r) by {
+                    if r < row {
+                        assert(row_holds_x(m, bs, nbs, before.xr(), r));
+                        assert(row_holds_x(m, bs, nbs, before.xi(), r));
+                        assert(bs[r] != bidx);
+                        lemma_sumr_ext(row_terms(row_coefs(m, r), colx(nbs, self.xr())), row_terms(row_coefs(m, r), colx(nbs, before.xr())), m.nc());
+                        lemma_sumr_ext(row_terms(row_coefs(m, r), colx(nbs, self.xi())), row_terms(row_coefs(m, r), colx(nbs, before.xi())), m.nc());
+                    }
+                }
+            }
+            row = row + 1;
+        }
+        let ghost pre = *self;
+        proof {
+            assert(row == b0.nr());
+            assert forall|r: int| 0 <= r < pre.nr() implies #[trigger] row_holds_x(pre.tab(), pre.basic_s(), pre.nb_s(), pre.xi(), r)
+                && row_holds_x(pre.tab(), pre.basic_s(), pre.nb_s(), pre.xr(), r) by {
+                assert(row_holds_x(pre.tab(), pre.basic_s(), pre.nb_s(), pre.xr(), r));
+            }
+            assert(pre.vals_ok());
+        }
+        self.vals_fresh = true;
+        proof {
+            assert(self.tab() == pre.tab() && self.vinfo() == pre.vinfo());
+            assert(self.vals_ok());
+            assert(shape_ok(self.tab(), self.basic_s(), self.nb_s(), self.vars_s()));
+            assert(defs_wf(self.defs(), self.vars_s(), self.seen_s()));
+            assert(rows_ok(self.tab(), self.basic_s(), self.nb_s(), self.vars_s(), self.defs()));
+            assert(owners_distinct(self.basic_s(), self.nb_s()));
+        }
+    }
+
+    /// Set the non-basic variable of each column `c < vals.len()` to `vals[c]`, then every basic
+    /// variable to the value of its row ([`Self::recompute_basics`]).
+    pub fn set_non_basic_values(&mut self, vals: Vec<QDelta>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).fresh(),
+            final(self).same_but_vals(old(self)),
+    {
+        let ghost b0 = *self;
+        self.vals_fresh = false;
+        let mut vals = vals;
+        let mut c = vals.len();
+        while c > 0
+            invariant
+                c == vals@.len(),
+                b0.inv(),
+                self.inv(),
+                !self.vals_fresh,
+                self.same_but_vals(&b0),
+                self.tableau == b0.tableau,
+                self.basic == b0.basic,
+                self.non_basic == b0.non_basic,
+                self.vars == b0.vars,
+                self.seen == b0.seen,
+                self.forms == b0.forms,
+                self.seed == b0.seed,
+            decreases c,
+        {
+            c = c - 1;
+            match vals.pop() {
+                Some(v) => {
+                    if c < self.non_basic.len() {
+                        let idx = self.non_basic[c];
+                        let ghost before = *self;
+                        self.variables[idx].val = v;
+                        proof {
+                            let n = self.vinfo().len() as int;
+                            assert forall|i: int| 0 <= i < n implies (#[trigger] self.vinfo()[i]).var == self.vars_s()[i] by {
+                                assert(self.vinfo()[i].var == before.vinfo()[i].var);
+                            }
+                            assert(self.same_but_vals(&b0)) by {
+                                assert forall|i: int| 0 <= i < n implies (#[trigger] self.vinfo()[i]).bounds == b0.vinfo()[i].bounds
+                                    && self.vinfo()[i].owner == b0.vinfo()[i].owner && self.vinfo()[i].var == b0.vinfo()[i].var by {
+                                    assert(self.vinfo()[i].var == before.vinfo()[i].var);
+                                }
+                            }
+                        }
+                    }
+                },
+                None => {
+                    break ;
+                },
+            }
+        }
+        self.recompute_basics();
+    }
+
+    /// The valuation `y` satisfies the bound `b` cites: the `b.side` bound of every variable
+    /// index whose variable is `b.var`.
+    pub open spec fn cited_sat(&self, y: spec_fn(Var) -> Rat, b: BoundRef) -> bool {
+        forall|j: int|
+            0 <= j < self.vinfo().len() && (#[trigger] self.vinfo()[j]).var == b.var ==> bound_sat(self.vinfo()[j].bounds, b.side, qof(y(b.var)))
+    }
+
+    /// **The bounds `c` are infeasible**: no rational valuation that satisfies the definitions
+    /// satisfies every bound in `c`.
+    pub open spec fn infeasible(&self, c: Seq<BoundRef>) -> bool {
+        forall|y: spec_fn(Var) -> Rat|
+            val_wf(y) && #[trigger] defs_hold(self.defs(), y) ==> exists|k: int| 0 <= k < c.len() && !self.cited_sat(y, #[trigger] c[k])
+    }
+
+    /// Citing more bounds keeps them infeasible: the incremental front end cites both bounds of
+    /// every variable in a conflict, a superset of what [`Self::conflict`] returns.
+    pub proof fn lemma_infeasible_superset(&self, c: Seq<BoundRef>, c2: Seq<BoundRef>)
+        requires
+            self.infeasible(c),
+            forall|k: int| 0 <= k < c.len() ==> c2.contains(#[trigger] c[k]),
+        ensures
+            self.infeasible(c2),
+    {
+        assert forall|y: spec_fn(Var) -> Rat| val_wf(y) && #[trigger] defs_hold(self.defs(), y) implies exists|k: int|
+            0 <= k < c2.len() && !self.cited_sat(y, #[trigger] c2[k]) by {
+            let k = choose|k: int| 0 <= k < c.len() && !self.cited_sat(y, #[trigger] c[k]);
+            assert(c2.contains(c[k]));
+            let k2 = choose|k2: int| 0 <= k2 < c2.len() && c2[k2] == c[k];
+            assert(!self.cited_sat(y, c2[k2]));
+        }
+    }
+
+    /// What the conflict of `row` checked for column `c` (with the basic variable below its
+    /// lower bound if `below`, above its upper bound otherwise): unless the coefficient is zero,
+    /// the non-basic variable is at (or past) the bound that blocks it, and `out` cites it.
+    pub open spec fn col_checked(&self, out: Seq<BoundRef>, row: int, c: int, below: bool) -> bool {
+        let a = self.tab().at(row, c);
+        let i = self.nb_s()[c] as int;
+        let v = self.vinfo()[i];
+        a != 0real ==> if (a > 0real) == below {
+            &&& v.bounds.upper is Some
+            &&& qle(v.bounds.upper->Some_0@, v.val@)
+            &&& out.contains(BoundRef { var: v.var, side: BoundSide::Upper })
+        } else {
+            &&& v.bounds.lower is Some
+            &&& qle(v.val@, v.bounds.lower->Some_0@)
+            &&& out.contains(BoundRef { var: v.var, side: BoundSide::Lower })
+        }
+    }
+
+    /// **The Farkas argument for a conflict row** (`sundance_spec::farkas`): the basic variable
+    /// of `row` is below its lower bound (`below`) or above its upper bound, `out` cites that
+    /// bound and every column passed the check, so the cited bounds are infeasible.
+    proof fn lemma_conflict(&self, out: Seq<BoundRef>, row: int, below: bool)
+        requires
+            self.inv(),
+            self.fresh(),
+            0 <= row < self.nr(),
+            ({
+                let v = self.vinfo()[self.basic_s()[row] as int];
+                if below {
+                    &&& v.bounds.lower is Some
+                    &&& qlt(v.val@, v.bounds.lower->Some_0@)
+                    &&& out.contains(BoundRef { var: v.var, side: BoundSide::Lower })
+                } else {
+                    &&& v.bounds.upper is Some
+                    &&& qlt(v.bounds.upper->Some_0@, v.val@)
+                    &&& out.contains(BoundRef { var: v.var, side: BoundSide::Upper })
+                }
+            }),
+            forall|c: int| 0 <= c < self.nc() ==> #[trigger] self.col_checked(out, row, c, below),
+        ensures
+            self.infeasible(out),
+    {
+        let m = self.tab();
+        let (bs, nbs, vars) = (self.basic_s(), self.nb_s(), self.vars_s());
+        let n = self.nc();
+        let bidx = bs[row] as int;
+        let bv = self.vinfo()[bidx];
+        let a = row_coefs(m, row);
+        let (vr, vi) = (colx(nbs, self.xr()), colx(nbs, self.xi()));
+        assert(row_holds_x(m, bs, nbs, self.xr(), row));
+        assert(row_holds_x(m, bs, nbs, self.xi(), row));
+        assert(bv.var == vars[bidx]);
+        lemma_qdelta_wf(bv.val);
+        assert forall|y: spec_fn(Var) -> Rat| val_wf(y) && #[trigger] defs_hold(self.defs(), y) implies exists|k: int|
+            0 <= k < out.len() && !self.cited_sat(y, #[trigger] out[k]) by {
+            if forall|k: int| 0 <= k < out.len() ==> self.cited_sat(y, #[trigger] out[k]) {
+                assert(row_holds(m, bs, nbs, vars, y, row));
+                let yc = col_vals(nbs, vars, y);
+                let y0 = rv(y(vars[bidx]));
+                let yb = y(bv.var);
+                assert(yb.wf());
+                lemma_qof_rv(yb);
+                // Each column's term.
+                assert forall|c: int| 0 <= c < n implies (if below {
+                    ple(a(c) * #[trigger] yc(c), 0real, a(c) * vr(c), a(c) * vi(c))
+                } else {
+                    ple(a(c) * vr(c), a(c) * vi(c), a(c) * yc(c), 0real)
+                }) by {
+                    let i = nbs[c] as int;
+                    let v = self.vinfo()[i];
+                    assert(self.col_checked(out, row, c, below));
+                    assert(v.var == vars[i]);
+                    let yv = y(v.var);
+                    assert(yv.wf());
+                    lemma_qof_rv(yv);
+                    lemma_qdelta_wf(v.val);
+                    assert(yc(c) == rv(yv));
+                    assert(vr(c) == rv(v.val@.rat) && vi(c) == rv(v.val@.inf));
+                    if a(c) == 0real {
+                        let (p, q, w) = (yc(c), vr(c), vi(c));
+                        assert(0real * p == 0real && 0real * q == 0real && 0real * w == 0real) by (nonlinear_arith);
+                    } else {
+                        let side = if (a(c) > 0real) == below { BoundSide::Upper } else { BoundSide::Lower };
+                        let br = BoundRef { var: v.var, side };
+                        assert(out.contains(br));
+                        let k = choose|k: int| 0 <= k < out.len() && out[k] == br;
+                        assert(self.cited_sat(y, out[k]));
+                        assert(bound_sat(v.bounds, side, qof(yv)));
+                        if (a(c) > 0real) == below {
+                            let u = v.bounds.upper->Some_0;
+                            lemma_qdelta_wf(u);
+                            lemma_qle_ple(qof(yv), u@);
+                            lemma_qle_ple(u@, v.val@);
+                            if below {
+                                lemma_col_below(a(c), yc(c), rv(u@.rat), rv(u@.inf), vr(c), vi(c));
+                            } else {
+                                lemma_col_above(a(c), yc(c), rv(u@.rat), rv(u@.inf), vr(c), vi(c));
+                            }
+                        } else {
+                            let l = v.bounds.lower->Some_0;
+                            lemma_qdelta_wf(l);
+                            lemma_qle_ple(l@, qof(yv));
+                            lemma_qle_ple(v.val@, l@);
+                            if below {
+                                lemma_col_below(a(c), yc(c), rv(l@.rat), rv(l@.inf), vr(c), vi(c));
+                            } else {
+                                lemma_col_above(a(c), yc(c), rv(l@.rat), rv(l@.inf), vr(c), vi(c));
+                            }
+                        }
+                    }
+                }
+                // The basic variable's bound.
+                assert(self.xr()(bidx) == rv(bv.val@.rat) && self.xi()(bidx) == rv(bv.val@.inf));
+                if below {
+                    let l = bv.bounds.lower->Some_0;
+                    lemma_qdelta_wf(l);
+                    let k = choose|k: int| 0 <= k < out.len() && out[k] == BoundRef { var: bv.var, side: BoundSide::Lower };
+                    assert(self.cited_sat(y, out[k]));
+                    assert(bound_sat(bv.bounds, BoundSide::Lower, qof(yb)));
+                    lemma_qle_ple(l@, qof(yb));
+                    lemma_qle_total(bv.val@, l@);
+                    lemma_qle_ple(l@, bv.val@);
+                    lemma_farkas_below(a, n, vr, vi, self.xr()(bidx), self.xi()(bidx), yc, y0, rv(l@.rat), rv(l@.inf));
+                } else {
+                    let u = bv.bounds.upper->Some_0;
+                    lemma_qdelta_wf(u);
+                    let k = choose|k: int| 0 <= k < out.len() && out[k] == BoundRef { var: bv.var, side: BoundSide::Upper };
+                    assert(self.cited_sat(y, out[k]));
+                    assert(bound_sat(bv.bounds, BoundSide::Upper, qof(yb)));
+                    lemma_qle_ple(qof(yb), u@);
+                    lemma_qle_total(u@, bv.val@);
+                    lemma_qle_ple(bv.val@, u@);
+                    lemma_farkas_above(a, n, vr, vi, self.xr()(bidx), self.xi()(bidx), yc, y0, rv(u@.rat), rv(u@.inf));
+                }
+            }
+        }
+    }
+
+    /// **The conflict of a row** whose basic variable is outside one of its bounds and cannot be
+    /// moved back by its row: that bound, and, for each non-basic variable of the row, the bound
+    /// that blocks it (below a lower bound: `U(y)` if the coefficient is positive, `L(y)` if it
+    /// is negative; above an upper bound: the other way around). Verified: the cited bounds are
+    /// infeasible together with the definitions (the Farkas argument, `lemma_conflict`). An
+    /// error if the basic variable is within its bounds, if a non-basic variable is not at the
+    /// bound it is cited for, or if the assignment has not been recomputed since a restore.
+    pub fn conflict(&self, row: usize) -> (r: SolverResult<Vec<BoundRef>>)
+        requires
+            self.inv(),
+        ensures
+            r matches Ok(c) ==> self.infeasible(c@),
+    {
+        if row >= self.basic.len() {
+            return Err(solver_error("compute_conflict: expected basic variable"));
+        }
+        let bv = &self.variables[self.basic[row]];
+        let below = match &bv.bounds.lower {
+            Some(l) => matches!(bv.val.compare(l), std::cmp::Ordering::Less),
+            None => false,
+        };
+        let above = match &bv.bounds.upper {
+            Some(u) => matches!(bv.val.compare(u), std::cmp::Ordering::Greater),
+            None => false,
+        };
+        if !below && !above {
+            return Err(solver_error("compute_conflict: expected basic variable that violates its bounds"));
+        }
+        let mut out: Vec<BoundRef> = Vec::new();
+        out.push(if below {
+            BoundRef { var: bv.var, side: BoundSide::Lower }
+        } else {
+            BoundRef { var: bv.var, side: BoundSide::Upper }
+        });
+        let ghost first = out@[0];
+        match &self.tableau {
+            TableauImpl::Sparse(t) => {
+                if !self.vals_fresh {
+                    return Err(solver_error("compute_conflict: the assignment was not recomputed"));
+                }
+                let zero = rbig_zero();
+                let line = t.matrix.row_line(row);
+                let ghost m = line@;
+                let ghost mat = t.matrix;
+                let mut it = line.iter();
+                let ghost all = it.remaining();
+                let ghost mut n: int = 0;
+                proof {
+                    assert(lists(all, m));
+                }
+                loop
+                    invariant
+                        0 <= n <= all.len(),
+                        it.remaining() == all.skip(n),
+                        it.obeys_prophetic_iter_laws(),
+                        lists(all, m),
+                        mat == self.tab(),
+                        self.inv(),
+                        row < self.nr(),
+                        req(rbig_view(zero), rzero()),
+                        forall|j: usize| #[trigger] m.contains_key(j) ==> (j as int) < mat.nc() && mat.at(row as int, j as int) == rbv(m[j]),
+                        out@.len() >= 1,
+                        out@[0] == first,
+                        forall|c: int| 0 <= c < self.nc() && seen_in(all, n, c) ==> #[trigger] self.col_checked(out@, row as int, c, below),
+                    ensures
+                        n == all.len(),
+                    decreases m.dom().len() - n,
+                {
+                    match it.next() {
+                        Some((c, a)) => {
+                            proof {
+                                assert(all.skip(n)[0] == all[n]);
+                                assert(all[n] == (c, a));
+                                assert(m.contains_key(*c));
+                            }
+                            let ghost out0 = out@;
+                            let nv = &self.variables[self.non_basic[*c]];
+                            if rbig_is_zero(a) {
+                                // A zero coefficient contributes nothing; cite what the unverified
+                                // code cited.
+                                out.push(if below {
+                                    BoundRef { var: nv.var, side: BoundSide::Lower }
+                                } else {
+                                    BoundRef { var: nv.var, side: BoundSide::Upper }
+                                });
+                                proof {
+                                    lemma_rbv_ops(*a, *a, *a);
+                                }
+                            } else {
+                                let pos = matches!(rbig_cmp(a, &zero), std::cmp::Ordering::Greater);
+                                proof {
+                                    lemma_rbv_ops(*a, *a, *a);
+                                    lemma_rv_le(rbig_view(zero), rbig_view(*a));
+                                    lemma_rv_req(rbig_view(zero), rzero());
+                                    lemma_rv_int(0);
+                                    lemma_rv_req(rbig_view(zero), rbig_view(*a));
+                                    assert(pos == (rbv(*a) > 0real));
+                                }
+                                if pos == below {
+                                    let ok = match &nv.bounds.upper {
+                                        Some(u) => !matches!(u.compare(&nv.val), std::cmp::Ordering::Greater),
+                                        None => false,
+                                    };
+                                    if !ok {
+                                        return Err(solver_error("compute_conflict: a non-basic variable is not at its upper bound"));
+                                    }
+                                    proof {
+                                        let u = nv.bounds.upper->Some_0;
+                                        lemma_qle_total(u@, nv.val@);
+                                    }
+                                    out.push(BoundRef { var: nv.var, side: BoundSide::Upper });
+                                } else {
+                                    let ok = match &nv.bounds.lower {
+                                        Some(l) => !matches!(nv.val.compare(l), std::cmp::Ordering::Greater),
+                                        None => false,
+                                    };
+                                    if !ok {
+                                        return Err(solver_error("compute_conflict: a non-basic variable is not at its lower bound"));
+                                    }
+                                    proof {
+                                        let l = nv.bounds.lower->Some_0;
+                                        lemma_qle_total(nv.val@, l@);
+                                    }
+                                    out.push(BoundRef { var: nv.var, side: BoundSide::Lower });
+                                }
+                            }
+                            proof {
+                                let cq = *c as int;
+                                assert(out@[out@.len() - 1] == out@.last());
+                                assert forall|x: BoundRef| out0.contains(x) implies out@.contains(x) by {
+                                    let k = choose|k: int| 0 <= k < out0.len() && out0[k] == x;
+                                    assert(out@[k] == x);
+                                }
+                                assert(out@.contains(out@.last())) by {
+                                    assert(out@[out@.len() - 1] == out@.last());
+                                }
+                                assert forall|c2: int| 0 <= c2 < self.nc() && seen_in(all, n + 1, c2) implies #[trigger] self.col_checked(
+                                    out@,
+                                    row as int,
+                                    c2,
+                                    below,
+                                ) by {
+                                    if c2 == cq {
+                                        assert(self.nb_s()[cq] == self.non_basic@[cq]);
+                                    } else {
+                                        let q = choose|q: int| 0 <= q < n + 1 && *all[q].0 == c2;
+                                        assert(q != n);
+                                        assert(seen_in(all, n, c2));
+                                        assert(self.col_checked(out0, row as int, c2, below));
+                                    }
+                                }
+                                n = n + 1;
+                            }
+                        },
+                        None => {
+                            proof {
+                                assert(all.skip(n).len() == 0);
+                            }
+                            break ;
+                        },
+                    }
+                }
+                proof {
+                    assert forall|c: int| 0 <= c < self.nc() implies #[trigger] self.col_checked(out@, row as int, c, below) by {
+                        if m.contains_key(c as usize) {
+                            lemma_lists_key(all, m, c as usize);
+                        }
+                    }
+                    let bvq = self.vinfo()[self.basic_s()[row as int] as int];
+                    assert(out@.contains(first)) by {
+                        assert(out@[0] == first);
+                    }
+                    if below {
+                        let l = bvq.bounds.lower->Some_0;
+                        lemma_qle_total(bvq.val@, l@);
+                    } else {
+                        let u = bvq.bounds.upper->Some_0;
+                        lemma_qle_total(u@, bvq.val@);
+                    }
+                    self.lemma_conflict(out@, row as int, below);
+                }
+            },
+            TableauImpl::Dense(_) => {
+                let mut rest = dense_conflict(&self.tableau, &self.non_basic, &self.variables, row, below);
+                out.append(&mut rest);
+            },
+        }
+        Ok(out)
+    }
+
+    /// Build the basis of the rows `basic[r] = Σ_c equations[r][c]·non_basic[c]` over the
+    /// given variable records, numbered non-basic first. Every variable id must be distinct (and
+    /// below `usize::MAX`); otherwise this is an error. The values of the basic variables are
+    /// computed from their rows (sparse tableau only; the dense one keeps the given values).
     pub fn from_eqs(
+        kind: TableauKind,
+        basic_info: Vec<VarInfo<QDelta>>,
+        non_basic_info: Vec<VarInfo<QDelta>>,
+        equations: &Vec<Vec<RBig>>,
+    ) -> (r: SolverResult<Basis>)
+        ensures
+            r matches Ok(b) ==> (kind is Sparse ==> b.inv() && b.fresh()) && b.nr() == basic_info@.len() && b.nc()
+                == non_basic_info@.len() && b.nforms() == 0,
+    {
+        let mut basic_vars: Vec<Var> = Vec::new();
+        let mut i: usize = 0;
+        while i < basic_info.len()
+            invariant
+                i <= basic_info@.len(),
+                basic_vars@.len() == i,
+                forall|k: int| 0 <= k < i ==> #[trigger] basic_vars@[k] == basic_info@[k].var,
+            decreases basic_info@.len() - i,
+        {
+            basic_vars.push(basic_info[i].var);
+            i = i + 1;
+        }
+        let mut non_basic_vars: Vec<Var> = Vec::new();
+        let mut i: usize = 0;
+        while i < non_basic_info.len()
+            invariant
+                i <= non_basic_info@.len(),
+                non_basic_vars@.len() == i,
+                forall|k: int| 0 <= k < i ==> #[trigger] non_basic_vars@[k] == non_basic_info@[k].var,
+            decreases non_basic_info@.len() - i,
+        {
+            non_basic_vars.push(non_basic_info[i].var);
+            i = i + 1;
+        }
+        let ghost bi = basic_info@;
+        let ghost nbi = non_basic_info@;
+        let mut variables = non_basic_info;
+        let mut basic_info = basic_info;
+        variables.append(&mut basic_info);
+        proof {
+            assert(variables@ == nbi + bi);
+            assert forall|k: int| 0 <= k < variables@.len() implies (#[trigger] variables@[k]).var == (non_basic_vars@ + basic_vars@)[k] by {
+                if k < nbi.len() {
+                    assert(variables@[k] == nbi[k]);
+                } else {
+                    assert(variables@[k] == bi[k - nbi.len()]);
+                }
+            }
+        }
+        let mut b = Self::from_vars(kind, &basic_vars, &non_basic_vars, equations, variables)?;
+        if let TableauKind::Sparse = kind {
+            b.recompute_basics();
+        }
+        Ok(b)
+    }
+
+    /// [`Self::from_eqs`] with the variables given separately from their records.
+    fn from_vars(
         kind: TableauKind,
         basic_vars: &Vec<Var>,
         non_basic_vars: &Vec<Var>,
         equations: &Vec<Vec<RBig>>,
+        variables: Vec<VarInfo<QDelta>>,
     ) -> (r: SolverResult<Basis>)
+        requires
+            variables@.len() == non_basic_vars@.len() + basic_vars@.len(),
+            forall|k: int| 0 <= k < variables@.len() ==> (#[trigger] variables@[k]).var == (non_basic_vars@ + basic_vars@)[k],
         ensures
             r matches Ok(b) ==> (kind is Sparse ==> b.inv()) && b.nr() == basic_vars@.len() && b.nc() == non_basic_vars@.len()
                 && b.nforms() == 0 && b.vars_s() == non_basic_vars@ + basic_vars@,
@@ -544,7 +2348,9 @@ impl Basis {
         let tableau = match kind {
             TableauKind::Dense => {
                 let t = dense_from_eqs(nrows, ncols, equations)?;
-                return Ok(Basis { tableau: t, basic, non_basic, vars, seen: ids, forms: Vec::new(), seed: Ghost(seed) });
+                return Ok(
+                    Basis { tableau: t, basic, non_basic, vars, seen: ids, forms: Vec::new(), seed: Ghost(seed), variables, vals_fresh: false },
+                );
             },
             TableauKind::Sparse => {
                 let mut m = match Matrix::new(nrows, ncols) {
@@ -618,10 +2424,11 @@ impl Basis {
                 TableauImpl::Sparse(TableauSparse { matrix: m })
             },
         };
-        let b = Basis { tableau, basic, non_basic, vars, seen: ids, forms: Vec::new(), seed: Ghost(seed) };
+        let b = Basis { tableau, basic, non_basic, vars, seen: ids, forms: Vec::new(), seed: Ghost(seed), variables, vals_fresh: false };
         proof {
             let m = b.tab();
             assert(b.defs() =~= seed);
+            assert(owners_distinct(b.basic_s(), b.nb_s()));
             assert(shape_ok(m, b.basic_s(), b.nb_s(), b.vars_s()));
             assert forall|k1: int, k2: int| 0 <= k1 < k2 < seed.len() implies (#[trigger] seed[k1]).0 != (#[trigger] seed[k2]).0 by {
                 assert(vars@[ncols + k1] == seed[k1].0);
@@ -699,14 +2506,36 @@ impl Basis {
                 return Err(solver_error("failed to grow tableau column: add_col is not supported by the dense tableau backend"));
             },
         }
+        let new_col = self.non_basic.len();
         self.non_basic.push(new_idx);
         self.vars.push(v);
         self.seen.insert(v.id);
+        let zero = QDelta::zero_value();
+        let ghost z = zero;
+        self.variables.push(VarInfo { var: v, val: zero, bounds: Bounds { lower: None, upper: None }, owner: Owner::NonBasic(new_col) });
         proof {
             let m0 = b0.tab();
             let m = self.tab();
             assert(b0.vars_s().is_prefix_of(self.vars_s()));
             assert(self.defs() =~= b0.defs());
+            let n0 = b0.vars@.len() as int;
+            assert forall|i: int| 0 <= i < self.vinfo().len() implies (#[trigger] self.vinfo()[i]).var == self.vars_s()[i] by {
+                if i < n0 {
+                    assert(self.vinfo()[i] == b0.vinfo()[i]);
+                }
+            }
+            assert(owners_distinct(self.basic_s(), self.nb_s())) by {
+                assert forall|c: int| 0 <= c < b0.nb_s().len() implies (#[trigger] b0.nb_s()[c]) < n0 by {}
+                assert forall|r: int| 0 <= r < b0.basic_s().len() implies (#[trigger] b0.basic_s()[r]) < n0 by {}
+                assert forall|c: int| 0 <= c < b0.nb_s().len() implies self.nb_s()[c] == #[trigger] b0.nb_s()[c] by {}
+            }
+            if self.vals_fresh {
+                assert forall|i: int| 0 <= i < n0 implies #[trigger] b0.xr()(i) == self.xr()(i) && b0.xi()(i) == self.xi()(i) by {
+                    assert(self.vinfo()[i] == b0.vinfo()[i]);
+                }
+                lemma_add_col_x(m0, m, self.basic_s(), b0.nb_s(), self.nb_s(), n0, b0.xr(), self.xr());
+                lemma_add_col_x(m0, m, self.basic_s(), b0.nb_s(), self.nb_s(), n0, b0.xi(), self.xi());
+            }
             assert forall|c: int| 0 <= c < self.non_basic@.len() implies (#[trigger] self.non_basic@[c]) < self.vars@.len() by {
                 if c < b0.non_basic@.len() {
                     assert(self.non_basic@[c] == b0.non_basic@[c]);
@@ -747,7 +2576,7 @@ impl Basis {
     /// Add the definition `slack = Σ terms` and its row, with `slack` basic. `hints[i]` is the
     /// variable index and the owner of `terms[i]`'s variable; they are checked. `slack` must be
     /// fresh (its id not seen before). Returns the new row over the current columns.
-    pub fn add_row(&mut self, terms: &Vec<Mon<RBig>>, slack: Var, hints: &Vec<(usize, Owner)>) -> (r: SolverResult<Vec<RBig>>)
+    pub fn add_row(&mut self, terms: &Vec<Mon<RBig>>, slack: Var, hints: &Vec<(usize, Owner)>) -> (r: SolverResult<()>)
         requires
             old(self).inv(),
         ensures
@@ -757,7 +2586,6 @@ impl Basis {
                 && final(self).vars_s() == old(self).vars_s().push(slack)
                 && final(self).nr() == old(self).nr() + 1
                 && final(self).nc() == old(self).nc(),
-            r matches Ok(row) ==> row@.len() == old(self).nc(),
             r is Err ==> *final(self) == *old(self),
             old(self).vars_s().is_prefix_of(final(self).vars_s()),
     {
@@ -925,6 +2753,8 @@ impl Basis {
                 self.seen == b0.seen,
                 self.forms == b0.forms,
                 self.seed == b0.seed,
+                self.variables == b0.variables,
+                self.vals_fresh == b0.vals_fresh,
                 new_row == b0.nr(),
                 self.tab().wf(),
                 self.tab().nr() == b0.nr() + 1,
@@ -956,6 +2786,8 @@ impl Basis {
             }
             c = c + 1;
         }
+        // The slack's value: the new row under the current assignment, so the row holds.
+        let beta = dot_row(&row, &self.non_basic, &self.variables);
         // Register the slack as a new basic variable owning `new_row`.
         let new_idx = self.vars.len();
         self.basic.push(new_idx);
@@ -963,6 +2795,28 @@ impl Basis {
         self.seen.insert(slack.id);
         let form = copy_terms(terms);
         self.forms.push((slack, form));
+        self.variables.push(VarInfo { var: slack, val: beta, bounds: Bounds { lower: None, upper: None }, owner: Owner::Basic(new_row) });
+        proof {
+            let n0 = b0.vars@.len() as int;
+            assert forall|i: int| 0 <= i < self.vinfo().len() implies (#[trigger] self.vinfo()[i]).var == self.vars_s()[i] by {
+                if i < n0 {
+                    assert(self.vinfo()[i] == b0.vinfo()[i]);
+                }
+            }
+            assert forall|c: int| 0 <= c < b0.nb_s().len() implies (#[trigger] b0.nb_s()[c]) < n0 by {}
+            assert forall|r: int| 0 <= r < b0.basic_s().len() implies (#[trigger] b0.basic_s()[r]) < n0 by {}
+            assert(self.basic_s() == b0.basic_s().push(n0 as usize));
+            assert(owners_distinct(self.basic_s(), self.nb_s()));
+            if self.vals_fresh {
+                assert forall|i: int| 0 <= i < n0 implies #[trigger] b0.xr()(i) == self.xr()(i) && b0.xi()(i) == self.xi()(i) by {
+                    assert(self.vinfo()[i] == b0.vinfo()[i]);
+                }
+                assert(self.vinfo()[n0].val == beta);
+                assert forall|j: int| 0 <= j < b0.nc() implies #[trigger] self.tab().at(b0.nr(), j) == rbvs(row@)(j) by {}
+                lemma_add_row_x(b0.tab(), self.tab(), b0.basic_s(), self.basic_s(), self.nb_s(), n0, b0.xr(), self.xr(), rbvs(row@));
+                lemma_add_row_x(b0.tab(), self.tab(), b0.basic_s(), self.basic_s(), self.nb_s(), n0, b0.xi(), self.xi(), rbvs(row@));
+            }
+        }
         proof {
             let m0 = b0.tab();
             let m = self.tab();
@@ -1055,7 +2909,7 @@ impl Basis {
                 }
             }
         }
-        Ok(row)
+        Ok(())
     }
 
     /// Pivot on `(row, col)`: the tableau is pivoted (`Matrix::pivot`) and the basic variable of
@@ -1070,6 +2924,7 @@ impl Basis {
             final(self).nforms() == old(self).nforms(),
             final(self).nr() == old(self).nr(),
             final(self).nc() == old(self).nc(),
+            final(self).fresh() == old(self).fresh(),
             r is Ok ==> row < old(self).nr() && col < old(self).nc() && final(self).basic_s() == old(self).basic_s().update(
                 row as int,
                 old(self).nb_s()[col as int],
@@ -1084,6 +2939,10 @@ impl Basis {
                         assert(self.tab().same(&b0.tab()));
                         let m = self.tab();
                         let m0 = b0.tab();
+                        if self.vals_fresh {
+                            lemma_rows_same_tab(m0, m, self.basic_s(), self.nb_s(), self.xr());
+                            lemma_rows_same_tab(m0, m, self.basic_s(), self.nb_s(), self.xi());
+                        }
                         assert forall|val: spec_fn(Var) -> Rat| val_wf(val) && #[trigger] defs_hold(self.defs(), val) implies forall|r: int|
                             0 <= r < m.nr() ==> #[trigger] row_holds(m, self.basic_s(), self.nb_s(), self.vars_s(), val, r) by {
                             assert forall|r: int| 0 <= r < m.nr() implies #[trigger] row_holds(m, self.basic_s(), self.nb_s(), self.vars_s(), val, r) by {
@@ -1108,6 +2967,63 @@ impl Basis {
         let nb = self.non_basic[col];
         self.basic.set(row, nb);
         self.non_basic.set(col, b);
+        // record the new row/col owners
+        self.variables[nb].owner = Owner::Basic(row);
+        self.variables[b].owner = Owner::NonBasic(col);
+        proof {
+            let nv = self.vinfo().len() as int;
+            assert forall|i: int| 0 <= i < nv implies (#[trigger] self.vinfo()[i]).var == self.vars_s()[i] && self.vinfo()[i].val
+                == b0.vinfo()[i].val by {
+                assert(self.vinfo()[i].var == b0.vinfo()[i].var);
+            }
+            let (bs0, nbs0) = (b0.basic_s(), b0.nb_s());
+            let (bs, nbs) = (self.basic_s(), self.nb_s());
+            let (r0, c0) = (row as int, col as int);
+            assert(bs == bs0.update(r0, nbs0[c0]));
+            assert(nbs == nbs0.update(c0, bs0[r0]));
+            assert forall|r1: int, r2: int| 0 <= r1 < bs.len() && 0 <= r2 < bs.len() && r1 != r2 implies #[trigger] bs[r1] != #[trigger] bs[r2] by {
+                if r1 == r0 {
+                    assert(bs0[r2] != nbs0[c0]);
+                } else if r2 == r0 {
+                    assert(bs0[r1] != nbs0[c0]);
+                } else {
+                    assert(bs0[r1] != bs0[r2]);
+                }
+            }
+            assert forall|c1: int, c2: int| 0 <= c1 < nbs.len() && 0 <= c2 < nbs.len() && c1 != c2 implies #[trigger] nbs[c1] != #[trigger] nbs[c2] by {
+                if c1 == c0 {
+                    assert(bs0[r0] != nbs0[c2]);
+                } else if c2 == c0 {
+                    assert(bs0[r0] != nbs0[c1]);
+                } else {
+                    assert(nbs0[c1] != nbs0[c2]);
+                }
+            }
+            assert forall|r: int, c: int| 0 <= r < bs.len() && 0 <= c < nbs.len() implies #[trigger] bs[r] != #[trigger] nbs[c] by {
+                if r == r0 && c == c0 {
+                    assert(bs0[r0] != nbs0[c0]);
+                } else if r == r0 {
+                    assert(nbs0[c0] != nbs0[c]);
+                } else if c == c0 {
+                    assert(bs0[r] != bs0[r0]);
+                } else {
+                    assert(bs0[r] != nbs0[c]);
+                }
+            }
+            if self.vals_fresh {
+                let m0 = b0.tab();
+                assert(m0.at(r0, c0) != 0real);
+                lemma_pivot_x(m0, self.tab(), bs0, nbs0, bs, nbs, r0, c0, b0.xr());
+                lemma_pivot_x(m0, self.tab(), bs0, nbs0, bs, nbs, r0, c0, b0.xi());
+                assert forall|i: int| 0 <= i < nv implies #[trigger] b0.xr()(i) == self.xr()(i) && b0.xi()(i) == self.xi()(i) by {
+                    assert(self.vinfo()[i].val == b0.vinfo()[i].val);
+                }
+                assert forall|r: int| 0 <= r < bs.len() implies (#[trigger] bs[r]) < nv by {}
+                assert forall|c: int| 0 <= c < nbs.len() implies (#[trigger] nbs[c]) < nv by {}
+                lemma_rows_hold_ext(self.tab(), bs, nbs, nv, b0.xr(), self.xr());
+                lemma_rows_hold_ext(self.tab(), bs, nbs, nv, b0.xi(), self.xi());
+            }
+        }
         proof {
             let m0 = b0.tab();
             let m = self.tab();
@@ -1132,45 +3048,17 @@ impl Basis {
                 }
             }
             assert(shape_ok(m, self.basic_s(), self.nb_s(), self.vars_s()));
+            assert(self.basic_s() == b0.basic_s().update(r0, b0.nb_s()[c0]));
+            assert(self.nb_s() == b0.nb_s().update(c0, b0.basic_s()[r0]));
             assert forall|val: spec_fn(Var) -> Rat| val_wf(val) && #[trigger] defs_hold(self.defs(), val) implies forall|r: int|
                 0 <= r < m.nr() ==> #[trigger] row_holds(m, self.basic_s(), self.nb_s(), self.vars_s(), val, r) by {
-                let v = col_vals(b0.nb_s(), b0.vars_s(), val);
-                let v2 = col_vals(self.nb_s(), self.vars_s(), val);
-                let ar = row_coefs(m0, r0);
-                assert(row_holds(m0, b0.basic_s(), b0.nb_s(), b0.vars_s(), val, r0));
-                let xr = rv(val(b0.bvar(r0)));
-                assert(v2(c0) == xr);
-                assert forall|c: int| 0 <= c < n && c != c0 implies #[trigger] v2(c) == v(c) by {
-                    assert(self.non_basic@[c] == b0.non_basic@[c]);
+                let x = vx(self.vars_s(), val);
+                assert forall|r: int| 0 <= r < m0.nr() implies #[trigger] row_holds_x(m0, b0.basic_s(), b0.nb_s(), x, r) by {
+                    assert(row_holds(m0, b0.basic_s(), b0.nb_s(), b0.vars_s(), val, r));
                 }
-                assert forall|i: int| 0 <= i < m.nr() implies #[trigger] row_holds(m, self.basic_s(), self.nb_s(), self.vars_s(), val, i) by {
-                    let d2 = row_coefs(m, i);
-                    if i == r0 {
-                        let e = unit(c0);
-                        assert(d2(c0) == ia);
-                        assert forall|c: int| 0 <= c < n && c != c0 implies #[trigger] d2(c) == e(c) - ar(c) * ia by {
-                            assert(m.at(i, c) == pivot_at(a, r0, c0, i, c));
-                        }
-                        lemma_row_replace(ar, e, d2, v, v2, n, c0, xr, ia);
-                        lemma_unit_row(v, c0, n);
-                        assert(self.basic@[r0] == b0.non_basic@[c0]);
-                    } else {
-                        let d = row_coefs(m0, i);
-                        let t = a(i, c0) * ia;
-                        let ai = a(i, c0);
-                        assert(t * ac == ai) by (nonlinear_arith)
-                            requires
-                                t == ai * ia,
-                                ia * ac == 1real,
-                        ;
-                        assert(d2(c0) == t);
-                        assert forall|c: int| 0 <= c < n && c != c0 implies #[trigger] d2(c) == d(c) - ar(c) * t by {
-                            assert(m.at(i, c) == pivot_at(a, r0, c0, i, c));
-                        }
-                        lemma_row_replace(ar, d, d2, v, v2, n, c0, xr, t);
-                        assert(row_holds(m0, b0.basic_s(), b0.nb_s(), b0.vars_s(), val, i));
-                        assert(self.basic@[i] == b0.basic@[i]);
-                    }
+                lemma_pivot_x(m0, m, b0.basic_s(), b0.nb_s(), self.basic_s(), self.nb_s(), r0, c0, x);
+                assert forall|r: int| 0 <= r < m.nr() implies #[trigger] row_holds(m, self.basic_s(), self.nb_s(), self.vars_s(), val, r) by {
+                    assert(row_holds_x(m, self.basic_s(), self.nb_s(), x, r));
                 }
             }
         }
@@ -1192,7 +3080,17 @@ impl Basis {
         };
         let basic = self.basic.clone();
         let non_basic = self.non_basic.clone();
-        let s = Snapshot { tableau, basic, non_basic, vars: Ghost(self.vars@), defs: Ghost(self.defs()) };
+        let mut owners: Vec<Owner> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.variables.len()
+            invariant
+                i <= self.variables@.len(),
+            decreases self.variables@.len() - i,
+        {
+            owners.push(owner_copy(&self.variables[i].owner));
+            i = i + 1;
+        }
+        let s = Snapshot { tableau, basic, non_basic, owners, vars: Ghost(self.vars@), defs: Ghost(self.defs()) };
         proof {
             assert(s.basic@ =~= self.basic@);
             assert(s.non_basic@ =~= self.non_basic@);
@@ -1212,7 +3110,8 @@ impl Basis {
 
     /// Put back the rows and owners of a snapshot of this basis, taken when its variables and
     /// definitions were a prefix of the current ones (shim obligation S9: no row or column was
-    /// added in between).
+    /// added in between). The assignment is not changed, so it no longer counts as satisfying the
+    /// rows until [`Self::set_non_basic_values`] recomputes it.
     pub fn restore(&mut self, s: Snapshot)
         requires
             old(self).inv(),
@@ -1230,6 +3129,27 @@ impl Basis {
         self.tableau = s.tableau;
         self.basic = s.basic;
         self.non_basic = s.non_basic;
+        self.vals_fresh = false;
+        let owners = s.owners;
+        let mut i: usize = 0;
+        while i < owners.len() && i < self.variables.len()
+            invariant
+                i <= self.variables@.len(),
+                self.variables@.len() == b0.variables@.len(),
+                forall|k: int| 0 <= k < self.variables@.len() ==> (#[trigger] self.variables@[k]).var == b0.variables@[k].var,
+                self.tableau == s0.tableau,
+                self.basic == s0.basic,
+                self.non_basic == s0.non_basic,
+                self.vars == b0.vars,
+                self.seen == b0.seen,
+                self.forms == b0.forms,
+                self.seed == b0.seed,
+                !self.vals_fresh,
+            decreases self.variables@.len() - i,
+        {
+            self.variables[i].owner = owner_copy(&owners[i]);
+            i = i + 1;
+        }
         proof {
             let m = self.tab();
             let sv = s0.vars@;

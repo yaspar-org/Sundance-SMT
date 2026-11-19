@@ -9,6 +9,7 @@
 
 pub mod clauses;
 pub mod denote;
+pub mod farkas;
 pub mod instance;
 pub mod lin;
 pub mod qdelta;

@@ -61,6 +61,7 @@ use crate::arithmetic::lia::types::Rational;
 use crate::arithmetic::lia::variables::{Owner, Var, VarInfo};
 use crate::debug_println;
 use crate::utils::{DeterministicHashMap, DeterministicHashSet};
+use crate::verified::basis::{crosses_lower, crosses_upper};
 use dashu::integer::IBig;
 
 /// Min new constraints before `check_partial_trail` actually runs simplex.
@@ -426,15 +427,16 @@ impl LiraIncrementalState {
         let bounds = lra
             .get_bounds(&var)
             .ok_or_else(|| SolverError(format!("bounded var {var:?} is not in the tableau")))?;
+        // `crosses` is verified: no value satisfies both the new bound and the opposite one.
         let (tighter, crosses, opposite) = match side {
             Side::Lower => (
                 bounds.above_lower(val),
-                bounds.above_upper(val),
+                crosses_upper(&bounds, val),
                 &self.upper_lits,
             ),
             Side::Upper => (
                 bounds.below_upper(val),
-                bounds.below_lower(val),
+                crosses_lower(&bounds, val),
                 &self.lower_lits,
             ),
         };

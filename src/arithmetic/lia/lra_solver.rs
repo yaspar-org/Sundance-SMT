@@ -22,8 +22,8 @@ use crate::arithmetic::lia::stats::Stats;
 use crate::arithmetic::lia::tableau::{Tableau, TableauKind};
 use crate::arithmetic::lia::types::Rational;
 use crate::arithmetic::lia::variables::{Owner, Var, VarInfo, VarType};
-use crate::verified::basis::{Basis, Snapshot};
-use dashu::base::{Abs, Inverse};
+use crate::verified::basis::{Basis, Snapshot, crosses_lower, crosses_upper};
+use dashu::base::Abs;
 
 /// Linear arithmetic solver state
 ///
@@ -67,15 +67,14 @@ enum PivotHeuristic {
 
 /// Linear real arithmetic solver
 pub struct LRASolver {
-    /// Variable info for all original and slack variables. The vector itself should be immutable,
-    /// but VarInfo pointed to are mutated during solving.
+    /// The tableau, which variable owns each row (`basic`: row -> variable index) and column
+    /// (`non_basic`: column -> variable index), and the variable records (`variables()`: the
+    /// value, bounds and owner of every original and slack variable). Verified
+    /// (`verified/basis.rs`): every row is a linear identity implied by the slack definitions, the
+    /// assignment satisfies every row, and a conflict cites infeasible bounds.
     ///
-    /// Ordering of this vector determines the overall fixed variable order used for example
-    /// in Bland's selection rule.
-    variables: Vec<VarInfo<QDelta>>,
-    /// The tableau and which variable owns each row (`basic`: row -> index in self.variables) and
-    /// column (`non_basic`: column -> index in self.variables). Verified (`verified/basis.rs`):
-    /// every row is a linear identity implied by the slack definitions.
+    /// The order of the variable records is fixed; it is the variable order used for example in
+    /// Bland's selection rule.
     basis: Basis,
 
     // -- Non-variable solver state --
@@ -103,7 +102,7 @@ pub struct LRASolver {
     num_simplex_steps: usize,
 
     // -- Mappings for bookkeeping --
-    /// mapping from Var to index in `self.variables`
+    /// mapping from Var to variable index (in `self.variables()`)
     var_to_idx: BTreeMap<Var, usize>,
     /// Conversion context from the frontend including the name <-> Var mapping
     ctx: ConvContext,
@@ -113,7 +112,7 @@ impl fmt::Debug for LRASolver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = String::new();
         s.push_str("Variables:\n  [\n");
-        for v in self.variables.iter() {
+        for v in self.variables().iter() {
             let name = self.ctx.get_name(v.var).unwrap_or("None");
             s.push_str(&format!("    {v} (name: {name}),\n"));
         }
@@ -134,18 +133,9 @@ impl fmt::Debug for LRASolver {
 
 /// Shared functionality among all concrete instances of LRASolver
 impl LRASolver {
-    /// Record the owners after [`Basis::pivot`] exchanged the basic variable of `row` and the
-    /// non-basic variable of `col`.
-    ///
-    /// - `row` is the tableau row now owned by the formerly non-basic variable
-    /// - `col` is the tableau col now owned by the formerly basic variable
-    //
-    // Important Note: the order of variables in `self.variables` is not modified in this
-    // procedure. This is neccessary for the implementation of Bland's pivot selection rule to
-    // be correct.
-    fn swap_owners(&mut self, row: usize, col: usize) {
-        self.variables[self.basis.basic()[row]].owner = Owner::Basic(row);
-        self.variables[self.basis.non_basic()[col]].owner = Owner::NonBasic(col);
+    /// The variable records (value, bounds, owner), by variable index.
+    fn variables(&self) -> &Vec<VarInfo<QDelta>> {
+        self.basis.variables()
     }
 
     /// Update a non-basic variable assignment and adjust basic variable assignments to maintain the tableau equations
@@ -157,16 +147,12 @@ impl LRASolver {
     ///
     /// This a low-level operation which may break the non-basic variable bounds invariant.
     ///
-    /// Note that no loop over the tableau columns is required.
+    /// Note that no loop over the tableau columns is required. Verified ([`Basis::update`]): the
+    /// assignment still satisfies every row. Panics if there is no column `col`.
     pub fn update(&mut self, col: usize, val: &QDelta) {
-        let non_basic_idx = self.basis.non_basic()[col];
-        let adjustment = val - &self.variables[non_basic_idx].val;
-        for (row, a_j_i) in self.basis.tableau().col_entries(col) {
-            let basic_idx = self.basis.basic()[row];
-            let new_val = &self.variables[basic_idx].val + &(&adjustment * a_j_i);
-            self.variables[basic_idx].update_assignment(new_val);
-        }
-        self.variables[non_basic_idx].update_assignment(val.clone());
+        self.basis
+            .update(col, val)
+            .expect("update: column out of range");
     }
 
     /// Pivot a basic/non-basic variable pair and update original basic (after non-basic) variable
@@ -174,13 +160,17 @@ impl LRASolver {
     /// equations are satisfied.
     ///
     /// This procedure maintains the tableau equation invariant but may break the non-basic
-    /// variable bounds invariant, so `val` must be chosen correctly by the caller.
+    /// variable bounds invariant, so `val` must be chosen correctly by the caller. Verified
+    /// ([`Basis::pivot_and_update`]): the rows stay identities and the assignment satisfies them.
     ///
     /// Parameters:
     /// - pivot_row: tableau row / basic variable to pivot
     /// - pivot_col: tableau column / non-basic variable to pivot
     /// - val: value to assign the new non-basic variable (basics are all updated correspondingly
     ///   according to the tableau)
+    //
+    // Important Note: the order of the variable records is not modified in this procedure. This
+    // is neccessary for the implementation of Bland's pivot selection rule to be correct.
     pub fn pivot_and_update(
         &mut self,
         pivot_row: usize,
@@ -195,39 +185,7 @@ impl LRASolver {
             pivot_col,
             val
         );
-        let a_row_col_inv = self
-            .basis
-            .tableau()
-            .get(pivot_row, pivot_col)
-            .unwrap()
-            .inv();
-        let basic_idx = self.basis.basic()[pivot_row];
-        let non_basic_idx = self.basis.non_basic()[pivot_col];
-        let non_basic_adjustment = (val - &self.variables[basic_idx].val) * &a_row_col_inv; // "theta"
-
-        // Update basic var assignment
-        self.variables[basic_idx].update_assignment(val.clone());
-
-        // Update non-basic var assignment and re-compute all basic variable assignments except for
-        // the one corresponding to `basic_index`
-        let new_non_basic_val = &self.variables[non_basic_idx].val + &non_basic_adjustment; // assign(x_j) + theta
-
-        self.variables[non_basic_idx].update_assignment(new_non_basic_val);
-
-        for (row, a_i_col) in self.basis.tableau().col_entries(pivot_col) {
-            if row != pivot_row {
-                let basic_idx = self.basis.basic()[row];
-                let new_val = &self.variables[basic_idx].val + &(&non_basic_adjustment * a_i_col);
-                self.variables[basic_idx].update_assignment(new_val);
-            }
-        }
-
-        // Pivot the tableau and exchange the two variables (verified: the rows stay identities).
-        self.basis.pivot(pivot_row, pivot_col)?;
-
-        // record the new row/col owners
-        self.swap_owners(pivot_row, pivot_col);
-        Ok(())
+        self.basis.pivot_and_update(pivot_row, pivot_col, val)
     }
 
     /// Incrementally extend a live, already-solved tableau with a new relation
@@ -281,30 +239,19 @@ impl LRASolver {
         // columns, substituting out any basic variables, grow the tableau by one row, and record
         // the slack's definition. `hints` gives each term's variable index and owner; the basis
         // checks them.
+        //
+        // Steps 4-5 (also `Basis::add_row`): set β(slack) = Σ_c row[c]·β(nonbasic_c), so the new
+        // row is satisfied, and register the slack as a new basic variable owning the new row.
         let hints: Vec<(usize, Owner)> = rel
             .terms_ref()
             .iter()
             .map(|term| {
                 let idx = *self.var_to_idx.get(&term.var()).unwrap();
-                (idx, self.variables[idx].owner.clone())
+                (idx, self.variables()[idx].owner.clone())
             })
             .collect();
-        let row = self.basis.add_row(&rel.terms, slack, &hints)?;
-        let new_row = self.basis.basic().len() - 1;
-
-        // Step 4: compute β(slack) = Σ_c row[c]·β(nonbasic_c), so the new row is satisfied.
-        let mut beta = QDelta::ZERO;
-        for (c, coeff) in row.iter().enumerate() {
-            if !coeff.is_zero() {
-                beta += &(&self.variables[self.basis.non_basic()[c]].val * coeff);
-            }
-        }
-
-        // Step 5: register the slack as a new basic variable owning `new_row`.
-        let new_idx = self.variables.len();
-        let mut vinfo = VarInfo::new(slack, Owner::Basic(new_row));
-        vinfo.update_assignment(beta);
-        self.variables.push(vinfo);
+        self.basis.add_row(&rel.terms, slack, &hints)?;
+        let new_idx = self.variables().len() - 1;
         self.var_to_idx.insert(slack, new_idx);
 
         // Feasibility of the extended system must be re-established by solve().
@@ -320,11 +267,7 @@ impl LRASolver {
         if self.var_to_idx.contains_key(&v) {
             return Ok(());
         }
-        let new_col = self.basis.non_basic().len();
         let new_idx = self.basis.add_col(v)?;
-        debug_assert_eq!(new_idx, self.variables.len());
-        self.variables
-            .push(VarInfo::new(v, Owner::NonBasic(new_col)));
         self.var_to_idx.insert(v, new_idx);
         Ok(())
     }
@@ -341,11 +284,11 @@ impl LRASolver {
     /// TODO: assert_lower: check at all call sites whether l is constructed new or cloned and then a ref passed
     /// in here
     pub fn assert_lower(&mut self, x: &Var, l: &QDelta) -> SolverResult<Option<bool>> {
-        let idx = self
+        let idx = *self
             .var_to_idx
             .get(x)
             .ok_or(SolverError(format!("variable {0:?} does not exist", x)))?;
-        let v = &mut self.variables[*idx];
+        let v = &self.variables()[idx];
         debug_println!(
             10,
             0,
@@ -356,15 +299,17 @@ impl LRASolver {
         );
 
         let bs = &v.bounds;
-        if bs.above_upper(l) {
-            // new lower bound is inconsistent with current upper bound
+        if crosses_upper(bs, l) {
+            // new lower bound is inconsistent with current upper bound (verified: no value
+            // satisfies both)
             return Ok(Some(false));
         } else if bs.above_lower(l) {
             // `l` is a tighter lower bound
             self.old_lower_bounds
                 .push((v.var, v.bounds.lower.clone(), self.backtrack_level));
-            v.update_lower(l.clone());
+            self.basis.set_lower(idx, Some(l.clone()));
         }
+        let v = &self.variables()[idx];
         // Note: in this check, l can be infinitesimally (in the QDelta sense) less or
         // equal to v.val
         if *l <= v.val {
@@ -374,7 +319,7 @@ impl LRASolver {
         // update v.val and adjust the basic variable values to maintain the tableau
         // invariant
         if let Some(col) = v.is_non_basic() {
-            self.update(col, l);
+            self.basis.update(col, l)?;
         }
         Ok(None)
     }
@@ -388,22 +333,24 @@ impl LRASolver {
     /// - None: the new bound is consistent with existing bounds, but satisfiability of the new
     ///   system is unknown
     pub fn assert_upper(&mut self, x: &Var, u: &QDelta) -> SolverResult<Option<bool>> {
-        let idx = self
+        let idx = *self
             .var_to_idx
             .get(x)
             .ok_or(SolverError(format!("variable {0:?} does not exist", x)))?;
-        let v = &mut self.variables[*idx];
+        let v = &self.variables()[idx];
 
         let bs = &v.bounds;
-        if bs.below_lower(u) {
-            // new lower bound is inconsistent with current upper bound
+        if crosses_lower(bs, u) {
+            // new upper bound is inconsistent with current lower bound (verified: no value
+            // satisfies both)
             return Ok(Some(false));
         } else if bs.below_upper(u) {
             // `u` is a tighter upper bound
             self.old_upper_bounds
                 .push((v.var, v.bounds.upper.clone(), self.backtrack_level));
-            v.update_upper(u.clone());
+            self.basis.set_upper(idx, Some(u.clone()));
         }
+        let v = &self.variables()[idx];
         // Note: in this check, v.val can be infinitesimally greater or equal to u
         if v.val <= *u {
             return Ok(Some(true));
@@ -412,7 +359,7 @@ impl LRASolver {
         // update v.val and adjust the basic variable values to maintain the tableau
         // invariant
         if let Some(col) = v.is_non_basic() {
-            self.update(col, u);
+            self.basis.update(col, u)?;
         }
         Ok(None)
     }
@@ -448,10 +395,11 @@ impl LRASolver {
             .expect("cannot restore assignment: no previous assignment exists");
         // Non-basics: take the snapshot value, or zero for variables added after the snapshot,
         // clamped into the (already-restored) bounds to preserve the non-basic-in-bounds invariant.
+        let mut vals = Vec::with_capacity(self.basis.non_basic().len());
         for &idx in self.basis.non_basic().iter() {
-            let var = self.variables[idx].var;
+            let var = self.variables()[idx].var;
             let mut val = previous_model.get(&var).cloned().unwrap_or(QDelta::ZERO);
-            let bounds = &self.variables[idx].bounds;
+            let bounds = &self.variables()[idx].bounds;
             if let Some(lower) = bounds.lower.as_ref()
                 && val < *lower
             {
@@ -461,13 +409,11 @@ impl LRASolver {
             {
                 val = upper.clone();
             }
-            self.variables[idx].val = val;
+            vals.push(val);
         }
-        // Basics: recompute from the (possibly re-pivoted / grown) tableau so equations hold.
-        for row in 0..self.basis.basic().len() {
-            let val = self.calculate_assignment(row);
-            self.variables[self.basis.basic()[row]].val = val;
-        }
+        // Basics: recompute from the (possibly re-pivoted / grown) tableau so equations hold
+        // (verified, `Basis::set_non_basic_values`).
+        self.basis.set_non_basic_values(vals);
         self.old_assignment = Some(previous_model);
     }
 
@@ -528,11 +474,11 @@ impl LRASolver {
     fn relax_bounds_above(&mut self, level: usize) {
         while let Some((var, bound, _)) = self.old_lower_bounds.pop_if(|(_, _, l)| *l > level) {
             let var_info_idx = self.var_to_idx.get(&var).unwrap();
-            self.variables[*var_info_idx].bounds.lower = bound;
+            self.basis.set_lower(*var_info_idx, bound);
         }
         while let Some((var, bound, _)) = self.old_upper_bounds.pop_if(|(_, _, l)| *l > level) {
             let var_info_idx = self.var_to_idx.get(&var).unwrap();
-            self.variables[*var_info_idx].bounds.upper = bound;
+            self.basis.set_upper(*var_info_idx, bound);
         }
     }
 
@@ -552,12 +498,10 @@ impl LRASolver {
 
     /// Restore the tableau structure (basis, non-basis, coefficients, and variable owners)
     /// from a saved snapshot. Used by try_unit_cube_test to undo pivots performed during
-    /// speculative solving.
-    fn restore_tableau(&mut self, saved: Snapshot, owners: &[Owner]) {
+    /// speculative solving. The assignment must be restored next ([`Self::backtrack`]): until
+    /// then the basis does not count it as satisfying the rows, and a conflict is an error.
+    fn restore_tableau(&mut self, saved: Snapshot) {
         self.basis.restore(saved);
-        for (i, owner) in owners.iter().enumerate() {
-            self.variables[i].owner = owner.clone();
-        }
     }
 
     /// If the solver is in a SAT state, Get the current assignment of variables to QDelta
@@ -566,7 +510,7 @@ impl LRASolver {
     pub fn get_qdelta_model(&self) -> Option<BTreeMap<Var, QDelta>> {
         if matches!(self.state, LRASolverState::Sat | LRASolverState::Unknown) {
             let mut assg = BTreeMap::new();
-            for v in self.variables.iter() {
+            for v in self.variables().iter() {
                 assg.insert(v.var, v.val.clone());
             }
             return Some(assg);
@@ -583,7 +527,7 @@ impl LRASolver {
             let mut model = BTreeMap::new();
             let d0 = self.calculate_d0();
             // instantiate δ <- δ_0 in all variable assignments
-            for v in self.variables.iter() {
+            for v in self.variables().iter() {
                 model.insert(v.var, v.val.instantiate(&d0));
             }
             return Some(model);
@@ -595,7 +539,7 @@ impl LRASolver {
     pub fn compute_assignment(&self) -> Assignment<Var> {
         let d0 = self.calculate_d0();
         let mut assignments = BTreeMap::new();
-        for v in self.variables.iter() {
+        for v in self.variables().iter() {
             let new_val = v.val.instantiate(&d0);
             assignments.insert(v.var, new_val);
         }
@@ -667,7 +611,7 @@ impl LRASolver {
     /// TODO: move compute_assignment out of the solver?
     fn calculate_d0(&self) -> Rational {
         let mut delta_ub: Vec<Rational> = Vec::new(); // set of positive upper bounds for δ_0
-        for v in self.variables.iter() {
+        for v in self.variables().iter() {
             // for each definite lower bound:
             if let Some(l) = v.bounds.lower.as_ref() {
                 if !(l.inf().is_zero())
@@ -741,13 +685,13 @@ impl LRASolver {
         direction: PivotDirection,
     ) -> SolverResult<SimplexStepResult> {
         let target_bound = match direction {
-            PivotDirection::Increase => self.variables[row_var_idx]
+            PivotDirection::Increase => self.variables()[row_var_idx]
                 .bounds
                 .lower
                 .as_ref()
                 .unwrap()
                 .clone(),
-            PivotDirection::Decrease => self.variables[row_var_idx]
+            PivotDirection::Decrease => self.variables()[row_var_idx]
                 .bounds
                 .upper
                 .as_ref()
@@ -756,7 +700,7 @@ impl LRASolver {
         };
 
         let non_basics: Vec<_> = self
-            .variables
+            .variables()
             .iter()
             .filter(|v| v.is_non_basic().is_some())
             .collect();
@@ -776,9 +720,9 @@ impl LRASolver {
                         0,
                         "lia::lra_solver: (greedy) pivot basic (row {}) {} and non-basic (col {}) {}, update non-basic val to {}",
                         row,
-                        self.variables[row_var_idx],
+                        self.variables()[row_var_idx],
                         col,
-                        self.variables[self.basis.non_basic()[col]],
+                        self.variables()[self.basis.non_basic()[col]],
                         target_bound
                     );
                     self.pivot_and_update(row, col, &target_bound)?;
@@ -820,9 +764,9 @@ impl LRASolver {
                     0,
                     "lia::lra_solver: (greedy/col_nnz) pivot basic (row {}) {} and non-basic (col {}) {}, update non-basic val to {}",
                     row,
-                    self.variables[row_var_idx],
+                    self.variables()[row_var_idx],
                     col,
-                    self.variables[self.basis.non_basic()[col]],
+                    self.variables()[self.basis.non_basic()[col]],
                     target_bound
                 );
                 self.pivot_and_update(row, col, &target_bound)?;
@@ -856,9 +800,9 @@ impl LRASolver {
                     0,
                     "lia::lra_solver: pivot basic (row {}) {} and non-basic (col {}) {}, update non-basic val to {}",
                     row,
-                    self.variables[row_var_idx],
+                    self.variables()[row_var_idx],
                     col,
-                    self.variables[self.basis.non_basic()[col]],
+                    self.variables()[self.basis.non_basic()[col]],
                     target_bound
                 );
                 self.pivot_and_update(row, col, &target_bound)?;
@@ -870,7 +814,7 @@ impl LRASolver {
 
         self.state = LRASolverState::Unsat;
         Ok(SimplexStepResult::Infeasible(
-            self.variables[row_var_idx].var,
+            self.variables()[row_var_idx].var,
         ))
     }
 
@@ -898,8 +842,8 @@ impl LRASolver {
         //   2. Switch to Bland's rule
         //
         // iterate over basic (row) variables in the fixed variable ordering
-        for var_idx in 0..self.variables.len() {
-            let row = match self.variables[var_idx].is_basic() {
+        for var_idx in 0..self.variables().len() {
+            let row = match self.variables()[var_idx].is_basic() {
                 Some(r) => r,
                 None => continue,
             };
@@ -908,12 +852,12 @@ impl LRASolver {
             // 1. v is already in bounds
             // 2. v.val is less than the lower bound
             // 3. v.val is greater than the upper bound
-            if self.variables[var_idx].in_bounds() {
+            if self.variables()[var_idx].in_bounds() {
                 continue;
-            } else if self.variables[var_idx].below_lower() {
+            } else if self.variables()[var_idx].below_lower() {
                 return self.find_pivot_and_update(row, var_idx, PivotDirection::Increase);
             } else {
-                // self.variables[var_idx].above_upper() is true
+                // self.variables()[var_idx].above_upper() is true
                 return self.find_pivot_and_update(row, var_idx, PivotDirection::Decrease);
             }
         }
@@ -997,8 +941,12 @@ impl LRASolver {
     /// - `var` above its upper bound: `L(x_j)` if `a_j > 0`, `U(x_j)` if `a_j < 0`.
     ///
     /// The conflict produced is guaranteed to be minimal by Farkas' Lemma.
+    ///
+    /// Verified ([`Basis::conflict`]): no rational valuation satisfying the slack definitions
+    /// satisfies every cited bound. The basis checks that each cited non-basic variable is at the
+    /// cited bound, and errors otherwise (never seen).
     fn compute_conflict(&self, var: Var) -> SolverResult<Conflict<BoundRef>> {
-        let var_info = &self.variables[*self.var_to_idx.get(&var).unwrap()];
+        let var_info = &self.variables()[*self.var_to_idx.get(&var).unwrap()];
         let row = match var_info.is_basic() {
             Some(r) => r,
             None => {
@@ -1007,27 +955,7 @@ impl LRASolver {
                 ));
             }
         };
-        let below_lower = var_info.below_lower();
-        if below_lower || var_info.above_upper() {
-            let mut conflicts = vec![if below_lower {
-                BoundRef::lower(var_info.var)
-            } else {
-                BoundRef::upper(var_info.var)
-            }];
-            for (col, a_i_j) in self.basis.tableau().row_entries(row) {
-                let non_basic_var = self.variables[self.basis.non_basic()[col]].var;
-                conflicts.push(if (a_i_j > &Rational::ZERO) == below_lower {
-                    BoundRef::upper(non_basic_var)
-                } else {
-                    BoundRef::lower(non_basic_var)
-                });
-            }
-            Ok(conflicts.into_iter().collect())
-        } else {
-            Err(SolverError(
-                "compute_conflict: expected basic variable that violates its bounds".to_string(),
-            ))
-        }
+        Ok(self.basis.conflict(row)?.into_iter().collect())
     }
 
     /// Attempt to round non-basic integer variables to the nearest integer value and check
@@ -1044,7 +972,7 @@ impl LRASolver {
             .iter()
             .enumerate()
             .flat_map(|(col, &var_idx)| {
-                let v = &self.variables[var_idx];
+                let v = &self.variables()[var_idx];
                 if v.var.typ != VarType::Int {
                     return None;
                 }
@@ -1070,8 +998,11 @@ impl LRASolver {
             return None; // nothing to round, let caller handle normally
         }
 
-        // Save snapshot of all variable assignments
-        let snapshot: Vec<QDelta> = self.variables.iter().map(|v| v.val.clone()).collect();
+        // Save the values of the rounded columns
+        let originals: Vec<QDelta> = rounds
+            .iter()
+            .map(|(col, _)| self.variables()[self.basis.non_basic()[*col]].val.clone())
+            .collect();
 
         // Apply rounding via update (preserves tableau equations)
         for (col, rounded) in &rounds {
@@ -1081,7 +1012,7 @@ impl LRASolver {
         // Check if all variables are still in bounds, and that every integer variable (including
         // basic ones recomputed from rational tableau coefficients) came out integral
         let d0 = self.calculate_d0();
-        let feasible = self.variables.iter().all(|v| {
+        let feasible = self.variables().iter().all(|v| {
             v.in_bounds() && (v.var.typ != VarType::Int || v.val.instantiate(&d0).is_int())
         });
 
@@ -1089,9 +1020,10 @@ impl LRASolver {
             let assg = self.compute_assignment();
             Some(assg)
         } else {
-            // Restore original assignments
-            for (i, val) in snapshot.into_iter().enumerate() {
-                self.variables[i].update_assignment(val);
+            // Restore the original assignment: move each rounded column back, in reverse order
+            // (exact arithmetic, so every value returns to what it was)
+            for ((col, _), val) in rounds.iter().zip(originals.iter()).rev() {
+                self.update(*col, val);
             }
             None
         }
@@ -1115,12 +1047,11 @@ impl LRASolver {
         // would leave a clamped value in a column it was never checked for, breaking the
         // row equations and the non-basic-in-bounds invariant.
         let saved = self.basis.snapshot();
-        let saved_owners: Vec<Owner> = self.variables.iter().map(|v| v.owner.clone()).collect();
 
         let mut trivially_infeasible = false;
         for row in 0..self.basis.basic().len() {
             let var_idx = self.basis.basic()[row];
-            let v = &self.variables[var_idx];
+            let v = &self.variables()[var_idx];
 
             let lower = v.bounds.lower.clone();
             let upper = v.bounds.upper.clone();
@@ -1155,7 +1086,7 @@ impl LRASolver {
 
         if trivially_infeasible {
             self.state = LRASolverState::Unknown;
-            self.restore_tableau(saved, &saved_owners);
+            self.restore_tableau(saved);
             self.backtrack(level);
             return Ok(None);
         }
@@ -1174,7 +1105,7 @@ impl LRASolver {
                 // an independently rounded value can silently break its row.
                 let mut rounded_assignments = BTreeMap::new();
                 for &idx in saved.non_basic().iter() {
-                    let v = &self.variables[idx];
+                    let v = &self.variables()[idx];
                     let val = v.val.instantiate(&d0);
                     let rounded = if v.var.typ == VarType::Int {
                         let floor = Rational::from(val.floor());
@@ -1193,33 +1124,33 @@ impl LRASolver {
                     let mut val = Rational::ZERO;
                     for (col, coeff) in saved.tableau().row_entries(row) {
                         let nb_idx = saved.non_basic()[col];
-                        val += coeff * &rounded_assignments[&self.variables[nb_idx].var];
+                        val += coeff * &rounded_assignments[&self.variables()[nb_idx].var];
                     }
-                    rounded_assignments.insert(self.variables[idx].var, val);
+                    rounded_assignments.insert(self.variables()[idx].var, val);
                 }
 
                 // Verify the rounded assignment satisfies all original bounds and integrality
-                for v in self.variables.iter() {
+                for v in self.variables().iter() {
                     let rounded_val = &rounded_assignments[&v.var];
                     let rounded_qdelta = QDelta::from(rounded_val.clone());
                     if !v.bounds.in_bounds(&rounded_qdelta)
                         || (v.var.typ == VarType::Int && !rounded_val.is_int())
                     {
                         self.state = LRASolverState::Unknown;
-                        self.restore_tableau(saved, &saved_owners);
+                        self.restore_tableau(saved);
                         self.backtrack(level);
                         return Ok(None);
                     }
                 }
 
                 self.state = LRASolverState::Sat;
-                self.restore_tableau(saved, &saved_owners);
+                self.restore_tableau(saved);
                 self.backtrack(level);
                 Ok(Some(Assignment::new(rounded_assignments)))
             }
             _ => {
                 self.state = LRASolverState::Unknown;
-                self.restore_tableau(saved, &saved_owners);
+                self.restore_tableau(saved);
                 self.backtrack(level);
                 Ok(None)
             }
@@ -1246,7 +1177,7 @@ impl LRASolver {
     pub fn get_bounds(&self, var: &Var) -> Option<Bounds<QDelta>> {
         self.var_to_idx
             .get(var)
-            .map(|i| self.variables[*i].bounds.clone())
+            .map(|i| self.variables()[*i].bounds.clone())
     }
 
     /// Return the [Var]iable associated with a given name
@@ -1260,11 +1191,7 @@ impl LRASolver {
     /// Calculate the assignment to a basic variable at `row` required in order to make its
     /// corresponding row equation true.
     fn calculate_assignment(&self, row: usize) -> QDelta {
-        let mut rhs = QDelta::ZERO;
-        for (col, coeff) in self.basis.tableau().row_entries(row) {
-            rhs += &self.variables[self.basis.non_basic()[col]].val * coeff;
-        }
-        rhs
+        self.basis.row_value(row)
     }
 
     /// Determine if the current basic variables assignments satisfy the tableau invariant
@@ -1274,7 +1201,7 @@ impl LRASolver {
             .basic()
             .iter()
             .enumerate()
-            .all(|(row, idx)| self.variables[*idx].val == self.calculate_assignment(row))
+            .all(|(row, idx)| self.variables()[*idx].val == self.calculate_assignment(row))
     }
 
     /// Determine if the current **non-basic** variable assignments satisfy their bounds
@@ -1283,7 +1210,7 @@ impl LRASolver {
         self.basis
             .non_basic()
             .iter()
-            .all(|idx| self.variables[*idx].in_bounds())
+            .all(|idx| self.variables()[*idx].in_bounds())
     }
 
     /// Determine if the current **basic** variable assignments satisfy their bounds
@@ -1292,7 +1219,7 @@ impl LRASolver {
         self.basis
             .basic()
             .iter()
-            .all(|idx| self.variables[*idx].in_bounds())
+            .all(|idx| self.variables()[*idx].in_bounds())
     }
 }
 
@@ -1356,19 +1283,12 @@ impl LRASolver {
         for (i, v) in basic_info.iter().enumerate() {
             var_to_idx.insert(v.var, ncols + i);
         }
-        let basic_vars: Vec<Var> = basic_info.iter().map(|v| v.var).collect();
-        let non_basic_vars: Vec<Var> = non_basic_info.iter().map(|v| v.var).collect();
-        let mut variables = Vec::with_capacity(nrows + ncols);
-        variables.extend(non_basic_info);
-        variables.extend(basic_info);
-
         // The tableau, with the non-basic variables in columns `0..ncols` and the basic ones in
         // rows (variable indices `ncols..ncols + nrows`); each row is the definition of its basic
         // variable.
-        let basis = Basis::from_eqs(tableau_kind, &basic_vars, &non_basic_vars, &equations)?;
+        let basis = Basis::from_eqs(tableau_kind, basic_info, non_basic_info, &equations)?;
 
         Ok(Self {
-            variables,
             basis,
             state: LRASolverState::Unknown,
             old_lower_bounds: vec![],
@@ -1567,11 +1487,11 @@ mod tests {
         assert_eq!(*solver.basis.tableau(), TableauImpl::Dense(expected_lltab));
 
         // Check post pivot_and_update variable assignments
-        assert_eq!(solver.variables[0].val, 2.into()); // x
-        assert_eq!(solver.variables[1].val, 0.into()); // y, satisfies it's bounds
-        assert_eq!(solver.variables[2].val, 2.into()); // s1, satisfies it's bounds
-        assert_eq!(solver.variables[3].val, 4.into()); // s2
-        assert_eq!(solver.variables[4].val, (-2).into()); // s3
+        assert_eq!(solver.variables()[0].val, 2.into()); // x
+        assert_eq!(solver.variables()[1].val, 0.into()); // y, satisfies it's bounds
+        assert_eq!(solver.variables()[2].val, 2.into()); // s1, satisfies it's bounds
+        assert_eq!(solver.variables()[3].val, 4.into()); // s2
+        assert_eq!(solver.variables()[4].val, (-2).into()); // s3
     }
 
     #[test]
@@ -1595,11 +1515,11 @@ mod tests {
         assert_eq!(*solver.basis.tableau(), TableauImpl::Dense(expected_lltab));
 
         // Check post pivot_and_update variable assignments
-        assert_eq!(solver.variables[0].val, 1.into()); // x, -inf <= 1 <= +inf
-        assert_eq!(solver.variables[1].val, 1.into()); // y, -inf <= 1 <= +inf
-        assert_eq!(solver.variables[2].val, 2.into()); // s1, 2 <= 2
-        assert_eq!(solver.variables[3].val, 1.into()); // s2, 0 <= 1
-        assert_eq!(solver.variables[4].val, 1.into()); // s3, 1 <= 1
+        assert_eq!(solver.variables()[0].val, 1.into()); // x, -inf <= 1 <= +inf
+        assert_eq!(solver.variables()[1].val, 1.into()); // y, -inf <= 1 <= +inf
+        assert_eq!(solver.variables()[2].val, 2.into()); // s1, 2 <= 2
+        assert_eq!(solver.variables()[3].val, 1.into()); // s2, 0 <= 1
+        assert_eq!(solver.variables()[4].val, 1.into()); // s3, 1 <= 1
     }
 
     #[test]
@@ -1623,11 +1543,11 @@ mod tests {
         assert_eq!(*solver.basis.tableau(), TableauImpl::Dense(expected_lltab));
 
         // Check post pivot_and_update variable assignments
-        assert_eq!(solver.variables[0].val, 2.into()); // x
-        assert_eq!(solver.variables[1].val, 0.into()); // y, satisfies it's bounds
-        assert_eq!(solver.variables[2].val, 2.into()); // s1, satisfies it's bounds
-        assert_eq!(solver.variables[3].val, 4.into()); // s2
-        assert_eq!(solver.variables[4].val, (-2).into()); // s3
+        assert_eq!(solver.variables()[0].val, 2.into()); // x
+        assert_eq!(solver.variables()[1].val, 0.into()); // y, satisfies it's bounds
+        assert_eq!(solver.variables()[2].val, 2.into()); // s1, satisfies it's bounds
+        assert_eq!(solver.variables()[3].val, 4.into()); // s2
+        assert_eq!(solver.variables()[4].val, (-2).into()); // s3
 
         // now do two more steps to reach feasibility
         let result2 = solver.step_simplex().expect("Failed to step simplex 2");
@@ -2324,18 +2244,18 @@ mod tests {
 
         // Slack is basic and owns the new row.
         let idx = *solver.var_to_idx.get(&slack).unwrap();
-        let new_row = solver.variables[idx]
+        let new_row = solver.variables()[idx]
             .is_basic()
             .expect("slack should be basic");
         assert_eq!(new_row, nrows_before);
 
         // β(slack) == β(x) + β(y).
-        let x_val = solver.variables[solver.basis.non_basic()[0]].val.clone();
-        let y_val = solver.variables[solver.basis.non_basic()[1]].val.clone();
-        assert_eq!(solver.variables[idx].val, &x_val + &y_val);
+        let x_val = solver.variables()[solver.basis.non_basic()[0]].val.clone();
+        let y_val = solver.variables()[solver.basis.non_basic()[1]].val.clone();
+        assert_eq!(solver.variables()[idx].val, &x_val + &y_val);
 
         // Slack is unbounded and the check-invariant holds immediately after add.
-        assert!(solver.variables[idx].is_totally_unbounded());
+        assert!(solver.variables()[idx].is_totally_unbounded());
         assert!(solver.is_valid());
     }
 
@@ -2367,13 +2287,15 @@ mod tests {
 
         // Ensure x (Var::real(4)) is basic: if not already, pivot s1(row 0) with x(col of x).
         let x_idx = *solver.var_to_idx.get(&Var::real(4)).unwrap();
-        if let Some(col) = solver.variables[x_idx].is_non_basic() {
+        if let Some(col) = solver.variables()[x_idx].is_non_basic() {
             // pivot the first basic row against x's column (coeff is nonzero in row 0)
-            let val = solver.variables[solver.basis.non_basic()[col]].val.clone();
+            let val = solver.variables()[solver.basis.non_basic()[col]]
+                .val
+                .clone();
             solver.pivot_and_update(0, col, &val).unwrap();
         }
         assert!(
-            solver.variables[x_idx].is_basic().is_some(),
+            solver.variables()[x_idx].is_basic().is_some(),
             "x should be basic for this test"
         );
 
@@ -2384,9 +2306,9 @@ mod tests {
         solver.add_relation(rel, slack).unwrap();
 
         // The written row must equal x's row (since s_new = x = <x's row over non-basics>).
-        let x_row = solver.variables[x_idx].is_basic().unwrap();
+        let x_row = solver.variables()[x_idx].is_basic().unwrap();
         let slack_idx = *solver.var_to_idx.get(&slack).unwrap();
-        let slack_row = solver.variables[slack_idx].is_basic().unwrap();
+        let slack_row = solver.variables()[slack_idx].is_basic().unwrap();
         for c in 0..solver.basis.non_basic().len() {
             assert_eq!(
                 solver.basis.tableau().get(slack_row, c).unwrap(),
@@ -2395,7 +2317,10 @@ mod tests {
             );
         }
         // β(slack) == β(x).
-        assert_eq!(solver.variables[slack_idx].val, solver.variables[x_idx].val);
+        assert_eq!(
+            solver.variables()[slack_idx].val,
+            solver.variables()[x_idx].val
+        );
         assert!(solver.is_valid());
     }
 
@@ -2418,10 +2343,10 @@ mod tests {
         assert_eq!(solver.basis.tableau().ncols(), ncols_before + 1);
         let z_idx = *solver.var_to_idx.get(&z).unwrap();
         assert!(
-            solver.variables[z_idx].is_non_basic().is_some(),
+            solver.variables()[z_idx].is_non_basic().is_some(),
             "z should be a new non-basic variable"
         );
-        assert!(solver.variables[z_idx].is_totally_unbounded());
+        assert!(solver.variables()[z_idx].is_totally_unbounded());
         assert!(solver.is_valid());
     }
 
@@ -2443,11 +2368,11 @@ mod tests {
 
         // The new row is all zero and β(slack) == 0.
         let slack_idx = *solver.var_to_idx.get(&slack).unwrap();
-        let slack_row = solver.variables[slack_idx].is_basic().unwrap();
+        let slack_row = solver.variables()[slack_idx].is_basic().unwrap();
         for c in 0..solver.basis.non_basic().len() {
             assert!(solver.basis.tableau().get(slack_row, c).unwrap().is_zero());
         }
-        assert_eq!(solver.variables[slack_idx].val, QDelta::ZERO);
+        assert_eq!(solver.variables()[slack_idx].val, QDelta::ZERO);
         assert!(solver.is_valid());
 
         // Asserting slack >= 1 makes the (stuck-at-0) slack infeasible with no valid pivot.
@@ -2506,7 +2431,7 @@ mod tests {
         solver.add_relation(rel, slack).unwrap();
         assert!(solver.is_valid());
         let slack_idx = *solver.var_to_idx.get(&slack).unwrap();
-        assert!(solver.variables[slack_idx].is_basic().is_some());
+        assert!(solver.variables()[slack_idx].is_basic().is_some());
 
         let level = solver.set_backtrack();
 
@@ -2518,18 +2443,18 @@ mod tests {
             SolverDecision::FEASIBLE(_)
         ));
         assert!(
-            solver.variables[slack_idx].is_non_basic().is_some(),
+            solver.variables()[slack_idx].is_non_basic().is_some(),
             "slack should have drifted to non-basic via the feasibility pivot"
         );
 
         // Backtrack: the slack's lower bound (previously None) is restored, i.e. relaxed to -inf.
         solver.backtrack(level);
         assert!(
-            solver.variables[slack_idx].is_totally_unbounded(),
+            solver.variables()[slack_idx].is_totally_unbounded(),
             "backtrack must relax the popped slack to (-inf, +inf)"
         );
         // Pivots are NOT undone — the slack is still non-basic.
-        assert!(solver.variables[slack_idx].is_non_basic().is_some());
+        assert!(solver.variables()[slack_idx].is_non_basic().is_some());
         // ...yet the check-invariant holds, with zero linear algebra on the backtrack path.
         assert!(solver.is_valid());
     }
@@ -2557,7 +2482,7 @@ mod tests {
 
         solver.backtrack_bounds(level);
         assert!(
-            solver.variables[slack_idx].is_totally_unbounded(),
+            solver.variables()[slack_idx].is_totally_unbounded(),
             "the popped slack bound must be relaxed"
         );
         assert_eq!(
@@ -2635,7 +2560,7 @@ mod tests {
         solver.add_relation(rel, slack).unwrap();
         let slack_idx = *solver.var_to_idx.get(&slack).unwrap();
         assert!(
-            solver.variables[slack_idx].is_basic().is_some(),
+            solver.variables()[slack_idx].is_basic().is_some(),
             "a freshly added slack owns its own row"
         );
         // β(slack) = β(x) + β(y) = 0, so the lower bound is violated (None = "unknown, must
@@ -2648,7 +2573,7 @@ mod tests {
 
         // Snapshot while the slack is still basic and out of bounds (β = β(x)+β(y) = 0 ≠ 5).
         assert!(
-            !solver.variables[slack_idx].in_bounds(),
+            !solver.variables()[slack_idx].in_bounds(),
             "slack should be basic-and-violated at snapshot time"
         );
         let level = solver.set_backtrack();
@@ -2659,7 +2584,7 @@ mod tests {
             SolverDecision::FEASIBLE(_)
         ));
         assert!(
-            solver.variables[slack_idx].is_non_basic().is_some(),
+            solver.variables()[slack_idx].is_non_basic().is_some(),
             "the feasibility pivot should have moved the slack to non-basic"
         );
 
@@ -2723,7 +2648,7 @@ mod tests {
 
         // Backtracking relaxes the s_new bound; the system is feasible again.
         solver.backtrack(level);
-        assert!(solver.variables[*solver.var_to_idx.get(&slack).unwrap()].is_totally_unbounded());
+        assert!(solver.variables()[*solver.var_to_idx.get(&slack).unwrap()].is_totally_unbounded());
         assert!(matches!(
             solver.solve().unwrap().decision,
             SolverDecision::FEASIBLE(_)

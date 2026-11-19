@@ -324,6 +324,51 @@ impl Matrix {
         self.cols.len()
     }
 
+    /// The entries of `row`: column -> coefficient. Every key is a column, and a column that is
+    /// not a key has a zero entry.
+    pub fn row_line(&self, row: usize) -> (l: &Line)
+        requires
+            self.wf(),
+            row < self.nr(),
+        ensures
+            forall|j: usize| #[trigger] l@.contains_key(j) ==> (j as int) < self.nc() && self.at(row as int, j as int) == rbv(l@[j]),
+            forall|j: int| 0 <= j < self.nc() && !l@.contains_key(j as usize) ==> self.at(row as int, j) == 0real,
+    {
+        proof {
+            assert forall|j: usize| #[trigger] self.rows@[row as int]@.contains_key(j) implies (j as int) < self.nc() && self.at(row as int, j as int)
+                == rbv(self.rows@[row as int]@[j]) by {
+                assert(self.rk(row as int, j as int));
+            }
+        }
+        &self.rows[row]
+    }
+
+    /// The entries of `col`: row -> coefficient. Every key is a row, and a row that is not a key
+    /// has a zero entry.
+    pub fn col_line(&self, col: usize) -> (l: &Line)
+        requires
+            self.wf(),
+            col < self.nc(),
+        ensures
+            forall|i: usize| #[trigger] l@.contains_key(i) ==> (i as int) < self.nr() && self.at(i as int, col as int) == rbv(l@[i]),
+            forall|i: int| 0 <= i < self.nr() && !l@.contains_key(i as usize) ==> self.at(i, col as int) == 0real,
+    {
+        proof {
+            assert forall|i: usize| #[trigger] self.cols@[col as int]@.contains_key(i) implies (i as int) < self.nr() && self.at(i as int, col as int)
+                == rbv(self.cols@[col as int]@[i]) by {
+                assert(self.ck(col as int, i as int));
+                assert(self.rk(i as int, col as int));
+                lemma_rv_req(rbig_view(self.cval(col as int, i as int)), rbig_view(self.rval(i as int, col as int)));
+            }
+            assert forall|i: int| 0 <= i < self.nr() && !self.cols@[col as int]@.contains_key(i as usize) implies self.at(i, col as int) == 0real by {
+                if self.rk(i, col as int) {
+                    assert(self.ck(col as int, i));
+                }
+            }
+        }
+        &self.cols[col]
+    }
+
     /// Get the value of an element in the matrix.
     ///
     /// Returns `Some(&zero)` if the element coordinates are in-bounds but no
