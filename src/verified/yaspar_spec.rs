@@ -9,7 +9,7 @@
 //!
 //! Design:
 //! * Hash-consed handles (`Term`, `Sort`, `Str`), the `Context`, `Substitution`, attributes,
-//!   match arms, and dashu numbers are **opaque** to Verus.
+//!   and match arms are **opaque** to Verus (dashu numbers too, in `dashu_spec`).
 //! * The raw AST data types (`ATerm`, `Constant`, `Identifier`, `Index`,
 //!   `QualifiedIdentifier`, `Local`, `VarBinding`, and the raw sort) are **transparent**, so
 //!   verified code can `match` on them. Transparent specs add no trust: Verus checks them
@@ -23,8 +23,13 @@
 //! The wrappers are `#[inline(always)]` one-liners around the yaspar call, so they have no
 //! run-time cost.
 
+// `UBig` and its value `ubig_val` (T-D1) live in the dashu trust layer.
+#[cfg(verus_only)]
+use crate::verified::dashu_spec::ubig_val;
+#[cfg(verus_only)]
+use crate::verified::view::qid_arith;
 use dashu::integer::UBig;
-use sundance_spec::syntax::Sig;
+use sundance_spec::syntax::{ArithOp, Sig};
 use vstd::prelude::*;
 use yaspar_ir::ast::Sort as YSort;
 use yaspar_ir::ast::alg;
@@ -57,10 +62,6 @@ pub struct ExRTerm(RTerm);
 #[verifier::external_type_specification]
 #[verifier::external_body]
 pub struct ExRSort(RSort);
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExUBig(UBig);
 
 #[verifier::external_type_specification]
 #[verifier::external_body]
@@ -151,9 +152,6 @@ pub enum ConstView {
 /// TRUSTED (T-Y1): `Constant::Numeral(n)` is `Numeral(ubig_val(n))`, `Constant::Bool(b)` is
 /// `Bool(b)`, and every other constant is `Other`.
 pub uninterp spec fn const_view(c: alg::Constant<Str>) -> ConstView;
-
-/// TRUSTED (T-D1): the value of a dashu natural number.
-pub uninterp spec fn ubig_val(n: UBig) -> nat;
 
 /// TRUSTED (T-Y4): the hash-consing uid of a term handle.
 pub uninterp spec fn uid_of(t: Term) -> u64;
@@ -557,6 +555,50 @@ pub fn const_bool(c: &alg::Constant<Str>) -> (r: Option<bool>)
         Some(*b)
     } else {
         None
+    }
+}
+
+/// TRUSTED (T-Y1): reading a constant: `Constant::Numeral(n)` is `Some(n)`.
+#[verifier::external_body]
+#[inline(always)]
+pub fn const_numeral(c: &alg::Constant<Str>) -> (r: Option<&UBig>)
+    ensures
+        match r {
+            Some(n) => const_view(*c) == ConstView::Numeral(ubig_val(*n)),
+            None => !(const_view(*c) is Numeral),
+        },
+{
+    if let alg::Constant::Numeral(n) = c {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+/// TRUSTED (T-Y1): the interpreted `Int` operator an identifier names, if any: an unindexed
+/// `+`, `-`, `*`, `div`, `mod`, `abs`, `<=`, `<`, `>=` or `>` (`qid_arith`, the operators that
+/// `view` recognises by name).
+#[verifier::external_body]
+#[inline(always)]
+pub fn qid_arith_op(f: &QualifiedIdentifier) -> (r: Option<ArithOp>)
+    ensures
+        r == qid_arith(*f),
+{
+    if !f.0.indices.is_empty() {
+        return None;
+    }
+    match f.0.symbol.as_str() {
+        "+" => Some(ArithOp::Add),
+        "-" => Some(ArithOp::Sub),
+        "*" => Some(ArithOp::Mul),
+        "div" => Some(ArithOp::Div),
+        "mod" => Some(ArithOp::Mod),
+        "abs" => Some(ArithOp::Abs),
+        "<=" => Some(ArithOp::Le),
+        "<" => Some(ArithOp::Lt),
+        ">=" => Some(ArithOp::Ge),
+        ">" => Some(ArithOp::Gt),
+        _ => None,
     }
 }
 

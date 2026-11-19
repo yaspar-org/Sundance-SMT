@@ -14,6 +14,8 @@
 //! a + b δ = c + d δ <==> (a = c) and (b = d)
 //! a + b δ <= c + d δ <==> (a < c) or (a == c and b <= d)
 //!
+//! The operations are verified (`crate::verified::qdelta`, against the `Q_δ` semantics of
+//! `sundance_spec::qdelta`); the trait impls here call them.
 
 use dashu::{Integer, Rational};
 use std::cmp;
@@ -26,10 +28,15 @@ use crate::arithmetic::lia::bounds::Bounds;
 
 /// Q_δ is the set of elements `rat + inf δ` where rat, inf are rational and δ is
 /// a symbolic parameter
+///
+/// Every pair is a valid value, so the fields carry no invariant; they are visible to the
+/// verified operations in `crate::verified::qdelta` (Verus needs them as visible as the type).
 #[derive(fmt::Debug, Clone)]
 pub struct QDelta {
-    rat: Rational,
-    inf: Rational,
+    /// The rational part.
+    pub rat: Rational,
+    /// The coefficient of δ.
+    pub inf: Rational,
 }
 
 impl QDelta {
@@ -53,69 +60,7 @@ impl QDelta {
 
     /// Build a new Q_δ with given rational and infinitesimal parts
     pub fn new(rat: impl Into<Rational>, inf: impl Into<Rational>) -> Self {
-        Self {
-            rat: rat.into(),
-            inf: inf.into(),
-        }
-    }
-
-    /// Get the rational part of `self`
-    pub fn rat(&self) -> &Rational {
-        &self.rat
-    }
-
-    /// Get the infinitesimal part of `self`
-    pub fn inf(&self) -> &Rational {
-        &self.inf
-    }
-
-    /// Instantiate at a concrete value of delta
-    pub fn instantiate(&self, delta: &Rational) -> Rational {
-        if self.inf.is_zero() {
-            self.rat.clone()
-        } else {
-            self.rat.clone() + self.inf.clone() * delta
-        }
-    }
-
-    /// Value has zero infinitesimal part and rational part zero
-    pub fn is_int(&self) -> bool {
-        self.rat.is_int() && self.inf.is_zero()
-    }
-
-    /// Return the integer floor of self
-    ///
-    /// floor(a + b δ) = { floor(a) if a not in Z, a if a in Z and b >= 0, a-1 if a in Z and b < 0 }
-    ///
-    /// This is equivalent to floor(a + b δ) := the largest integer less or equal to a + b δ.
-    ///
-    /// Examples:
-    ///
-    /// ```rust
-    /// use dashu::{rbig, ibig};
-    /// use sundance_smt::arithmetic::lia::qdelta::*;
-    ///
-    /// let x = QDelta::new(1,1);
-    /// let y = QDelta::new(1,-1);
-    /// let z = QDelta::new(rbig!(1/3),1);
-    /// let w = QDelta::new(rbig!(10/3),-1);
-    ///
-    /// assert_eq!(x.floor(), ibig!(1));  // 1 == self.rat
-    /// assert_eq!(y.floor(), ibig!(0));  // 0 == self.rat - 1
-    /// assert_eq!(z.floor(), ibig!(0));  // 0 == floor(1/3)
-    /// assert_eq!(w.floor(), ibig!(3));  // 3 == floor(10/3)
-    /// ```
-    ///
-    pub fn floor(&self) -> Integer {
-        if self.rat.is_int() {
-            if self.inf >= Rational::ZERO {
-                self.rat.numerator().clone()
-            } else {
-                self.rat.numerator() - Integer::ONE
-            }
-        } else {
-            self.rat.floor()
-        }
+        Self::from_parts(rat.into(), inf.into())
     }
 }
 
@@ -125,7 +70,7 @@ impl Zero for QDelta {
     }
 
     fn is_zero(&self) -> bool {
-        self.rat.is_zero() && self.inf.is_zero()
+        self.is_zero_value()
     }
 }
 
@@ -137,7 +82,7 @@ impl Default for QDelta {
 
 impl PartialEq for QDelta {
     fn eq(&self, other: &QDelta) -> bool {
-        self.rat == other.rat && self.inf == other.inf
+        self.same_value(other)
     }
 }
 
@@ -147,22 +92,8 @@ impl Eq for QDelta {}
 ///
 /// a + b δ <= c + d δ <==> (a < c) or (a == c and b <= d)
 ///
-/// This defines a partial order on Q_δ
-///
-/// This relation is:
-/// * reflexive: forall a,b: (a < a) or (a == a and b <= b). The rhs is always true.
-/// * anti-symmetric, for example:
-///
-///   (a + b δ) <= (c + d δ) and (c + d δ) <= (a + b δ)
-///   ((a < c) or (a == c and b <= d)) and ((c < a) or (c == a and d <= b))
-///   one disjunct in each conjunct must be true
-///   cases:
-///   - a < c, c > a: absurd
-///   - a < c, c == a and d <= b: absurd
-///   - (a == c and b <= d), c < a: absurd
-///   - (a = c and b <= d), (c = a and d <= b): deduce a = c and b = d
-///
-/// * transitive: proof left to the reader
+/// This defines a total order on Q_δ (`sundance_spec::qdelta::lemma_qle_total`,
+/// `lemma_qle_trans`).
 ///
 /// Note, Equality is derived: `a + b δ = c + d δ <==> (a = c) and (b = d)`
 impl Ord for QDelta {
@@ -178,7 +109,7 @@ impl Ord for QDelta {
     /// assert!(!(y <= x));
     /// ```
     fn cmp(&self, other: &Self) -> cmp::Ordering {
-        self.rat.cmp(&other.rat).then(self.inf.cmp(&other.inf))
+        self.compare(other)
     }
 }
 
@@ -196,28 +127,19 @@ impl fmt::Display for QDelta {
 
 impl From<Rational> for QDelta {
     fn from(value: Rational) -> Self {
-        QDelta {
-            rat: value,
-            inf: Rational::ZERO,
-        }
+        QDelta::of_rat(value)
     }
 }
 
 impl From<Integer> for QDelta {
     fn from(value: Integer) -> Self {
-        QDelta {
-            rat: value.into(),
-            inf: Rational::ZERO,
-        }
+        QDelta::of_ibig(value)
     }
 }
 
 impl From<i32> for QDelta {
     fn from(value: i32) -> Self {
-        QDelta {
-            rat: value.into(),
-            inf: Rational::ZERO,
-        }
+        QDelta::of_i32(value)
     }
 }
 
@@ -225,10 +147,7 @@ impl ops::Add for &QDelta {
     type Output = QDelta;
 
     fn add(self, rhs: Self) -> Self::Output {
-        QDelta {
-            rat: self.rat.clone() + rhs.rat.clone(),
-            inf: self.inf.clone() + rhs.inf.clone(),
-        }
+        self.sum(rhs)
     }
 }
 
@@ -236,10 +155,7 @@ impl ops::Add for QDelta {
     type Output = QDelta;
 
     fn add(self, rhs: Self) -> Self::Output {
-        QDelta {
-            rat: self.rat + rhs.rat,
-            inf: self.inf + rhs.inf,
-        }
+        self.sum_owned(rhs)
     }
 }
 
@@ -247,10 +163,7 @@ impl ops::Sub for &QDelta {
     type Output = QDelta;
 
     fn sub(self, rhs: Self) -> Self::Output {
-        QDelta {
-            rat: self.rat.clone() - rhs.rat.clone(),
-            inf: self.inf.clone() - rhs.inf.clone(),
-        }
+        self.difference(rhs)
     }
 }
 
@@ -258,38 +171,31 @@ impl ops::Sub for QDelta {
     type Output = QDelta;
 
     fn sub(self, rhs: Self) -> Self::Output {
-        QDelta {
-            rat: self.rat - rhs.rat,
-            inf: self.inf - rhs.inf,
-        }
+        self.difference_owned(rhs)
     }
 }
 
 impl ops::AddAssign<&QDelta> for QDelta {
     fn add_assign(&mut self, rhs: &QDelta) {
-        self.rat += &rhs.rat;
-        self.inf += &rhs.inf;
+        self.add_in_place(rhs);
     }
 }
 
 impl ops::AddAssign for QDelta {
     fn add_assign(&mut self, rhs: QDelta) {
-        self.rat += rhs.rat;
-        self.inf += rhs.inf;
+        self.add_in_place_owned(rhs);
     }
 }
 
 impl ops::SubAssign<&QDelta> for QDelta {
     fn sub_assign(&mut self, rhs: &QDelta) {
-        self.rat -= &rhs.rat;
-        self.inf -= &rhs.inf;
+        self.sub_in_place(rhs);
     }
 }
 
 impl ops::SubAssign for QDelta {
     fn sub_assign(&mut self, rhs: QDelta) {
-        self.rat -= rhs.rat;
-        self.inf -= rhs.inf;
+        self.sub_in_place_owned(rhs);
     }
 }
 
@@ -306,10 +212,7 @@ impl ops::Mul<&Rational> for QDelta {
     type Output = Self;
 
     fn mul(self, rhs: &Rational) -> Self::Output {
-        QDelta {
-            rat: self.rat * rhs,
-            inf: self.inf * rhs,
-        }
+        self.scaled_owned(rhs)
     }
 }
 
@@ -317,10 +220,7 @@ impl ops::Mul<&Rational> for &QDelta {
     type Output = QDelta;
 
     fn mul(self, rhs: &Rational) -> Self::Output {
-        QDelta {
-            rat: self.rat.clone() * rhs,
-            inf: self.inf.clone() * rhs,
-        }
+        self.scaled(rhs)
     }
 }
 

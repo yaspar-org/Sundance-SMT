@@ -22,7 +22,9 @@
     clippy::manual_unwrap_or_default,
     clippy::match_like_matches_macro,
     clippy::new_without_default,
-    clippy::ptr_arg
+    clippy::ptr_arg,
+    clippy::single_match,
+    clippy::vec_init_then_push
 )]
 
 // The semantic view is spec-only (erased by `cargo build`), so it is compiled only under Verus.
@@ -62,6 +64,9 @@ pub(crate) mod euf;
 pub(crate) mod explain;
 #[allow(dead_code)]
 pub(crate) mod proof_forest;
+// The verified translation from terms to the arithmetic solver's linear constraints.
+#[allow(dead_code, non_snake_case)]
+pub mod translation;
 // The verified `make_eq` and literal -> term lookup.
 pub mod term_lits;
 // The verified glue to CaDiCaL: the clause choke points, the global ghost invariant and the
@@ -74,6 +79,21 @@ pub mod clause_queue;
 mod collections_check;
 #[allow(dead_code)]
 pub mod collections_spec;
+// The dashu trust layer (big integers and rationals), and the verified `Q_δ` numbers of the
+// simplex.
+#[allow(dead_code)]
+pub mod dashu_spec;
+#[allow(dead_code)]
+pub mod qdelta;
+// The verified normalization and tightening of the simplex front end's linear relations.
+#[allow(dead_code)]
+pub mod linear_rel;
+// The verified sparse matrix of the simplex tableau.
+#[allow(dead_code)]
+pub mod sparse;
+// The verified basis of the simplex: the tableau rows are identities implied by the definitions.
+#[allow(dead_code)]
+pub mod basis;
 // The yaspar-ir trust layer.
 #[allow(dead_code)]
 pub mod yaspar_spec;

@@ -163,8 +163,9 @@ pub struct LiraIncrementalState {
     opaque_divs: DeterministicHashMap<(VarId, VarId), Var>,
     /// See `opaque_divs`.
     opaque_mods: DeterministicHashMap<(VarId, VarId), Var>,
-    /// Normalized multi-variable linear form `Σ aᵢ xᵢ` → its slack var.
-    slacks: DeterministicHashMap<Vec<(Var, Rational)>, Var>,
+    /// Normalized multi-variable linear form `Σ aᵢ xᵢ` → the index of its slack's definition in
+    /// the basis (`Basis::def_matches`).
+    slacks: DeterministicHashMap<Vec<(Var, Rational)>, usize>,
     /// The literal that set a var's current lower bound. Vars bounded only permanently (or not
     /// at all) have no entry.
     lower_lits: DeterministicHashMap<Var, i32>,
@@ -381,9 +382,12 @@ impl LiraIncrementalState {
     /// The var to bound for a normalized linear form: the variable itself for `1·x`, otherwise
     /// the form's cached slack (adding its row on first use).
     fn bounded_var(&mut self, terms: &[Mon<Rational>]) -> SolverResult<Var> {
-        if let [mon] = terms {
-            // Normalized coefficients are coprime with a positive leading term.
-            debug_assert_eq!(*mon.coeff_ref(), Rational::ONE);
+        // Normalized coefficients are coprime with a positive leading term, so a single term has
+        // coefficient 1. Any other single term gets a slack like a longer form: bounding `x`
+        // itself would be wrong.
+        if let [mon] = terms
+            && *mon.coeff_ref() == Rational::ONE
+        {
             self.solver.lra_solver_mut().ensure_var(mon.var())?;
             return Ok(mon.var());
         }
@@ -391,14 +395,18 @@ impl LiraIncrementalState {
             .iter()
             .map(|m| (m.var(), m.coeff_ref().clone()))
             .collect();
-        if let Some(slack) = self.slacks.get(&key) {
-            return Ok(*slack);
+        // A cached slack is reused only if its definition is this form (verified check,
+        // `Basis::def_matches`).
+        if let Some(&k) = self.slacks.get(&key)
+            && let Some(slack) = self.solver.lra_solver().basis().def_matches(k, terms)
+        {
+            return Ok(slack);
         }
         let slack = self.fresh_var();
-        self.solver
-            .lra_solver_mut()
-            .add_relation(Rel::mk_eq(terms.to_vec(), Rational::ZERO), slack)?;
-        self.slacks.insert(key, slack);
+        let lra = self.solver.lra_solver_mut();
+        let k = lra.basis().num_forms();
+        lra.add_relation(Rel::mk_eq(terms.to_vec(), Rational::ZERO), slack)?;
+        self.slacks.insert(key, k);
         Ok(slack)
     }
 

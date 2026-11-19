@@ -228,7 +228,7 @@ spec fn app_head(a: ATerm) -> QualifiedIdentifier {
 }
 
 /// The view of an application of the unindexed interpreted symbol `f`.
-proof fn lemma_view_arith_app(sig: Sig, r: Term, f: QualifiedIdentifier, args: Seq<Term>, op: ArithOp)
+pub proof fn lemma_view_arith_app(sig: Sig, r: Term, f: QualifiedIdentifier, args: Seq<Term>, op: ArithOp)
     requires
         repr_of(r) matches ATerm::App(g, v, _) && g == f && v@ == args,
         qid_arith(f) == Some(op),

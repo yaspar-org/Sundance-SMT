@@ -3,9 +3,9 @@
 
 //! Utility functions
 use dashu::Integer;
-use dashu::base::Gcd;
 
-/// Compute the least common multiple of two integers.
+/// Compute the least common multiple of two positive integers (verified:
+/// `src/verified/linear_rel.rs`).
 pub fn lcm(x: &Integer, y: &Integer) -> Integer {
-    x * y / x.gcd(y)
+    crate::verified::linear_rel::lcm(x, y)
 }

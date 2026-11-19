@@ -156,7 +156,8 @@ pub fn cdcl_decision_procedure(
     solver_state
         .egraph
         .incremental_arithmetic(incremental_backend.is_some());
-    let arith_translator = incremental_backend.map(ArithTranslator::new);
+    let arith_translator =
+        incremental_backend.map(|backend| ArithTranslator::with_backend(backend, solver_state));
 
     let mut propagator = CustomExternalPropagator {
         decision_level: 0,

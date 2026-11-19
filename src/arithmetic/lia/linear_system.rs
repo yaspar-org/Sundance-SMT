@@ -8,8 +8,7 @@
 //! relations) are the main types. From a [LinearSystem], one can create a a simplex solver and
 //! determine satisfiability over the rationals, integers, or a mixture.
 
-use dashu::base::{Abs, Gcd};
-use dashu::{Integer, Rational};
+use dashu::Rational;
 // Note: num_traits feature in dashu must be enabled for the Integer/Rational impl of Zero to be
 // in scope.
 use num_traits::Zero;
@@ -24,9 +23,11 @@ use crate::arithmetic::lia::config::SolverConfig;
 use crate::arithmetic::lia::context::ConvContext;
 use crate::arithmetic::lia::lra_solver::LRASolver;
 use crate::arithmetic::lia::qdelta::QDelta;
-use crate::arithmetic::lia::utils;
-use crate::arithmetic::lia::variables::{Owner, Var, VarInfo, VarType};
+use crate::arithmetic::lia::variables::{Owner, Var, VarInfo};
 use crate::debug_println;
+/// Verified (`src/verified/linear_rel.rs`), as are [`Rel::normalize`], [`Rel::tighten_integral`]
+/// and `Rel::to_qdelta_bounds`.
+pub use crate::verified::linear_rel::combine_terms_helper;
 
 /// Generic frontend error
 #[derive(Debug)]
@@ -43,9 +44,14 @@ impl error::Error for LinearSystemError {}
 
 /// Represent a linear monomial term: a * x, a is rational, x is a variable
 #[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// The fields are public so that the verified code (`src/verified/linear_rel.rs`) can see them;
+/// any variable and coefficient make a valid monomial.
 pub struct Mon<T> {
-    var: Var,
-    coeff: T,
+    /// The variable `x`
+    pub var: Var,
+    /// The coefficient `a`
+    pub coeff: T,
 }
 
 /// Ordering for MonTerm ignores the coefficient
@@ -236,17 +242,6 @@ pub enum Constraint {
 }
 
 impl Constraint {
-    /// Reverse the constraint type as you would when multiplying the relation by -1.
-    pub fn reverse(&self) -> Self {
-        match self {
-            Constraint::Eq => Constraint::Eq,
-            Constraint::Le => Constraint::Ge,
-            Constraint::Lt => Constraint::Gt,
-            Constraint::Ge => Constraint::Le,
-            Constraint::Gt => Constraint::Lt,
-        }
-    }
-
     /// Negate the constraint type; corresponds to negating a relation
     pub fn negate(&self) -> Option<Self> {
         match self {
@@ -283,10 +278,16 @@ impl Constraint {
 /// coefficient zero. Note that these relations may be trivially true or false if all coefficients
 /// are zero.
 #[derive(Debug, Clone)]
+///
+/// The fields are public so that the verified code (`src/verified/linear_rel.rs`) can see them;
+/// any kind, terms and constant make a valid relation.
 pub struct Rel<T> {
-    constraint_type: Constraint,
-    terms: Vec<Mon<T>>,
-    constant: T,
+    /// The relation `⋈` between the terms and the constant
+    pub constraint_type: Constraint,
+    /// The homogeneous terms `Σ aᵢxᵢ`
+    pub terms: Vec<Mon<T>>,
+    /// The constant `b`
+    pub constant: T,
 }
 
 /// Important: equality on `Rel` is structural, not mathematical.
@@ -441,164 +442,7 @@ impl<T> Rel<T> {
     }
 }
 
-/// Combine and sort terms by variable
-///
-/// pre-condition: none
-/// post-condition: terms are sorted by variable and have non-zero coefficients
-pub fn combine_terms_helper(terms: &[Mon<Rational>]) -> Vec<Mon<Rational>> {
-    let mut map = HashMap::new();
-    for term in terms.iter() {
-        map.entry(term.var)
-            .and_modify(|c| *c += &term.coeff)
-            .or_insert(term.coeff.clone());
-    }
-    let mut new_terms: Vec<Mon<Rational>> = map
-        .iter()
-        .filter(|(_, c)| !c.is_zero())
-        .map(|(idx, c)| Mon::new(c.clone(), *idx))
-        .collect();
-    new_terms.sort_by_key(|a| a.var);
-    new_terms
-}
-
 impl Rel<Rational> {
-    /// Combine and sort the relation's terms by variable
-    ///
-    /// pre-condition: none
-    /// post-condition: terms are sorted by variable and have non-zero coefficients
-    pub fn combine_terms(&mut self) {
-        self.terms = combine_terms_helper(&self.terms);
-    }
-
-    /// Rewrite self to an equivalent (in)equality whose initial term has positive coefficient.
-    ///
-    /// pre-condition: terms have been combined
-    /// post-conditions:
-    ///   - `self.terms.is_empty() || self.terms[0].coeff > 0`
-    ///   - if self.constraint == Eq then self'.contraint == Eq
-    ///   - if self.constraint == Lq and `self.terms[0].coeff < 0` then self'.contraint == Ge
-    ///   - if self.constraint == Ge and `self.terms[0].coeff < 0` then self'.contraint == Le
-    ///
-    fn make_initial_term_positive(&mut self) {
-        if self.terms.is_empty() || self.terms[0].coeff_pos() {
-            return;
-        }
-        for term in self.terms.iter_mut() {
-            term.coeff = -&term.coeff;
-        }
-        self.constant = -&self.constant;
-        self.constraint_type = self.constraint_type.reverse();
-    }
-
-    /// Clear denominators and reduce so that they are integral and relatively prime
-    fn make_integral(&mut self) {
-        // compute the lcm of the coefficients and constant
-        // l = lcm(d_1, d_2, ..., d_n, c)
-        let mut tmp_lcm = self.constant.denominator().clone().into();
-        for term in self.terms.iter() {
-            tmp_lcm = utils::lcm(&tmp_lcm, &term.coeff.denominator().clone().into());
-        }
-
-        // clear denominators
-        // multiply by l: sum (n_i * (l / d_i)) x_i <= b * (l / c)
-        for term in self.terms.iter_mut() {
-            term.coeff *= &Rational::from(tmp_lcm.clone());
-        }
-        self.constant *= &Rational::from(tmp_lcm);
-
-        // When there are terms with non-zero coefficients, compute overall gcd
-        // of the now integral coefficients and constant g = gcd(n_i (l / d_i), ... b * (l / c))
-        if !self.terms.is_empty() {
-            debug_assert!(self.terms.iter().all(|t| t.coeff.is_int()) && self.constant.is_int());
-            let mut gcd = self.terms[0].coeff.numerator().abs();
-            for term in self.terms.iter() {
-                gcd = gcd.gcd(term.coeff.numerator()).into();
-                if gcd == Integer::ONE {
-                    // common enough case to break early
-                    break;
-                }
-            }
-            gcd = gcd.gcd(self.constant.numerator()).into();
-
-            // reduce: ensures that the coefficients and constant are relatively prime
-            // divide all coefficients by g
-            if gcd != Integer::ONE {
-                for term in self.terms.iter_mut() {
-                    term.coeff /= Rational::from(gcd.clone());
-                }
-                self.constant /= Rational::from(gcd);
-            }
-        }
-    }
-
-    /// Normalize self
-    ///
-    /// Normalized means:
-    /// - there is at least one term on the homogeneous side
-    /// - term variables are unique and in order
-    /// - coefficients a_i are integers, mutually relatively prime, and != 0
-    /// - the leading coefficient of the terms is > 0
-    ///
-    /// Note: Structural and mathematical equality agree once a relation is normalized,
-    /// but not in general.
-    pub fn normalize(&mut self) {
-        self.combine_terms();
-        self.make_initial_term_positive();
-        self.make_integral();
-    }
-
-    /// Tighten a normalized inequality over integer variables to the integer grid.
-    ///
-    /// When every variable is integer-typed (and, after [`Self::normalize`], every coefficient is
-    /// an integer), `Σ aᵢxᵢ` only takes integer values. With `g = gcd(aᵢ)` the relation is
-    /// rewritten as `Σ (aᵢ/g)xᵢ ⋈ c/g` and then:
-    /// - `≤ c` becomes `≤ ⌊c⌋` and `< c` becomes `≤ ⌈c⌉ − 1`,
-    /// - `≥ c` becomes `≥ ⌈c⌉` and `> c` becomes `≥ ⌊c⌋ + 1`.
-    ///
-    /// The result has the same integer solutions but a strictly smaller (or equal) rational
-    /// relaxation. Without it, e.g. `−1 < x − y < 0` is feasible over the rationals and, if the
-    /// system is otherwise unbounded, branch-and-bound on `x` and `y` never terminates; tightened,
-    /// it is `x − y ≤ −1 ∧ x − y ≥ 0`, which the relaxation alone refutes.
-    ///
-    /// Equalities are left unchanged, but checked: `Σ aᵢxᵢ = c` has no integer solution when `g`
-    /// does not divide `c` (e.g. `2x + 2y = 1`), and `true` is returned. Relations mentioning a
-    /// non-integer variable are left unchanged. The coefficients stay integral, relatively prime,
-    /// and with positive leading term, so a normalized relation remains normalized.
-    ///
-    /// Returns `true` iff the relation is shown to have no integer solution.
-    pub fn tighten_integral(&mut self) -> bool {
-        if self.terms.is_empty()
-            || !self
-                .terms
-                .iter()
-                .all(|t| t.var.typ == VarType::Int && t.coeff.is_int())
-        {
-            return false;
-        }
-        let mut gcd = self.terms[0].coeff.numerator().abs();
-        for term in self.terms.iter().skip(1) {
-            gcd = gcd.gcd(term.coeff.numerator()).into();
-        }
-        let gcd = Rational::from(gcd);
-        if self.constraint_type == Constraint::Eq {
-            return !(&self.constant / &gcd).is_int();
-        }
-        for term in self.terms.iter_mut() {
-            term.coeff /= &gcd;
-        }
-        let c = &self.constant / &gcd;
-        let (constraint_type, constant) = match self.constraint_type {
-            Constraint::Le => (Constraint::Le, c.floor()),
-            Constraint::Lt => (Constraint::Le, c.ceil() - Integer::ONE),
-            Constraint::Ge => (Constraint::Ge, c.ceil()),
-            Constraint::Gt => (Constraint::Ge, c.floor() + Integer::ONE),
-            Constraint::Eq => unreachable!("equalities returned above"),
-        };
-        self.constraint_type = constraint_type;
-        self.constant = Rational::from(constant);
-        false
-    }
-
     /// Determine if self is normalized, independent of the `normalize` method
     pub fn is_normalized(&self) -> bool {
         // sorted by variable index
@@ -653,23 +497,6 @@ impl Rel<Rational> {
         tmp_self.normalize();
         tmp_other.normalize();
         tmp_self == tmp_other
-    }
-
-    /// Convert relation bounds over the rationals to bounds over [QDelta].
-    ///
-    /// Replacing bounds for strict constraint types with non-strict bounds is done, as well as simply
-    /// injecting rational bounds for already non-strict constraint types.
-    pub(crate) fn to_qdelta_bounds(&self) -> Bounds<QDelta> {
-        let constant = self.constant.clone();
-        match self.constraint_type {
-            // non-strict relations are not adjusted by δ
-            Constraint::Eq => Bounds::new(Some(constant.clone()), Some(constant)).inject_bounds(), // s = c <=> c <= s && s <= c
-            Constraint::Le => Bounds::below_of(constant).inject_bounds(),
-            Constraint::Ge => Bounds::above_of(constant).inject_bounds(),
-            // strict relations are adjusted either down or up by δ
-            Constraint::Lt => Bounds::below_of(Into::<QDelta>::into(constant) - QDelta::DELTA),
-            Constraint::Gt => Bounds::above_of(Into::<QDelta>::into(constant) + QDelta::DELTA),
-        }
     }
 }
 

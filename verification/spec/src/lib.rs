@@ -10,12 +10,17 @@
 pub mod clauses;
 pub mod denote;
 pub mod instance;
+pub mod lin;
+pub mod qdelta;
+pub mod rat;
+pub mod rel;
 pub mod sanity;
 pub mod semantics;
 pub mod skolem;
 pub mod soundness;
 pub mod subst;
 pub mod syntax;
+pub mod tableau;
 pub mod top;
 pub mod tseitin;
 pub mod typing;

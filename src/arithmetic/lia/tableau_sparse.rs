@@ -23,12 +23,8 @@ use crate::arithmetic::lia::tableau_dense::TableauDense;
 use crate::arithmetic::lia::types::Rational;
 
 /// [TableauSparse] wraps a sparse matrix over the [Rational]s and implements
-/// the [Tableau] interface.
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
-pub struct TableauSparse {
-    matrix: sparse::Matrix<Rational>,
-}
+/// the [Tableau] interface. It is defined in `crate::verified::sparse`.
+pub use crate::verified::sparse::TableauSparse;
 
 impl TableauSparse {
     /// Make a new Tableau from a vector of tuples (row, col, value).

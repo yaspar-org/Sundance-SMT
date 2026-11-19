@@ -16,6 +16,7 @@
 //!   parametric sorts) map to placeholders. `in_fragment` excludes them, and the input is
 //!   assumed to satisfy it (T-F1).
 
+use crate::verified::dashu_spec::ubig_val;
 use crate::verified::yaspar_spec::*;
 use sundance_spec::semantics::{Interp, holds, wf_interp, wf_sig};
 use sundance_spec::skolem::inputs_wf;
