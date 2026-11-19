@@ -53,6 +53,22 @@
 //! value. [`crosses_upper`] and [`crosses_lower`] decide the two-bound conflict of a new bound
 //! that crosses the opposite one.
 //!
+//! **Branch-and-bound.** The basis also keeps the open nodes of the integer search of
+//! `lia/lira_solver.rs` ([`Branching`]): [`Basis::branch_push`] opens a node on an integer
+//! variable `x` with floor bound `k`, [`Basis::branch_install`] puts the bound of its next child
+//! in place (`x <= k`, then `x >= k + 1`; a bound that crosses the opposite one prunes the
+//! child at once, and a bound no tighter than the existing one is not asserted),
+//! [`Basis::branch_leaf`] records the conflict of a child whose relaxation is infeasible,
+//! [`Basis::branch_restore`] puts the replaced bound back, and [`Basis::branch_combine`] folds
+//! the child's conflict into the node (the argument is in `verified/branch.rs`).
+//! Verified: every conflict held is an integer conflict of the bounds of its node, and the
+//! conflict [`Basis::branch_combine`] returns for the root is an **integer conflict of the
+//! current bounds** (`int_infeasible`), which are again those the search started from. A bound
+//! changed by anything else while a node is open (`set_lower` / `set_upper`) marks the search
+//! stale, and it then fails instead of answering; no row or column can be added meanwhile.
+//! The variables have distinct ids, so the bound a branch replaces is the only bound of `x` on
+//! that side.
+//!
 //! [`Basis::def_matches`] lets the slack cache of the incremental front end reuse a slack only
 //! for the same linear form: it compares the form with an exec copy of the slack's definition.
 //!
@@ -72,6 +88,8 @@ use crate::arithmetic::lia::tableau_dense::TableauDense;
 use crate::arithmetic::lia::variables::{Owner, Var, VarInfo, VarType};
 use crate::utils::FastDeterministicHashSet;
 #[cfg(verus_only)]
+use crate::verified::branch::*;
+#[cfg(verus_only)]
 use crate::verified::collections_spec::*;
 use crate::verified::dashu_spec::*;
 #[cfg(verus_only)]
@@ -79,6 +97,7 @@ use crate::verified::linear_rel::*;
 #[cfg(verus_only)]
 use crate::verified::qdelta::lemma_qdelta_wf;
 use crate::verified::sparse::*;
+use dashu::integer::IBig;
 use dashu::rational::RBig;
 #[cfg(verus_only)]
 use sundance_spec::farkas::*;
@@ -980,6 +999,264 @@ impl Snapshot {
 // The basis
 // ---------------------------------------------------------------------------
 
+/// One node of a branch-and-bound search on the integer variable of record `idx`: its floor
+/// child bounds the variable by `x <= k`, its ceil child by `x >= k + 1`.
+pub struct BranchNode {
+    /// The record of the branch variable `x`.
+    idx: usize,
+    /// The floor bound.
+    k: IBig,
+    /// The current (or next) child is the ceil child.
+    ceil: bool,
+    /// A child is current: its bound was decided and the child is not yet combined.
+    cur: bool,
+    /// The current child's bounds are the node's with the child's side of `x` replaced by the
+    /// branch bound (otherwise they are the node's: the existing bound was already as tight).
+    owned: bool,
+    /// The branch bound is in `x`'s record; `saved` holds the bound it replaced.
+    installed: bool,
+    saved: Option<QDelta>,
+    /// The floor child's conflict, once the ceil child is next.
+    floor_conflict: Vec<BoundRef>,
+    /// The node's bounds, the current child's, and the floor child's.
+    node: Ghost<Seq<Bounds<QDelta>>>,
+    child: Ghost<Seq<Bounds<QDelta>>>,
+    floor: Ghost<Seq<Bounds<QDelta>>>,
+}
+
+/// The state of a branch-and-bound search: the open nodes, root first, and the conflict of the
+/// top node's current child once it is known.
+pub struct Branching {
+    nodes: Vec<BranchNode>,
+    pending: Option<Vec<BoundRef>>,
+    /// A bound was changed by something other than the search while it was open.
+    tainted: bool,
+}
+
+impl Branching {
+    /// No search.
+    /// The number of open nodes.
+    pub closed spec fn len(&self) -> int {
+        self.nodes@.len() as int
+    }
+
+    pub closed spec fn idle(&self) -> bool {
+        self.nodes@.len() == 0 && self.pending is None && !self.tainted
+    }
+
+    pub fn empty() -> (r: Branching)
+        ensures
+            r.idle(),
+    {
+        Branching { nodes: Vec::new(), pending: None, tainted: false }
+    }
+}
+
+/// What [`Basis::branch_combine`] did with the top node.
+pub enum BranchNext {
+    /// The floor child was pruned by a conflict citing its branch bound: the ceil child is next.
+    Ceil,
+    /// The node is pruned and closed, and its conflict is now its parent's current child's.
+    Up,
+    /// The root is pruned and closed: the conflict of the bounds the search started from.
+    Root(Vec<BoundRef>),
+}
+
+/// The bounds of the variable records `vs`.
+pub open spec fn bnds(vs: Seq<VarInfo<QDelta>>) -> Seq<Bounds<QDelta>> {
+    Seq::new(vs.len(), |i: int| vs[i].bounds)
+}
+
+/// The variables have distinct ids.
+pub open spec fn ids_distinct(vars: Seq<Var>) -> bool {
+    forall|i: int, j: int| 0 <= i < vars.len() && 0 <= j < vars.len() && i != j ==> (#[trigger] vars[i]).id != (#[trigger] vars[j]).id
+}
+
+/// A node of the search: the branch variable is an integer variable, the current child's bounds
+/// are the node's with the branch bound in place (or the node's), the bound saved is the
+/// node's, and the floor conflict is a conflict of the floor child.
+spec fn node_ok(n: BranchNode, vars: Seq<Var>, defs: Seq<Def>) -> bool {
+    let i = n.idx as int;
+    let kv = ibig_val(n.k);
+    &&& i < vars.len()
+    &&& vars[i].typ == VarType::Int
+    &&& n.node@.len() == vars.len()
+    &&& n.cur && n.owned ==> side_of(n.child@[i], n.ceil) is Some && n.child@ == set_side(
+        n.node@,
+        i,
+        n.ceil,
+        side_of(n.child@[i], n.ceil),
+    ) && qeq(side_of(n.child@[i], n.ceil)->Some_0@, branch_val(kv, n.ceil))
+    &&& n.cur && !n.owned ==> n.child@ == n.node@
+    &&& n.installed ==> n.cur && n.owned && n.saved == side_of(n.node@[i], n.ceil)
+    &&& n.ceil ==> side_of(n.floor@[i], false) is Some && n.floor@ == set_side(n.node@, i, false, side_of(n.floor@[i], false)) && qeq(
+        side_of(n.floor@[i], false)->Some_0@,
+        branch_val(kv, false),
+    ) && int_inf(defs, vars, n.floor@, n.floor_conflict@)
+}
+
+/// A key for a bound reference (`id·4 + type·2 + side`), injective for ids below `usize::MAX / 4`.
+fn bref_key(b: BoundRef) -> (r: Option<usize>)
+    ensures
+        r matches Some(k) ==> forall|b2: BoundRef| #[trigger] bref_key_spec(b2) == Some(k) ==> b2 == b,
+        r == bref_key_spec(b),
+{
+    if b.var.id > usize::MAX / 4 - 1 {
+        return None;
+    }
+    let t: usize = match b.var.typ {
+        VarType::Real => 0,
+        VarType::Int => 2,
+    };
+    let s: usize = match b.side {
+        BoundSide::Lower => 0,
+        BoundSide::Upper => 1,
+    };
+    Some(b.var.id * 4 + t + s)
+}
+
+spec fn bref_key_spec(b: BoundRef) -> Option<usize> {
+    if b.var.id > usize::MAX / 4 - 1 {
+        None
+    } else {
+        Some(
+            (b.var.id * 4 + (match b.var.typ {
+                VarType::Real => 0usize,
+                VarType::Int => 2usize,
+            }) + (match b.side {
+                BoundSide::Lower => 0usize,
+                BoundSide::Upper => 1usize,
+            })) as usize,
+        )
+    }
+}
+
+/// `a == b` on bound references.
+fn bref_eq(a: BoundRef, b: BoundRef) -> (r: bool)
+    ensures
+        r == (a == b),
+{
+    var_eq(a.var, b.var) && match (a.side, b.side) {
+        (BoundSide::Lower, BoundSide::Lower) => true,
+        (BoundSide::Upper, BoundSide::Upper) => true,
+        _ => false,
+    }
+}
+
+/// `c` cites `b`.
+fn refs_contains(c: &Vec<BoundRef>, b: BoundRef) -> (r: bool)
+    ensures
+        r == c@.contains(b),
+{
+    let mut i: usize = 0;
+    while i < c.len()
+        invariant
+            i <= c@.len(),
+            forall|q: int| 0 <= q < i ==> c@[q] != b,
+        decreases c@.len() - i,
+    {
+        if bref_eq(c[i], b) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+/// Push the references of `a` other than `skip` onto `out`, each once (`keys` holds the keys of
+/// the references already in `out`).
+fn push_except(out: &mut Vec<BoundRef>, keys: &mut FastDeterministicHashSet<usize>, a: &Vec<BoundRef>, skip: BoundRef)
+    requires
+        forall|k: usize| #[trigger] old(keys)@.contains(k) ==> exists|q: int| 0 <= q < old(out)@.len() && bref_key_spec(old(out)@[q]) == Some(k),
+    ensures
+        forall|k: usize| #[trigger] final(keys)@.contains(k) ==> exists|q: int| 0 <= q < final(out)@.len() && bref_key_spec(final(out)@[q]) == Some(k),
+        forall|x: BoundRef| old(out)@.contains(x) ==> final(out)@.contains(x),
+        forall|q: int| 0 <= q < a@.len() && a@[q] != skip ==> final(out)@.contains(#[trigger] a@[q]),
+{
+    let mut i: usize = 0;
+    let ghost out0 = out@;
+    while i < a.len()
+        invariant
+            i <= a@.len(),
+            forall|k: usize| #[trigger] keys@.contains(k) ==> exists|q: int| 0 <= q < out@.len() && bref_key_spec(out@[q]) == Some(k),
+            forall|x: BoundRef| out0.contains(x) ==> out@.contains(x),
+            forall|q: int| 0 <= q < i && a@[q] != skip ==> out@.contains(#[trigger] a@[q]),
+        decreases a@.len() - i,
+    {
+        let b = a[i];
+        if !bref_eq(b, skip) {
+            match bref_key(b) {
+                Some(k) => {
+                    if keys.contains(&k) {
+                        proof {
+                            let q = choose|q: int| 0 <= q < out@.len() && bref_key_spec(out@[q]) == Some(k);
+                            assert(out@[q] == b);
+                            assert(out@.contains(b));
+                        }
+                    } else {
+                        let ghost before = out@;
+                        out.push(b);
+                        keys.insert(k);
+                        proof {
+                            assert(out@[before.len() as int] == b);
+                            assert forall|x: BoundRef| before.contains(x) implies out@.contains(x) by {
+                                let q = choose|q: int| 0 <= q < before.len() && before[q] == x;
+                                assert(out@[q] == x);
+                            }
+                            assert forall|k2: usize| #[trigger] keys@.contains(k2) implies exists|q: int|
+                                0 <= q < out@.len() && bref_key_spec(out@[q]) == Some(k2) by {
+                                if k2 != k {
+                                    let q = choose|q: int| 0 <= q < before.len() && bref_key_spec(before[q]) == Some(k2);
+                                    assert(out@[q] == before[q]);
+                                } else {
+                                    assert(bref_key_spec(out@[before.len() as int]) == Some(k));
+                                }
+                            }
+                        }
+                    }
+                },
+                None => {
+                    let ghost before = out@;
+                    out.push(b);
+                    proof {
+                        assert(out@[before.len() as int] == b);
+                        assert forall|x: BoundRef| before.contains(x) implies out@.contains(x) by {
+                            let q = choose|q: int| 0 <= q < before.len() && before[q] == x;
+                            assert(out@[q] == x);
+                        }
+                        assert forall|k2: usize| #[trigger] keys@.contains(k2) implies exists|q: int|
+                            0 <= q < out@.len() && bref_key_spec(out@[q]) == Some(k2) by {
+                            let q = choose|q: int| 0 <= q < before.len() && bref_key_spec(before[q]) == Some(k2);
+                            assert(out@[q] == before[q]);
+                        }
+                    }
+                },
+            }
+        }
+        i = i + 1;
+    }
+}
+
+/// The resolution of two branch conflicts: the references of `a` other than `ea` and those of
+/// `b` other than `eb`, each once.
+fn union_except(a: &Vec<BoundRef>, ea: BoundRef, b: &Vec<BoundRef>, eb: BoundRef) -> (r: Vec<BoundRef>)
+    ensures
+        forall|q: int| 0 <= q < a@.len() && a@[q] != ea ==> r@.contains(#[trigger] a@[q]),
+        forall|q: int| 0 <= q < b@.len() && b@[q] != eb ==> r@.contains(#[trigger] b@[q]),
+{
+    let mut out: Vec<BoundRef> = Vec::new();
+    let mut keys: FastDeterministicHashSet<usize> = FastDeterministicHashSet::default();
+    push_except(&mut out, &mut keys, a, ea);
+    let ghost mid = out@;
+    push_except(&mut out, &mut keys, b, eb);
+    proof {
+        assert forall|q: int| 0 <= q < a@.len() && a@[q] != ea implies out@.contains(#[trigger] a@[q]) by {
+            assert(mid.contains(a@[q]));
+        }
+    }
+    out
+}
+
 /// The tableau, the owners of its rows and columns, and the definitions behind it.
 pub struct Basis {
     /// Low-level tableau representing equations b/w basic and non-basic variables. The tableau has
@@ -1005,6 +1282,8 @@ pub struct Basis {
     /// The assignment satisfies every row (`Basis::vals_ok`). It is false only from
     /// [`Basis::restore`] to the next [`Basis::set_non_basic_values`].
     vals_fresh: bool,
+    /// The open nodes of a branch-and-bound search, with their bounds and conflicts.
+    br: Branching,
 }
 
 impl Basis {
@@ -1071,6 +1350,16 @@ impl Basis {
         self.variables@
     }
 
+    /// The branch-and-bound search state.
+    pub closed spec fn br_s(&self) -> Branching {
+        self.br
+    }
+
+    /// The number of open branch-and-bound nodes.
+    pub closed spec fn depth(&self) -> int {
+        self.br.nodes@.len() as int
+    }
+
     pub closed spec fn fresh(&self) -> bool {
         self.vals_fresh
     }
@@ -1102,6 +1391,8 @@ impl Basis {
         &&& self.vinfo().len() == self.vars_s().len()
         &&& forall|i: int| 0 <= i < self.vinfo().len() ==> (#[trigger] self.vinfo()[i]).var == self.vars_s()[i]
         &&& self.fresh() ==> self.vals_ok()
+        &&& ids_distinct(self.vars_s())
+        &&& self.br_ok()
     }
 
     /// Only the values of the variables changed: the rows, owners, definitions, bounds and
@@ -1113,6 +1404,7 @@ impl Basis {
         &&& self.vars_s() == old.vars_s()
         &&& self.defs() == old.defs()
         &&& self.nforms() == old.nforms()
+        &&& self.br_s() == old.br_s()
         &&& self.vinfo().len() == old.vinfo().len()
         &&& forall|i: int|
             0 <= i < self.vinfo().len() ==> (#[trigger] self.vinfo()[i]).bounds == old.vinfo()[i].bounds && self.vinfo()[i].owner
@@ -1177,6 +1469,9 @@ impl Basis {
             b1.forms == b0.forms,
             b1.seed == b0.seed,
             b1.vals_fresh == b0.vals_fresh,
+            b1.br.nodes == b0.br.nodes,
+            b1.br.pending == b0.br.pending,
+            b1.br.nodes@.len() > 0 ==> b1.br.tainted,
             b1.variables@.len() == b0.variables@.len(),
             forall|i: int|
                 0 <= i < b1.variables@.len() ==> (#[trigger] b1.variables@[i]).val == b0.variables@[i].val && b1.variables@[i].var
@@ -1184,6 +1479,9 @@ impl Basis {
         ensures
             b1.inv(),
     {
+        reveal(Basis::br_ok);
+        assert(b1.defs() =~= b0.defs());
+        assert(bnds(b1.vinfo()).len() == bnds(b0.vinfo()).len());
         let n = b0.variables@.len() as int;
         assert forall|i: int| 0 <= i < n implies #[trigger] b0.xr()(i) == b1.xr()(i) && b0.xi()(i) == b1.xi()(i) by {
             assert(b1.variables@[i].val == b0.variables@[i].val);
@@ -1209,6 +1507,11 @@ impl Basis {
         if idx < self.variables.len() {
             self.variables[idx].bounds.lower = bound;
         }
+        // A bound changed under an open branch-and-bound search: its nodes' bounds are no longer
+        // the basis's, so the search can only fail from here.
+        if self.br.nodes.len() > 0 {
+            self.br.tainted = true;
+        }
         proof {
             Self::lemma_frame(&b0, self);
         }
@@ -1226,6 +1529,11 @@ impl Basis {
         if idx < self.variables.len() {
             self.variables[idx].bounds.upper = bound;
         }
+        // A bound changed under an open branch-and-bound search: its nodes' bounds are no longer
+        // the basis's, so the search can only fail from here.
+        if self.br.nodes.len() > 0 {
+            self.br.tainted = true;
+        }
         proof {
             Self::lemma_frame(&b0, self);
         }
@@ -1238,6 +1546,7 @@ impl Basis {
             old(self).inv(),
             col < old(self).nc(),
         ensures
+            final(self).br == old(self).br,
             final(self).tableau == old(self).tableau,
             final(self).basic == old(self).basic,
             final(self).non_basic == old(self).non_basic,
@@ -1450,6 +1759,7 @@ impl Basis {
                 lemma_shift_rows(m, bs, nbs, b0.xr(), self.xr(), col as int, rv(adjustment@.rat));
                 lemma_shift_rows(m, bs, nbs, b0.xi(), self.xi(), col as int, rv(adjustment@.inf));
             }
+            Self::lemma_br_keep(&b0, self);
         }
         Ok(())
     }
@@ -1525,6 +1835,7 @@ impl Basis {
                 == b0.vinfo()[i].bounds && self.vinfo()[i].owner == b0.vinfo()[i].owner by {
                 assert(self.vinfo()[i].var == b0.vinfo()[i].var);
             }
+            Self::lemma_br_keep(&b0, self);
         }
         self.shift_col(col, &theta, row);
         self.vals_fresh = fresh0;
@@ -1579,6 +1890,10 @@ impl Basis {
                 lemma_shift_rows(m, bs, nbs, b0.xr(), self.xr(), col as int, tr);
                 lemma_shift_rows(m, bs, nbs, b0.xi(), self.xi(), col as int, ti);
             }
+            assert forall|i: int| 0 <= i < n implies (#[trigger] self.vinfo()[i]).bounds == b0.vinfo()[i].bounds by {
+                assert(self.vinfo()[i].bounds == b1.vinfo()[i].bounds);
+            }
+            Self::lemma_br_keep(&b0, self);
         }
         match self.pivot(row, col) {
             Ok(()) => Ok(()),
@@ -1689,6 +2004,9 @@ impl Basis {
     {
         let ghost b0 = *self;
         self.vals_fresh = false;
+        proof {
+            Self::lemma_br_keep(&b0, self);
+        }
         let mut row: usize = 0;
         while row < self.basic.len()
             invariant
@@ -1744,6 +2062,7 @@ impl Basis {
                         lemma_sumr_ext(row_terms(row_coefs(m, r), colx(nbs, self.xi())), row_terms(row_coefs(m, r), colx(nbs, before.xi())), m.nc());
                     }
                 }
+                Self::lemma_br_keep(&b0, self);
             }
             row = row + 1;
         }
@@ -1764,6 +2083,7 @@ impl Basis {
             assert(defs_wf(self.defs(), self.vars_s(), self.seen_s()));
             assert(rows_ok(self.tab(), self.basic_s(), self.nb_s(), self.vars_s(), self.defs()));
             assert(owners_distinct(self.basic_s(), self.nb_s()));
+            Self::lemma_br_keep(&b0, self);
         }
     }
 
@@ -1779,6 +2099,9 @@ impl Basis {
     {
         let ghost b0 = *self;
         self.vals_fresh = false;
+        proof {
+            Self::lemma_br_keep(&b0, self);
+        }
         let mut vals = vals;
         let mut c = vals.len();
         while c > 0
@@ -1815,6 +2138,7 @@ impl Basis {
                                     assert(self.vinfo()[i].var == before.vinfo()[i].var);
                                 }
                             }
+                            Self::lemma_br_keep(&b0, self);
                         }
                     }
                 },
@@ -2349,7 +2673,7 @@ impl Basis {
             TableauKind::Dense => {
                 let t = dense_from_eqs(nrows, ncols, equations)?;
                 return Ok(
-                    Basis { tableau: t, basic, non_basic, vars, seen: ids, forms: Vec::new(), seed: Ghost(seed), variables, vals_fresh: false },
+                    Basis { tableau: t, basic, non_basic, vars, seen: ids, forms: Vec::new(), seed: Ghost(seed), variables, vals_fresh: false, br: Branching::empty() },
                 );
             },
             TableauKind::Sparse => {
@@ -2424,7 +2748,7 @@ impl Basis {
                 TableauImpl::Sparse(TableauSparse { matrix: m })
             },
         };
-        let b = Basis { tableau, basic, non_basic, vars, seen: ids, forms: Vec::new(), seed: Ghost(seed), variables, vals_fresh: false };
+        let b = Basis { tableau, basic, non_basic, vars, seen: ids, forms: Vec::new(), seed: Ghost(seed), variables, vals_fresh: false, br: Branching::empty() };
         proof {
             let m = b.tab();
             assert(b.defs() =~= seed);
@@ -2475,6 +2799,15 @@ impl Basis {
                     assert(vars@[ncols + r] == basic_vars@[r]);
                 }
             }
+            Self::lemma_br_empty(&b);
+            assert forall|i: int, j: int| 0 <= i < vars@.len() && 0 <= j < vars@.len() && i != j implies (#[trigger] vars@[i]).id
+                != (#[trigger] vars@[j]).id by {
+                if i < j {
+                    assert(vars@[i].id != vars@[j].id);
+                } else {
+                    assert(vars@[j].id != vars@[i].id);
+                }
+            }
         }
         Ok(b)
     }
@@ -2493,6 +2826,12 @@ impl Basis {
             r is Err ==> *final(self) == *old(self),
             old(self).vars_s().is_prefix_of(final(self).vars_s()),
     {
+        if self.br.nodes.len() > 0 {
+            return Err(solver_error("add_col: a branch-and-bound search is open"));
+        }
+        if self.seen.contains(&v.id) {
+            return Err(solver_error("add_col: the variable's id is not fresh"));
+        }
         let ghost b0 = *self;
         let new_idx = self.vars.len();
         match &mut self.tableau {
@@ -2569,6 +2908,19 @@ impl Basis {
                     assert(self.vars@[b0.basic@[r] as int] == b0.vars@[b0.basic@[r] as int]);
                 }
             }
+            Self::lemma_br_empty(self);
+            assert forall|i: int, j: int| 0 <= i < self.vars@.len() && 0 <= j < self.vars@.len() && i != j implies (
+            #[trigger] self.vars@[i]).id != (#[trigger] self.vars@[j]).id by {
+                if i < n0 && j < n0 {
+                    assert(self.vars@[i] == b0.vars@[i] && self.vars@[j] == b0.vars@[j]);
+                } else if i < n0 {
+                    assert(self.vars@[i] == b0.vars@[i]);
+                    assert(b0.seen@.contains(b0.vars@[i].id));
+                } else if j < n0 {
+                    assert(self.vars@[j] == b0.vars@[j]);
+                    assert(b0.seen@.contains(b0.vars@[j].id));
+                }
+            }
         }
         Ok(new_idx)
     }
@@ -2589,6 +2941,9 @@ impl Basis {
             r is Err ==> *final(self) == *old(self),
             old(self).vars_s().is_prefix_of(final(self).vars_s()),
     {
+        if self.br.nodes.len() > 0 {
+            return Err(solver_error("add_relation: a branch-and-bound search is open"));
+        }
         if self.seen.contains(&slack.id) {
             return Err(solver_error("add_relation: the slack variable is not fresh"));
         }
@@ -2908,6 +3263,20 @@ impl Basis {
                     }
                 }
             }
+            Self::lemma_br_empty(self);
+            assert forall|i: int, j: int| 0 <= i < self.vars@.len() && 0 <= j < self.vars@.len() && i != j implies (
+            #[trigger] self.vars@[i]).id != (#[trigger] self.vars@[j]).id by {
+                let n0 = b0.vars@.len() as int;
+                if i < n0 && j < n0 {
+                    assert(self.vars@[i] == b0.vars@[i] && self.vars@[j] == b0.vars@[j]);
+                } else if i < n0 {
+                    assert(self.vars@[i] == b0.vars@[i]);
+                    assert(b0.seen@.contains(b0.vars@[i].id));
+                } else if j < n0 {
+                    assert(self.vars@[j] == b0.vars@[j]);
+                    assert(b0.seen@.contains(b0.vars@[j].id));
+                }
+            }
         }
         Ok(())
     }
@@ -2951,6 +3320,7 @@ impl Basis {
                                 lemma_sumr_ext(row_terms(row_coefs(m, r), v), row_terms(row_coefs(m0, r), v), m.nc());
                             }
                         }
+                        Self::lemma_br_keep(&b0, self);
                     }
                     return Err(tableau_error(e));
                 }
@@ -3061,6 +3431,10 @@ impl Basis {
                     assert(row_holds_x(m, self.basic_s(), self.nb_s(), x, r));
                 }
             }
+            assert forall|i: int| 0 <= i < self.vinfo().len() implies (#[trigger] self.vinfo()[i]).bounds == b0.vinfo()[i].bounds by {
+                assert(self.vinfo()[i].var == b0.vinfo()[i].var);
+            }
+            Self::lemma_br_keep(&b0, self);
         }
         Ok(())
     }
@@ -3136,7 +3510,9 @@ impl Basis {
             invariant
                 i <= self.variables@.len(),
                 self.variables@.len() == b0.variables@.len(),
-                forall|k: int| 0 <= k < self.variables@.len() ==> (#[trigger] self.variables@[k]).var == b0.variables@[k].var,
+                forall|k: int| 0 <= k < self.variables@.len() ==> (#[trigger] self.variables@[k]).var == b0.variables@[k].var
+                    && self.variables@[k].bounds == b0.variables@[k].bounds,
+                self.br == b0.br,
                 self.tableau == s0.tableau,
                 self.basic == s0.basic,
                 self.non_basic == s0.non_basic,
@@ -3178,6 +3554,8 @@ impl Basis {
                     assert(self.vars@[s0.basic@[r] as int] == sv[s0.basic@[r] as int]);
                 }
             }
+            assert(self.defs() =~= b0.defs());
+            Self::lemma_br_keep(&b0, self);
         }
     }
 
@@ -3230,6 +3608,729 @@ impl Basis {
         lemma_tval_wf(val, ts[k]);
         lemma_rv_ops(rsum(val, ts, k), tval(val, ts[k]));
         lemma_rv_ops(ts[k].1, val(ts[k].0));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Branch-and-bound
+// ---------------------------------------------------------------------------
+
+impl Basis {
+    /// **The bounds `c` are an integer conflict**: no integer valuation that satisfies the
+    /// definitions satisfies every bound in `c` (`int_inf` of the current bounds).
+    pub open spec fn int_infeasible(&self, c: Seq<BoundRef>) -> bool {
+        int_inf(self.defs(), self.vars_s(), bnds(self.vinfo()), c)
+    }
+
+    /// The search state is consistent: every open node is (`node_ok`), each node but the top
+    /// one has its current child open as the next node, the pending conflict is one of the top
+    /// node's current child, and (unless a bound was changed from outside) the bounds of the
+    /// records are the top node's (its current child's, if the branch bound is installed).
+    #[verifier::opaque]
+    pub closed spec fn br_ok(&self) -> bool {
+        let ns = self.br.nodes@;
+        let n = ns.len();
+        &&& forall|i: int| 0 <= i < n ==> node_ok(#[trigger] ns[i], self.vars_s(), self.defs())
+        &&& forall|i: int|
+            0 <= i < n - 1 ==> (#[trigger] ns[i]).cur && (ns[i].installed || !ns[i].owned) && ns[i + 1].node@ == ns[i].child@
+        &&& n > 0 && self.br.pending is Some ==> ns[n - 1].cur && int_inf(
+            self.defs(),
+            self.vars_s(),
+            ns[n - 1].child@,
+            self.br.pending->Some_0@,
+        )
+        &&& n > 0 && !self.br.tainted ==> bnds(self.vinfo()) == (if ns[n - 1].installed {
+            ns[n - 1].child@
+        } else {
+            ns[n - 1].node@
+        })
+    }
+
+    /// The search state does not depend on the values, owners and rows.
+    proof fn lemma_br_keep(b0: &Basis, b1: &Basis)
+        requires
+            b0.br_ok(),
+            b1.br == b0.br,
+            b1.vars_s() == b0.vars_s(),
+            b1.defs() == b0.defs(),
+            b1.vinfo().len() == b0.vinfo().len(),
+            forall|i: int| 0 <= i < b1.vinfo().len() ==> (#[trigger] b1.vinfo()[i]).bounds == b0.vinfo()[i].bounds,
+        ensures
+            b1.br_ok(),
+    {
+        reveal(Basis::br_ok);
+        assert(bnds(b1.vinfo()) =~= bnds(b0.vinfo()));
+    }
+
+    /// No search is open: the search invariant holds.
+    proof fn lemma_br_empty(b: &Basis)
+        requires
+            b.br.nodes@.len() == 0,
+        ensures
+            b.br_ok(),
+    {
+        reveal(Basis::br_ok);
+    }
+
+    /// A conflict over the rationals is an integer conflict.
+    pub proof fn lemma_infeasible_int(&self, c: Seq<BoundRef>)
+        requires
+            self.inv(),
+            self.infeasible(c),
+        ensures
+            self.int_infeasible(c),
+    {
+        let st = bnds(self.vinfo());
+        let vars = self.vars_s();
+        assert forall|y: spec_fn(Var) -> Rat| val_wf(y) && int_val(y) && #[trigger] defs_hold(self.defs(), y) implies exists|k: int|
+            0 <= k < c.len() && !sat_in(st, vars, y, #[trigger] c[k]) by {
+            let k = choose|k: int| 0 <= k < c.len() && !self.cited_sat(y, #[trigger] c[k]);
+            if sat_in(st, vars, y, c[k]) {
+                assert forall|j: int| 0 <= j < self.vinfo().len() && (#[trigger] self.vinfo()[j]).var == c[k].var implies bound_sat(
+                    self.vinfo()[j].bounds,
+                    c[k].side,
+                    qof(y(c[k].var)),
+                ) by {
+                    assert(st[j] == self.vinfo()[j].bounds);
+                }
+            }
+        }
+    }
+
+    /// Citing more bounds keeps an integer conflict (the incremental front end cites both bounds
+    /// of every variable in a conflict).
+    pub proof fn lemma_int_infeasible_superset(&self, c: Seq<BoundRef>, c2: Seq<BoundRef>)
+        requires
+            self.int_infeasible(c),
+            forall|k: int| 0 <= k < c.len() ==> c2.contains(#[trigger] c[k]),
+        ensures
+            self.int_infeasible(c2),
+    {
+        lemma_int_inf_superset(self.defs(), self.vars_s(), bnds(self.vinfo()), c, c2);
+    }
+
+    /// The number of open branch-and-bound nodes.
+    pub fn branch_depth(&self) -> (r: usize)
+        ensures
+            r == self.depth(),
+    {
+        self.br.nodes.len()
+    }
+
+    /// Open a branch-and-bound node on the integer variable of record `idx`, with floor bound
+    /// `k`: at the current bounds when no search is open, otherwise as the current child of the
+    /// top node (which must be open, with no conflict yet). No child is current yet
+    /// ([`Self::branch_install`]).
+    pub fn branch_push(&mut self, idx: usize, k: IBig) -> (r: SolverResult<()>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).defs() == old(self).defs(),
+            final(self).vars_s() == old(self).vars_s(),
+    {
+        if idx >= self.vars.len() {
+            return Err(solver_error("branch: no such variable"));
+        }
+        match self.vars[idx].typ {
+            VarType::Int => {},
+            VarType::Real => {
+                return Err(solver_error("branch: not an integer variable"));
+            },
+        }
+        let n = self.br.nodes.len();
+        if n == 0 {
+            self.br.pending = None;
+            self.br.tainted = false;
+        } else {
+            let top = &self.br.nodes[n - 1];
+            if !top.cur || (top.owned && !top.installed) || self.br.pending.is_some() {
+                return Err(solver_error("branch: the top node has no open child"));
+            }
+        }
+        let ghost b0 = *self;
+        let ghost st = if n == 0 {
+            bnds(self.vinfo())
+        } else {
+            self.br.nodes@[n - 1].child@
+        };
+        let node = BranchNode {
+            idx,
+            k,
+            ceil: false,
+            cur: false,
+            owned: false,
+            installed: false,
+            saved: None,
+            floor_conflict: Vec::new(),
+            node: Ghost(st),
+            child: Ghost(st),
+            floor: Ghost(st),
+        };
+        self.br.nodes.push(node);
+        proof {
+            reveal(Basis::br_ok);
+            let ns = self.br.nodes@;
+            assert(ns == b0.br.nodes@.push(node));
+            assert(self.defs() =~= b0.defs());
+            if n > 0 {
+                assert(node_ok(b0.br.nodes@[n - 1], self.vars_s(), self.defs()));
+            }
+            assert forall|i: int| 0 <= i < ns.len() implies node_ok(#[trigger] ns[i], self.vars_s(), self.defs()) by {
+                if i < n {
+                    assert(ns[i] == b0.br.nodes@[i]);
+                }
+            }
+            assert forall|i: int| 0 <= i < ns.len() - 1 implies (#[trigger] ns[i]).cur && (ns[i].installed || !ns[i].owned) && ns[i
+                + 1].node@ == ns[i].child@ by {
+                assert(ns[i] == b0.br.nodes@[i]);
+                if i + 1 < n {
+                    assert(ns[i + 1] == b0.br.nodes@[i + 1]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Decide the bound of the top node's next child (its floor child, then its ceil child) and
+    /// make it current. `false`: the branch bound crosses the opposite bound of the variable,
+    /// so the child is pruned at once, with the conflict `{L(x), U(x)}`. `true`: the bound is
+    /// asserted (unless the existing one is already as tight) and the child's relaxation must be
+    /// solved; a non-basic variable outside the new bound is moved onto it.
+    pub fn branch_install(&mut self) -> (r: SolverResult<bool>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).defs() == old(self).defs(),
+            final(self).vars_s() == old(self).vars_s(),
+    {
+        let n = self.br.nodes.len();
+        if n == 0 || self.br.pending.is_some() || self.br.tainted {
+            return Err(solver_error("branch: no node to explore"));
+        }
+        if self.br.nodes[n - 1].cur {
+            return Err(solver_error("branch: the top node already has a current child"));
+        }
+        let ghost b0 = *self;
+        let ghost nd = b0.br.nodes@[n - 1];
+        proof {
+            reveal(Basis::br_ok);
+            assert(node_ok(nd, self.vars_s(), self.defs()));
+            assert(bnds(self.vinfo()) == nd.node@);
+        }
+        let idx = self.br.nodes[n - 1].idx;
+        let ceil = self.br.nodes[n - 1].ceil;
+        let q = if ceil {
+            QDelta::of_ibig(ibig_add(&self.br.nodes[n - 1].k, &ibig_one()))
+        } else {
+            QDelta::of_ibig(ibig_clone(&self.br.nodes[n - 1].k))
+        };
+        let ghost gq = q;
+        proof {
+            assert(qeq(q@, branch_val(ibig_val(nd.k), ceil)));
+            assert(self.vinfo()[idx as int].bounds == nd.node@[idx as int]);
+        }
+        let x = self.vars[idx];
+        let crossed = if ceil {
+            crosses_upper(&self.variables[idx].bounds, &q)
+        } else {
+            crosses_lower(&self.variables[idx].bounds, &q)
+        };
+        if crossed {
+            let ghost ch = set_side(nd.node@, idx as int, ceil, Some(gq));
+            proof {
+                lemma_crossed(self.defs(), self.vars_s(), nd.node@, idx as int, ceil, gq);
+            }
+            let mut c: Vec<BoundRef> = Vec::new();
+            c.push(BoundRef { var: x, side: BoundSide::Lower });
+            c.push(BoundRef { var: x, side: BoundSide::Upper });
+            proof {
+                assert(c@ =~= seq![BoundRef { var: x, side: BoundSide::Lower }, BoundRef { var: x, side: BoundSide::Upper }]);
+            }
+            self.br.nodes[n - 1].cur = true;
+            self.br.nodes[n - 1].owned = true;
+            self.br.nodes[n - 1].child = Ghost(ch);
+            self.br.pending = Some(c);
+            proof {
+                assert(ch[idx as int] == (if ceil {
+                    Bounds { lower: Some(gq), upper: nd.node@[idx as int].upper }
+                } else {
+                    Bounds { lower: nd.node@[idx as int].lower, upper: Some(gq) }
+                }));
+                assert(set_side(nd.node@, idx as int, ceil, side_of(ch[idx as int], ceil)) == ch);
+                assert(self.br.nodes@[n - 1].child@ == ch);
+                assert(node_ok(self.br.nodes@[n - 1], self.vars_s(), self.defs()));
+                self.lemma_top_changed(&b0);
+            }
+            return Ok(false);
+        }
+        let tighter = if ceil {
+            match &self.variables[idx].bounds.lower {
+                None => true,
+                Some(l) => matches!(l.compare(&q), std::cmp::Ordering::Less),
+            }
+        } else {
+            match &self.variables[idx].bounds.upper {
+                None => true,
+                Some(u) => matches!(q.compare(u), std::cmp::Ordering::Less),
+            }
+        };
+        if !tighter {
+            // The existing bound is at least as tight: the child's bounds are the node's.
+            self.br.nodes[n - 1].cur = true;
+            self.br.nodes[n - 1].owned = false;
+            self.br.nodes[n - 1].child = Ghost(nd.node@);
+            proof {
+                assert(node_ok(self.br.nodes@[n - 1], self.vars_s(), self.defs()));
+                self.lemma_top_changed(&b0);
+            }
+            return Ok(true);
+        }
+        let target = q.duplicate();
+        let mut slot = Some(q);
+        if ceil {
+            core::mem::swap(&mut self.variables[idx].bounds.lower, &mut slot);
+        } else {
+            core::mem::swap(&mut self.variables[idx].bounds.upper, &mut slot);
+        }
+        let ghost ch = set_side(nd.node@, idx as int, ceil, Some(gq));
+        self.br.nodes[n - 1].saved = slot;
+        self.br.nodes[n - 1].cur = true;
+        self.br.nodes[n - 1].owned = true;
+        self.br.nodes[n - 1].installed = true;
+        self.br.nodes[n - 1].child = Ghost(ch);
+        proof {
+            assert(bnds(self.vinfo()) =~= ch);
+            assert(set_side(nd.node@, idx as int, ceil, side_of(ch[idx as int], ceil)) == ch);
+            assert(node_ok(self.br.nodes@[n - 1], self.vars_s(), self.defs()));
+            self.lemma_top_changed(&b0);
+        }
+        // Keep a non-basic variable within its bounds: move it onto the new bound.
+        let out = if ceil {
+            matches!(self.variables[idx].val.compare(&target), std::cmp::Ordering::Less)
+        } else {
+            matches!(self.variables[idx].val.compare(&target), std::cmp::Ordering::Greater)
+        };
+        if out {
+            if let Owner::NonBasic(col) = self.variables[idx].owner {
+                self.update(col, &target)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// The top node changed only in its own fields, and the result satisfies the search
+    /// invariant: the frame lemma for the branch methods.
+    proof fn lemma_top_changed(&self, b0: &Basis)
+        requires
+            b0.inv(),
+            self.tableau == b0.tableau,
+            self.basic == b0.basic,
+            self.non_basic == b0.non_basic,
+            self.vars == b0.vars,
+            self.seen == b0.seen,
+            self.forms == b0.forms,
+            self.seed == b0.seed,
+            self.vals_fresh == b0.vals_fresh,
+            self.variables@.len() == b0.variables@.len(),
+            forall|i: int|
+                0 <= i < self.variables@.len() ==> (#[trigger] self.variables@[i]).val == b0.variables@[i].val
+                    && self.variables@[i].var == b0.variables@[i].var && self.variables@[i].owner == b0.variables@[i].owner,
+            self.br.nodes@.len() == b0.br.nodes@.len(),
+            self.br.nodes@.len() > 0,
+            self.br.tainted == b0.br.tainted,
+            forall|i: int| 0 <= i < self.br.nodes@.len() - 1 ==> #[trigger] self.br.nodes@[i] == b0.br.nodes@[i],
+            node_ok(self.br.nodes@[self.br.nodes@.len() - 1], self.vars_s(), self.defs()),
+            self.br.nodes@.len() > 1 ==> self.br.nodes@[self.br.nodes@.len() - 1].node@ == b0.br.nodes@[self.br.nodes@.len()
+                - 1].node@,
+            self.br.pending is Some ==> self.br.nodes@[self.br.nodes@.len() - 1].cur && int_inf(
+                self.defs(),
+                self.vars_s(),
+                self.br.nodes@[self.br.nodes@.len() - 1].child@,
+                self.br.pending->Some_0@,
+            ),
+            !self.br.tainted ==> bnds(self.vinfo()) == (if self.br.nodes@[self.br.nodes@.len() - 1].installed {
+                self.br.nodes@[self.br.nodes@.len() - 1].child@
+            } else {
+                self.br.nodes@[self.br.nodes@.len() - 1].node@
+            }),
+        ensures
+            self.inv(),
+    {
+        reveal(Basis::br_ok);
+        assert(self.defs() =~= b0.defs());
+        let n = self.br.nodes@.len();
+        let ns = self.br.nodes@;
+        let ns0 = b0.br.nodes@;
+        assert forall|i: int| 0 <= i < n implies node_ok(#[trigger] ns[i], self.vars_s(), self.defs()) by {
+            if i < n - 1 {
+                assert(ns[i] == ns0[i]);
+                assert(node_ok(ns0[i], b0.vars_s(), b0.defs()));
+            }
+        }
+        assert forall|i: int| 0 <= i < n - 1 implies (#[trigger] ns[i]).cur && (ns[i].installed || !ns[i].owned) && ns[i + 1].node@
+            == ns[i].child@ by {
+            assert(ns[i] == ns0[i]);
+            assert(ns0[i].cur && (ns0[i].installed || !ns0[i].owned) && ns0[i + 1].node@ == ns0[i].child@);
+            if i + 1 < n - 1 {
+                assert(ns[i + 1] == ns0[i + 1]);
+            }
+        }
+        if self.vals_fresh {
+            assert forall|i: int| 0 <= i < self.vinfo().len() implies #[trigger] b0.xr()(i) == self.xr()(i) && b0.xi()(i)
+                == self.xi()(i) by {
+                assert(self.variables@[i].val == b0.variables@[i].val);
+            }
+            lemma_rows_hold_ext(b0.tab(), b0.basic_s(), b0.nb_s(), self.vinfo().len() as int, b0.xr(), self.xr());
+            lemma_rows_hold_ext(b0.tab(), b0.basic_s(), b0.nb_s(), self.vinfo().len() as int, b0.xi(), self.xi());
+        }
+        assert forall|i: int| 0 <= i < self.vinfo().len() implies (#[trigger] self.vinfo()[i]).var == self.vars_s()[i] by {
+            assert(self.variables@[i].var == b0.variables@[i].var);
+        }
+    }
+
+    /// The top node's current child's relaxation is infeasible, with `row` the row of a basic
+    /// variable that cannot be brought within its bounds: its conflict ([`Self::conflict`]) is
+    /// the child's.
+    pub fn branch_leaf(&mut self, row: usize) -> (r: SolverResult<()>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).defs() == old(self).defs(),
+            final(self).vars_s() == old(self).vars_s(),
+    {
+        let n = self.br.nodes.len();
+        if n == 0 || self.br.pending.is_some() || self.br.tainted {
+            return Err(solver_error("branch: no open child"));
+        }
+        let top = &self.br.nodes[n - 1];
+        if !top.cur || (top.owned && !top.installed) {
+            return Err(solver_error("branch: no open child"));
+        }
+        let c = self.conflict(row)?;
+        let ghost b0 = *self;
+        proof {
+            reveal(Basis::br_ok);
+            self.lemma_infeasible_int(c@);
+            let nd = self.br.nodes@[n - 1];
+            assert(node_ok(nd, self.vars_s(), self.defs()));
+            assert(bnds(self.vinfo()) == nd.child@);
+        }
+        self.br.pending = Some(c);
+        proof {
+            self.lemma_top_changed(&b0);
+        }
+        Ok(())
+    }
+
+    /// Put back the bound the top node's branch bound replaced.
+    fn restore_top(&mut self)
+        requires
+            old(self).inv(),
+            old(self).br.nodes@.len() > 0,
+            old(self).br.pending is Some ==> old(self).br.nodes@[old(self).br.nodes@.len() - 1].cur,
+        ensures
+            final(self).inv(),
+            final(self).defs() == old(self).defs(),
+            final(self).vars_s() == old(self).vars_s(),
+            final(self).br.nodes@.len() == old(self).br.nodes@.len(),
+            final(self).br.pending == old(self).br.pending,
+            final(self).br.tainted == old(self).br.tainted,
+            !final(self).br.nodes@[final(self).br.nodes@.len() - 1].installed,
+            forall|i: int| 0 <= i < final(self).br.nodes@.len() - 1 ==> #[trigger] final(self).br.nodes@[i] == old(self).br.nodes@[i],
+            final(self).br.nodes@[final(self).br.nodes@.len() - 1].node@ == old(self).br.nodes@[old(self).br.nodes@.len() - 1].node@,
+            final(self).br.nodes@[final(self).br.nodes@.len() - 1].child@ == old(self).br.nodes@[old(self).br.nodes@.len()
+                - 1].child@,
+            final(self).br.nodes@[final(self).br.nodes@.len() - 1].cur == old(self).br.nodes@[old(self).br.nodes@.len() - 1].cur,
+            final(self).br.nodes@[final(self).br.nodes@.len() - 1].owned == old(self).br.nodes@[old(self).br.nodes@.len()
+                - 1].owned,
+            final(self).br.nodes@[final(self).br.nodes@.len() - 1].ceil == old(self).br.nodes@[old(self).br.nodes@.len() - 1].ceil,
+            final(self).br.nodes@[final(self).br.nodes@.len() - 1].idx == old(self).br.nodes@[old(self).br.nodes@.len() - 1].idx,
+            final(self).br.nodes@[final(self).br.nodes@.len() - 1].k == old(self).br.nodes@[old(self).br.nodes@.len() - 1].k,
+            final(self).br.nodes@[final(self).br.nodes@.len() - 1].floor == old(self).br.nodes@[old(self).br.nodes@.len() - 1].floor,
+            final(self).br.nodes@[final(self).br.nodes@.len() - 1].floor_conflict == old(self).br.nodes@[old(self).br.nodes@.len()
+                - 1].floor_conflict,
+    {
+        let n = self.br.nodes.len();
+        if !self.br.nodes[n - 1].installed {
+            return ;
+        }
+        let ghost b0 = *self;
+        let ghost nd = b0.br.nodes@[n - 1];
+        proof {
+            reveal(Basis::br_ok);
+            assert(node_ok(nd, self.vars_s(), self.defs()));
+        }
+        let idx = self.br.nodes[n - 1].idx;
+        let ceil = self.br.nodes[n - 1].ceil;
+        let mut slot: Option<QDelta> = None;
+        core::mem::swap(&mut self.br.nodes[n - 1].saved, &mut slot);
+        if ceil {
+            core::mem::swap(&mut self.variables[idx].bounds.lower, &mut slot);
+        } else {
+            core::mem::swap(&mut self.variables[idx].bounds.upper, &mut slot);
+        }
+        self.br.nodes[n - 1].installed = false;
+        proof {
+            reveal(Basis::br_ok);
+            let i = idx as int;
+            assert(nd.child@ == set_side(nd.node@, i, ceil, side_of(nd.child@[i], ceil)));
+            assert(self.vinfo()[i].bounds == (if ceil {
+                Bounds { lower: nd.saved, upper: b0.vinfo()[i].bounds.upper }
+            } else {
+                Bounds { lower: b0.vinfo()[i].bounds.lower, upper: nd.saved }
+            }));
+            if !self.br.tainted {
+                assert(bnds(b0.vinfo()) == nd.child@);
+                assert forall|j: int| 0 <= j < bnds(self.vinfo()).len() implies #[trigger] bnds(self.vinfo())[j] == nd.node@[j] by {
+                    assert(bnds(b0.vinfo())[j] == nd.child@[j]);
+                    if j != i {
+                        assert(self.vinfo()[j] == b0.vinfo()[j]);
+                    }
+                }
+                assert(bnds(self.vinfo()) =~= nd.node@);
+            }
+            assert(node_ok(self.br.nodes@[n - 1], self.vars_s(), self.defs()));
+            self.lemma_top_changed(&b0);
+        }
+    }
+
+    /// The top node's current child is done (pruned with its conflict): put back the bound its
+    /// branch bound replaced, if it was installed.
+    pub fn branch_restore(&mut self) -> (r: SolverResult<()>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).defs() == old(self).defs(),
+            final(self).vars_s() == old(self).vars_s(),
+    {
+        let n = self.br.nodes.len();
+        if n == 0 || self.br.pending.is_none() {
+            return Err(solver_error("branch: no finished child"));
+        }
+        proof {
+            reveal(Basis::br_ok);
+        }
+        self.restore_top();
+        Ok(())
+    }
+
+    /// Combine the conflict of the top node's current child (already restored) into the node:
+    /// * a child whose bounds are the node's, or whose conflict does not cite its branch bound,
+    ///   prunes the node with that conflict (`lemma_drop_branch`);
+    /// * a floor child whose conflict cites `U(x)` is kept, and the ceil child is next
+    ///   ([`BranchNext::Ceil`]);
+    /// * a ceil child whose conflict cites `L(x)` prunes the node with the floor conflict without
+    ///   `U(x)` and the ceil conflict without `L(x)` (`lemma_resolve`).
+    ///
+    /// A pruned node is closed, and its conflict becomes its parent's current child's
+    /// ([`BranchNext::Up`]) or, for the root, is returned ([`BranchNext::Root`]). Verified: the
+    /// root's conflict is an integer conflict of the bounds the search started from, which are
+    /// the current bounds again.
+    pub fn branch_combine(&mut self) -> (r: SolverResult<BranchNext>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).defs() == old(self).defs(),
+            final(self).vars_s() == old(self).vars_s(),
+            r matches Ok(BranchNext::Root(c)) ==> final(self).int_infeasible(c@) && final(self).depth() == 0,
+    {
+        let n = self.br.nodes.len();
+        if n == 0 || self.br.pending.is_none() {
+            return Err(solver_error("branch: no conflict to combine"));
+        }
+        if !self.br.nodes[n - 1].cur || self.br.nodes[n - 1].installed {
+            return Err(solver_error("branch: the child is not finished"));
+        }
+        let ghost b0 = *self;
+        let ghost nd = b0.br.nodes@[n - 1];
+        let ghost pc = b0.br.pending->Some_0;
+        proof {
+            reveal(Basis::br_ok);
+            assert(node_ok(nd, self.vars_s(), self.defs()));
+        }
+        let mut p: Option<Vec<BoundRef>> = None;
+        core::mem::swap(&mut self.br.pending, &mut p);
+        let c = match p {
+            Some(c) => c,
+            None => {
+                return Err(solver_error("branch: no conflict to combine"));
+            },
+        };
+        let idx = self.br.nodes[n - 1].idx;
+        let ceil = self.br.nodes[n - 1].ceil;
+        let owned = self.br.nodes[n - 1].owned;
+        let x = self.vars[idx];
+        let bref = BoundRef { var: x, side: if ceil { BoundSide::Lower } else { BoundSide::Upper } };
+        proof {
+            assert(bref == branch_ref(self.vars_s()[idx as int], ceil));
+            assert(unique_at(self.vars_s(), idx as int)) by {
+                assert forall|j: int| 0 <= j < self.vars_s().len() && j != idx implies #[trigger] self.vars_s()[j] != self.vars_s()[idx as int] by {
+                    assert(self.vars_s()[j].id != self.vars_s()[idx as int].id);
+                }
+            }
+        }
+        let cites = owned && refs_contains(&c, bref);
+        if cites && !ceil {
+            let ghost ch = nd.child@;
+            self.br.nodes[n - 1].floor_conflict = c;
+            self.br.nodes[n - 1].floor = Ghost(ch);
+            self.br.nodes[n - 1].ceil = true;
+            self.br.nodes[n - 1].cur = false;
+            self.br.nodes[n - 1].owned = false;
+            proof {
+                self.lemma_top_changed(&b0);
+            }
+            return Ok(BranchNext::Ceil);
+        }
+        let ghost defs = self.defs();
+        let ghost vars = self.vars_s();
+        let r = if cites {
+            let lower_x = BoundRef { var: x, side: BoundSide::Lower };
+            let upper_x = BoundRef { var: x, side: BoundSide::Upper };
+            let r = union_except(&self.br.nodes[n - 1].floor_conflict, upper_x, &c, lower_x);
+            proof {
+                let i = idx as int;
+                let qf = side_of(nd.floor@[i], false)->Some_0;
+                let qc = side_of(nd.child@[i], true)->Some_0;
+                assert(branch_ref(vars[i], false) == upper_x);
+                assert(branch_ref(vars[i], true) == lower_x);
+                lemma_resolve(defs, vars, nd.node@, i, ibig_val(nd.k), qf, qc, nd.floor_conflict@, c@, r@);
+            }
+            r
+        } else {
+            proof {
+                if owned {
+                    lemma_drop_branch(defs, vars, nd.node@, idx as int, ceil, side_of(nd.child@[idx as int], ceil), c@);
+                }
+            }
+            c
+        };
+        // The node is pruned with `r`: close it.
+        self.br.nodes.pop();
+        proof {
+            assert(int_inf(defs, vars, nd.node@, r@));
+            assert(self.defs() =~= b0.defs());
+            let ns = self.br.nodes@;
+            assert(ns =~= b0.br.nodes@.drop_last());
+            assert forall|i: int| 0 <= i < ns.len() implies node_ok(#[trigger] ns[i], self.vars_s(), self.defs()) by {
+                assert(ns[i] == b0.br.nodes@[i]);
+            }
+            assert forall|i: int| 0 <= i < ns.len() - 1 implies (#[trigger] ns[i]).cur && (ns[i].installed || !ns[i].owned)
+                && ns[i + 1].node@ == ns[i].child@ by {
+                assert(ns[i] == b0.br.nodes@[i]);
+                assert(ns[i + 1] == b0.br.nodes@[i + 1]);
+            }
+            if n > 1 {
+                let pn = b0.br.nodes@[n - 2];
+                assert(pn.cur && (pn.installed || !pn.owned) && nd.node@ == pn.child@);
+                assert(node_ok(pn, vars, defs));
+            }
+        }
+        if n == 1 {
+            if self.br.tainted {
+                return Err(solver_error("branch: a bound changed during the search"));
+            }
+            return Ok(BranchNext::Root(r));
+        }
+        self.br.pending = Some(r);
+        Ok(BranchNext::Up)
+    }
+
+    /// Close every open node, putting back the bounds their branch bounds replaced (the search
+    /// found a solution, ran out of budget, or failed).
+    pub fn branch_abort(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).defs() == old(self).defs(),
+            final(self).vars_s() == old(self).vars_s(),
+            final(self).depth() == 0,
+    {
+        let ghost b00 = *self;
+        self.br.pending = None;
+        proof {
+            reveal(Basis::br_ok);
+            Self::lemma_br_keep_pending(&b00, self);
+        }
+        while self.br.nodes.len() > 0
+            invariant
+                self.inv(),
+                self.br.pending is None,
+                self.defs() == b00.defs(),
+                self.vars_s() == b00.vars_s(),
+            decreases self.br.nodes@.len(),
+        {
+            self.restore_top();
+            self.pop_top();
+        }
+    }
+
+    /// Close the top node, whose branch bound is not installed, with no pending conflict.
+    fn pop_top(&mut self)
+        requires
+            old(self).inv(),
+            old(self).br.nodes@.len() > 0,
+            old(self).br.pending is None,
+            !old(self).br.nodes@[old(self).br.nodes@.len() - 1].installed,
+        ensures
+            final(self).inv(),
+            final(self).defs() == old(self).defs(),
+            final(self).vars_s() == old(self).vars_s(),
+            final(self).br.pending is None,
+            final(self).br.nodes@.len() == old(self).br.nodes@.len() - 1,
+    {
+        let ghost b0 = *self;
+        let ghost n = self.br.nodes@.len();
+        self.br.nodes.pop();
+        proof {
+            reveal(Basis::br_ok);
+            let ns = self.br.nodes@;
+            let nd = b0.br.nodes@[n - 1];
+            assert(ns =~= b0.br.nodes@.drop_last());
+            assert(self.defs() =~= b0.defs());
+            assert forall|i: int| 0 <= i < ns.len() implies node_ok(#[trigger] ns[i], self.vars_s(), self.defs()) by {
+                assert(ns[i] == b0.br.nodes@[i]);
+            }
+            assert forall|i: int| 0 <= i < ns.len() - 1 implies (#[trigger] ns[i]).cur && (ns[i].installed || !ns[i].owned)
+                && ns[i + 1].node@ == ns[i].child@ by {
+                assert(ns[i] == b0.br.nodes@[i]);
+                assert(ns[i + 1] == b0.br.nodes@[i + 1]);
+            }
+            if n > 1 {
+                let pn = b0.br.nodes@[n - 2];
+                assert(pn.cur && (pn.installed || !pn.owned) && nd.node@ == pn.child@);
+                assert(node_ok(pn, self.vars_s(), self.defs()));
+            }
+        }
+    }
+
+    /// Dropping the pending conflict keeps the search invariant.
+    proof fn lemma_br_keep_pending(b0: &Basis, b1: &Basis)
+        requires
+            b0.inv(),
+            b1.tableau == b0.tableau,
+            b1.basic == b0.basic,
+            b1.non_basic == b0.non_basic,
+            b1.vars == b0.vars,
+            b1.seen == b0.seen,
+            b1.forms == b0.forms,
+            b1.seed == b0.seed,
+            b1.vals_fresh == b0.vals_fresh,
+            b1.variables == b0.variables,
+            b1.br.nodes == b0.br.nodes,
+            b1.br.tainted == b0.br.tainted,
+            b1.br.pending is None,
+        ensures
+            b1.inv(),
+    {
+        reveal(Basis::br_ok);
+        assert(b1.defs() =~= b0.defs());
     }
 }
 

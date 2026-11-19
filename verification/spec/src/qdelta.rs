@@ -466,6 +466,31 @@ pub proof fn lemma_qis_int(x: QD)
     lemma_rfloor(x.rat);
 }
 
+/// An integer is at most `k` or at least `k + 1`: the two sides of a branch on an integer
+/// variable lose no integer value.
+pub proof fn lemma_qd_int_split(r: Rat, k: int)
+    requires
+        r.wf(),
+        ris_int(r),
+    ensures
+        qle(qof(r), qof(rat(k))) || qle(qof(rat(k + 1)), qof(r)),
+{
+    let f = rfloor(r);
+    lemma_rfloor(r);
+    lemma_rat_int(f, k);
+    lemma_rat_int(k + 1, f);
+    lemma_req_symm(r, rat(f));
+    lemma_req_refl(rat(k));
+    lemma_req_refl(rat(k + 1));
+    if f <= k {
+        lemma_rle_cong(rat(f), r, rat(k), rat(k));
+        lemma_qd_embed(r, rat(k));
+    } else {
+        lemma_rle_cong(rat(k + 1), rat(k + 1), rat(f), r);
+        lemma_qd_embed(rat(k + 1), r);
+    }
+}
+
 /// The infinitesimal part of an instantiation vanishes when it is zero.
 pub proof fn lemma_qinst_rat(x: QD, d: Rat)
     requires

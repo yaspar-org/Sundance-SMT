@@ -22,7 +22,8 @@ use crate::arithmetic::lia::stats::Stats;
 use crate::arithmetic::lia::tableau::{Tableau, TableauKind};
 use crate::arithmetic::lia::types::Rational;
 use crate::arithmetic::lia::variables::{Owner, Var, VarInfo, VarType};
-use crate::verified::basis::{Basis, Snapshot, crosses_lower, crosses_upper};
+use crate::verified::basis::{Basis, BranchNext, Snapshot, crosses_lower, crosses_upper};
+use dashu::Integer;
 use dashu::base::Abs;
 
 /// Linear arithmetic solver state
@@ -47,6 +48,16 @@ enum SimplexStepResult {
     Infeasible(Var),
     /// Simplex problem status is still unknown
     Unknown,
+}
+
+/// The outcome of [`LRASolver::solve_relaxation`].
+#[derive(Debug)]
+pub enum RelaxOutcome {
+    /// The relaxation is feasible.
+    Feasible,
+    /// The relaxation is infeasible: the row of a basic variable that violates a bound and
+    /// cannot be moved back.
+    Infeasible(usize),
 }
 
 /// Whether a basic variable needs to increase (below lower bound)
@@ -868,15 +879,21 @@ impl LRASolver {
 
     /// Perform the general simplex algorithm to find a feasible solution.
     pub fn solve(&mut self) -> SolverResult<SolverReturn> {
-        self.solve_with_bound_conflict().map(|(ret, _)| ret)
+        let (stats, outcome) = self.solve_relaxation()?;
+        let decision = match outcome {
+            RelaxOutcome::Feasible => SolverDecision::FEASIBLE(self.compute_assignment()),
+            RelaxOutcome::Infeasible(row) => {
+                SolverDecision::INFEASIBLE(self.compute_conflict(row)?.vars())
+            }
+        };
+        Ok(SolverReturn::new(decision, stats))
     }
 
-    /// Like [`Self::solve`], but an infeasible result also returns the conflict as the set of
-    /// bounds it depends on, recording which side of each variable's bounds is involved. `None`
-    /// unless the decision is `INFEASIBLE`.
-    pub fn solve_with_bound_conflict(
-        &mut self,
-    ) -> SolverResult<(SolverReturn, Option<Conflict<BoundRef>>)> {
+    /// Run the simplex to completion. An infeasible result gives the row of a basic variable
+    /// that violates a bound and cannot be moved back (`compute_conflict` explains it);
+    /// branch-and-bound passes it to [`Basis::branch_leaf`]. Neither the model nor the conflict
+    /// is computed here.
+    pub fn solve_relaxation(&mut self) -> SolverResult<(Stats, RelaxOutcome)> {
         self.num_simplex_steps = 0;
         loop {
             debug_println!(
@@ -887,56 +904,50 @@ impl LRASolver {
             );
 
             self.update_pivot_heuristic(); // possibly switch heuristics based on the current solver state.
-            match self.step_simplex() {
-                Ok(SimplexStepResult::Unknown) => {
+            let outcome = match self.step_simplex()? {
+                SimplexStepResult::Unknown => {
                     self.num_simplex_steps += 1;
+                    continue;
                 }
-                Ok(SimplexStepResult::Feasible) => {
-                    let assg = self.compute_assignment();
-                    debug_println!(
-                        21,
-                        0,
-                        "lia::lra_solver::solve: simplex complete, Feasible, num iterations = {}",
-                        self.num_simplex_steps
-                    );
-                    let stats = Stats {
-                        num_lra_solve: 1,
-                        num_simplex_steps: self.num_simplex_steps,
-                    };
-                    return Ok((
-                        SolverReturn::new(SolverDecision::FEASIBLE(assg), stats),
-                        None,
-                    ));
+                SimplexStepResult::Feasible => RelaxOutcome::Feasible,
+                SimplexStepResult::Infeasible(v) => {
+                    let var_info = &self.variables()[*self.var_to_idx.get(&v).unwrap()];
+                    match var_info.is_basic() {
+                        Some(row) => RelaxOutcome::Infeasible(row),
+                        None => {
+                            return Err(SolverError(
+                                "compute_conflict: expected basic variable".to_string(),
+                            ));
+                        }
+                    }
                 }
-                Ok(SimplexStepResult::Infeasible(v)) => {
-                    let conflict = self.compute_conflict(v)?;
-                    debug_println!(
-                        21,
-                        0,
-                        "lia::lra_solver::solve: simplex complete, Infeasible, num iterations = {}",
-                        self.num_simplex_steps
-                    );
-                    let stats = Stats {
-                        num_lra_solve: 1,
-                        num_simplex_steps: self.num_simplex_steps,
-                    };
-                    return Ok((
-                        SolverReturn::new(SolverDecision::INFEASIBLE(conflict.vars()), stats),
-                        Some(conflict),
-                    ));
-                }
-                Err(e) => return Err(e),
-            }
+            };
+            debug_println!(
+                21,
+                0,
+                "lia::lra_solver::solve: simplex complete, {}, num iterations = {}",
+                if matches!(outcome, RelaxOutcome::Feasible) {
+                    "Feasible"
+                } else {
+                    "Infeasible"
+                },
+                self.num_simplex_steps
+            );
+            let stats = Stats {
+                num_lra_solve: 1,
+                num_simplex_steps: self.num_simplex_steps,
+            };
+            return Ok((stats, outcome));
         }
     }
 
     /// If the solver is in an INFEASIBLE state, return a set of bounds that implies the
     /// conflict.
     ///
-    /// `var` is a basic variable violating one of its bounds whose row admits no pivot. With
-    /// the row `var = sum_j a_j * x_j`, every non-basic `x_j` with `a_j != 0` sits at the bound
-    /// that blocks moving `var` back towards its violated bound, so the conflict is that bound
-    /// of `var` together with, for each `x_j`:
+    /// `row` is the row of a basic variable `var` violating one of its bounds whose row admits
+    /// no pivot. With the row `var = sum_j a_j * x_j`, every non-basic `x_j` with `a_j != 0`
+    /// sits at the bound that blocks moving `var` back towards its violated bound, so the
+    /// conflict is that bound of `var` together with, for each `x_j`:
     /// - `var` below its lower bound: `U(x_j)` if `a_j > 0`, `L(x_j)` if `a_j < 0`;
     /// - `var` above its upper bound: `L(x_j)` if `a_j > 0`, `U(x_j)` if `a_j < 0`.
     ///
@@ -945,17 +956,50 @@ impl LRASolver {
     /// Verified ([`Basis::conflict`]): no rational valuation satisfying the slack definitions
     /// satisfies every cited bound. The basis checks that each cited non-basic variable is at the
     /// cited bound, and errors otherwise (never seen).
-    fn compute_conflict(&self, var: Var) -> SolverResult<Conflict<BoundRef>> {
-        let var_info = &self.variables()[*self.var_to_idx.get(&var).unwrap()];
-        let row = match var_info.is_basic() {
-            Some(r) => r,
-            None => {
-                return Err(SolverError(
-                    "compute_conflict: expected basic variable".to_string(),
-                ));
-            }
-        };
+    fn compute_conflict(&self, row: usize) -> SolverResult<Conflict<BoundRef>> {
         Ok(self.basis.conflict(row)?.into_iter().collect())
+    }
+
+    /// Open a branch-and-bound node on the integer variable `x` with floor bound `k`
+    /// ([`Basis::branch_push`]).
+    pub fn branch_push(&mut self, x: &Var, k: Integer) -> SolverResult<()> {
+        let idx = *self
+            .var_to_idx
+            .get(x)
+            .ok_or(SolverError(format!("variable {0:?} does not exist", x)))?;
+        self.basis.branch_push(idx, k)
+    }
+
+    /// Assert the bound of the top node's next child ([`Basis::branch_install`]); `false` if it
+    /// crosses the opposite bound, which prunes the child at once.
+    pub fn branch_install(&mut self) -> SolverResult<bool> {
+        self.basis.branch_install()
+    }
+
+    /// The current child's relaxation is infeasible at `row` ([`Basis::branch_leaf`]).
+    pub fn branch_leaf(&mut self, row: usize) -> SolverResult<()> {
+        self.basis.branch_leaf(row)
+    }
+
+    /// Put back the bound the current child's branch bound replaced ([`Basis::branch_restore`]).
+    pub fn branch_restore(&mut self) -> SolverResult<()> {
+        self.basis.branch_restore()
+    }
+
+    /// Combine the current child's conflict into the top node ([`Basis::branch_combine`]).
+    pub fn branch_combine(&mut self) -> SolverResult<BranchNext> {
+        self.basis.branch_combine()
+    }
+
+    /// Close every open branch-and-bound node, putting back their bounds
+    /// ([`Basis::branch_abort`]).
+    pub fn branch_abort(&mut self) {
+        self.basis.branch_abort()
+    }
+
+    /// The number of open branch-and-bound nodes.
+    pub fn branch_depth(&self) -> usize {
+        self.basis.branch_depth()
     }
 
     /// Attempt to round non-basic integer variables to the nearest integer value and check

@@ -94,6 +94,9 @@ pub mod sparse;
 // The verified basis of the simplex: the tableau rows are identities implied by the definitions.
 #[allow(dead_code)]
 pub mod basis;
+// The meaning of branch-and-bound conflicts, and the soundness of combining them.
+#[cfg(verus_only)]
+pub mod branch;
 // The yaspar-ir trust layer.
 #[allow(dead_code)]
 pub mod yaspar_spec;

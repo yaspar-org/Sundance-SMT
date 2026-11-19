@@ -6,17 +6,18 @@
 //! The [LIRASolver] is a wrapper around [LRASolver] which manages solver state for mixed
 //! integer and real arithmetic problems.
 
-use dashu::{Integer, Rational};
+use dashu::Rational;
 
 use crate::arithmetic::lia::config::SolverConfig;
 use crate::arithmetic::lia::lra_solver::LRASolver;
-use crate::arithmetic::lia::qdelta::QDelta;
+use crate::arithmetic::lia::lra_solver::RelaxOutcome;
 use crate::arithmetic::lia::solver_result::{
-    Assignment, BoundRef, Conflict, SolverDecision, SolverResult, SolverReturn,
+    Assignment, BoundRef, Conflict, SolverDecision, SolverError, SolverResult, SolverReturn,
 };
 use crate::arithmetic::lia::stats::Stats;
 use crate::arithmetic::lia::variables::{Var, VarType};
 use crate::debug_println;
+use crate::verified::basis::BranchNext;
 use std::time::Instant;
 
 /// Outcome of exploring one node of the branch-and-bound tree.
@@ -29,59 +30,39 @@ enum NodeOutcome {
     /// A rational assignment satisfying every integrality constraint in scope. The search
     /// short-circuits on the first one found.
     Feasible(Assignment<Var>),
-    /// The subtree rooted at this node is infeasible; the [`Conflict`] is a subset of the
-    /// asserted bounds that explains why.
-    ///
-    /// Each [`BoundRef`] refers to the bound on that side of the variable asserted closest to
-    /// this node: on the path from the root, every branch bound on `x` is strictly tighter than
-    /// the earlier bounds on the same side, so it is the one the LRA solver used. A node therefore
-    /// owns exactly the bound it asserts, and once it is done with its children, the bounds left
-    /// in their conflicts that name the same variable refer to bounds asserted further up.
-    Pruned(Conflict<BoundRef>),
+    /// The subtree rooted at this node is infeasible. Its conflict is held by the verified basis
+    /// (`Basis::branch_combine`), which combines it into the parent node.
+    Pruned,
     /// The search hit a resource limit (LRA-solve budget or maximum depth) before proving
     /// feasibility or infeasibility.
     Unknown,
 }
 
-/// Which side of a branch to assert for an integer variable `x` currently sitting at a
-/// fractional value `v`. The two sides partition the integers: `x <= floor(v)` or
-/// `x >= ceil(v)`, so together they lose no integer solutions.
-#[derive(Clone, Copy)]
-enum BranchSide {
-    /// Assert `x <= floor(v)` as an upper bound.
-    Floor,
-    /// Assert `x >= ceil(v)` as a lower bound.
-    Ceil,
-}
-
-impl BranchSide {
-    /// The bound on `x` asserted by this side of the branch.
-    fn bound_ref(self, x: Var) -> BoundRef {
-        match self {
-            BranchSide::Floor => BoundRef::upper(x),
-            BranchSide::Ceil => BoundRef::lower(x),
-        }
-    }
+/// The outcome of a whole branch-and-bound search.
+enum BranchResult {
+    /// An assignment satisfying every integrality constraint.
+    Feasible(Assignment<Var>),
+    /// The root is pruned: no integer solution within the bounds the search started from
+    /// (verified, `Basis::branch_combine`).
+    Infeasible(Conflict<BoundRef>),
+    /// A resource limit was hit.
+    Unknown,
 }
 
 /// One node of the branch-and-bound search, held on an explicit heap stack rather than the
 /// call stack (see [`LIRASolver::branch_iterative`]). Each frame records where it is in
 /// exploring its two children so the search can be suspended and resumed as the stack grows
 /// and shrinks.
+///
+/// The frame is the search control only: the node's branch variable, its branch bounds and its
+/// children's conflicts are kept, in step with this stack, by the verified basis of the LRA
+/// solver (`Basis::branch_push` and the other `branch_*` methods), which puts the bounds in place
+/// and back and combines the conflicts.
 struct BranchFrame {
-    /// The fractional integer variable this node branches on.
-    x: Var,
-    /// Upper bound for the floor branch (`x <= floor_bound`).
-    floor_bound: Integer,
-    /// Lower bound for the ceil branch (`x >= ceil_bound`).
-    ceil_bound: Integer,
     /// Distance from the root; drives the depth guard in [`LIRASolver::over_budget`].
     depth: usize,
     /// Which child this frame is about to explore or is currently waiting on.
     stage: Stage,
-    /// The floor branch's conflict, kept while the ceil branch runs so the two can be
-    /// resolved on `x`'s branch bounds once both branches are pruned.
-    floor_conflict: Option<Conflict<BoundRef>>,
     /// LRA backtrack level to restore once the currently-awaited child completes. `None`
     /// when no bound is outstanding (the child finished without recursing, or none started).
     pending_level: Option<usize>,
@@ -211,9 +192,11 @@ impl LIRASolver {
                 debug_println!(21, 0, "lia::lira_solver: starting branch-and-bound");
                 let outcome = self.branch_iterative(0)?;
                 Ok(self.finish(match outcome {
-                    NodeOutcome::Feasible(assg) => SolverDecision::FEASIBLE(assg),
-                    NodeOutcome::Pruned(conflict) => SolverDecision::INFEASIBLE(conflict.vars()),
-                    NodeOutcome::Unknown => SolverDecision::UNKNOWN,
+                    BranchResult::Feasible(assg) => SolverDecision::FEASIBLE(assg),
+                    BranchResult::Infeasible(conflict) => {
+                        SolverDecision::INFEASIBLE(conflict.vars())
+                    }
+                    BranchResult::Unknown => SolverDecision::UNKNOWN,
                 }))
             }
         }
@@ -227,11 +210,12 @@ impl LIRASolver {
     /// the OS thread stack, [`SolverConfig::max_branch_depth`] can be set far higher than a
     /// recursive version could safely tolerate.
     ///
-    /// The per-node combine rules are unchanged from the recursive form:
+    /// The per-node combine rules (`Basis::branch_combine`, verified):
     /// - either child feasible -> propagate it up (the search is done),
     /// - either child pruned by a conflict not mentioning the bound it asserted on `x`
-    ///   (`U(x)` for floor, `L(x)` for ceil) -> that conflict alone proves this node
-    ///   infeasible, so the other branch is irrelevant and skipped,
+    ///   (`U(x)` for floor, `L(x)` for ceil), or a child whose bound was already in place ->
+    ///   that conflict alone proves this node infeasible, so the other branch is irrelevant and
+    ///   skipped,
     /// - both children pruned -> resolve the two conflicts on the branch bounds (drop `U(x)`
     ///   from the floor conflict and `L(x)` from the ceil conflict, union the rest), yielding
     ///   this node's conflict.
@@ -240,14 +224,30 @@ impl LIRASolver {
     /// branched on again further down the same path. A conflict found below can then depend on
     /// a bound on `x` asserted by a node above this one, which must survive the resolution here.
     ///
-    /// The LRA solver is still driven incrementally with the same
-    /// set_backtrack/assert/solve/backtrack discipline the recursion used: every bound
-    /// asserted on the way down is undone on the way back up, in strict LIFO order.
-    fn branch_iterative(&mut self, root_depth: usize) -> SolverResult<NodeOutcome> {
+    /// The branch bounds are put in place and back by the verified basis, in strict LIFO
+    /// order, and every bound asserted on the way down is undone on the way back up. The LRA
+    /// solver's set_backtrack/backtrack pairs around each child only restore its assignment.
+    /// Verified: the root's conflict is an integer conflict of the bounds the search started
+    /// from (`Basis::int_infeasible`).
+    fn branch_iterative(&mut self, root_depth: usize) -> SolverResult<BranchResult> {
+        // Close anything a failed earlier search left open.
+        self.lra_solver.branch_abort();
+        let result = self.branch_from(root_depth);
+        if result.is_err() {
+            // Put the branch bounds back before reporting the error.
+            self.lra_solver.branch_abort();
+        }
+        result
+    }
+
+    fn branch_from(&mut self, root_depth: usize) -> SolverResult<BranchResult> {
         let mut stack: Vec<BranchFrame> = Vec::new();
         match self.descend(root_depth)? {
             // The root relaxation is already integral (or otherwise decided) — no branching.
-            Descent::Solved(outcome) => Ok(outcome),
+            Descent::Solved(NodeOutcome::Feasible(assg)) => Ok(BranchResult::Feasible(assg)),
+            Descent::Solved(_) => Err(SolverError(
+                "branch-and-bound: the root was decided without branching".to_string(),
+            )),
             Descent::Branch(frame) => {
                 stack.push(frame);
                 self.run(&mut stack)
@@ -262,19 +262,21 @@ impl LIRASolver {
     ///
     /// `child` carries the outcome bubbling up from the most-recently-finished node to the
     /// frame that explored it; it is consumed by the `Await*` stages and, once the stack is
-    /// empty, holds the root's outcome.
-    fn run(&mut self, stack: &mut Vec<BranchFrame>) -> SolverResult<NodeOutcome> {
+    /// empty, holds the root's outcome. `root` receives the root's conflict from the basis.
+    fn run(&mut self, stack: &mut Vec<BranchFrame>) -> SolverResult<BranchResult> {
         let mut child: Option<NodeOutcome> = None;
+        let mut root: Option<Conflict<BoundRef>> = None;
 
         while let Some(top) = stack.len().checked_sub(1) {
             // Once a node is Feasible or Unknown, every frame above it only passes that outcome
-            // up. Undo all their branch bounds with one backtrack to the outermost pending level
-            // instead of one assignment restore per frame: after a deadline, a deep stack would
-            // otherwise take long to unwind.
+            // up. Undo all their branch bounds at once and restore the assignment with one
+            // backtrack to the outermost pending level instead of one per frame: after a
+            // deadline, a deep stack would otherwise take long to unwind.
             if matches!(
                 child,
                 Some(NodeOutcome::Feasible(_)) | Some(NodeOutcome::Unknown)
             ) {
+                self.lra_solver.branch_abort();
                 if let Some(level) = stack.iter().filter_map(|f| f.pending_level).min() {
                     self.lra_solver.backtrack(level);
                 }
@@ -282,158 +284,107 @@ impl LIRASolver {
                 break;
             }
             match stack[top].stage {
-                // Explore the floor branch: x <= floor(val).
-                Stage::ExploreFloor => {
-                    let (x, bound, depth) = (
-                        stack[top].x,
-                        stack[top].floor_bound.clone(),
-                        stack[top].depth,
-                    );
-                    match self.step(x, BranchSide::Floor, bound, depth)? {
-                        // Floor branch finished without recursing. Combine at this node.
+                // Explore the floor branch (x <= floor(val)) or the ceil branch (x >= ceil(val)).
+                Stage::ExploreFloor | Stage::ExploreCeil => {
+                    let depth = stack[top].depth;
+                    match self.step(depth)? {
+                        // The branch finished without recursing. Combine at this node.
                         ExploreStep::Done(outcome) => {
-                            Self::combine_floor(stack, &mut child, outcome)
+                            self.combine(stack, &mut child, &mut root, outcome)?
                         }
-                        // Floor branch is feasible-but-fractional; descend into its child.
+                        // The branch is feasible-but-fractional; descend into its child.
                         ExploreStep::Recurse { level } => {
-                            stack[top].stage = Stage::AwaitFloor;
+                            stack[top].stage = match stack[top].stage {
+                                Stage::ExploreFloor => Stage::AwaitFloor,
+                                _ => Stage::AwaitCeil,
+                            };
                             stack[top].pending_level = Some(level);
                             self.push_child(stack, depth + 1, &mut child)?;
                         }
                     }
                 }
 
-                // The floor child we descended into has returned in `child`.
-                Stage::AwaitFloor => {
-                    let outcome = child.take().expect("await floor without child outcome");
+                // The child we descended into has returned in `child` (pruned: a feasible or
+                // unknown outcome ends the search above).
+                Stage::AwaitFloor | Stage::AwaitCeil => {
+                    let outcome = child.take().expect("await without child outcome");
                     let level = stack[top]
                         .pending_level
                         .take()
-                        .expect("await floor without level");
+                        .expect("await without level");
+                    self.lra_solver.branch_restore()?;
                     self.lra_solver.backtrack(level);
-                    Self::combine_floor(stack, &mut child, outcome);
-                }
-
-                // Explore the ceil branch: x >= ceil(val).
-                Stage::ExploreCeil => {
-                    let (x, bound, depth) = (
-                        stack[top].x,
-                        stack[top].ceil_bound.clone(),
-                        stack[top].depth,
-                    );
-                    match self.step(x, BranchSide::Ceil, bound, depth)? {
-                        ExploreStep::Done(outcome) => {
-                            Self::combine_ceil(stack, &mut child, outcome)
-                        }
-                        ExploreStep::Recurse { level } => {
-                            stack[top].stage = Stage::AwaitCeil;
-                            stack[top].pending_level = Some(level);
-                            self.push_child(stack, depth + 1, &mut child)?;
-                        }
-                    }
-                }
-
-                // The ceil child we descended into has returned in `child`.
-                Stage::AwaitCeil => {
-                    let outcome = child.take().expect("await ceil without child outcome");
-                    let level = stack[top]
-                        .pending_level
-                        .take()
-                        .expect("await ceil without level");
-                    self.lra_solver.backtrack(level);
-                    Self::combine_ceil(stack, &mut child, outcome);
+                    self.combine(stack, &mut child, &mut root, outcome)?;
                 }
             }
         }
 
-        Ok(child.expect("stack drained without producing a root outcome"))
+        match child.expect("stack drained without producing a root outcome") {
+            NodeOutcome::Feasible(assg) => Ok(BranchResult::Feasible(assg)),
+            NodeOutcome::Unknown => Ok(BranchResult::Unknown),
+            NodeOutcome::Pruned => {
+                let conflict = root.expect("pruned root without a conflict");
+                // An empty conflict would surface as `Infeasible({})`, which the propagator reads
+                // as an empty learned clause and hence unconditional (global) UNSAT. The basis's
+                // conflicts are verified to be integer conflicts of the bounds, and every bound
+                // can be met by some valuation that satisfies the definitions (all zero), so this
+                // cannot happen.
+                if conflict.is_empty() {
+                    return Err(SolverError(
+                        "branch-and-bound resolved an empty conflict".to_string(),
+                    ));
+                }
+                Ok(BranchResult::Infeasible(conflict))
+            }
+        }
     }
 
-    /// Fold the floor branch's `outcome` into the top frame: pop-and-propagate if the node is
-    /// decided, or advance it to the ceil branch otherwise.
-    fn combine_floor(
+    /// Fold the current child's `outcome` into the top frame: pop-and-propagate if the node is
+    /// decided, or advance it to the ceil branch otherwise. A pruned child's conflict is
+    /// combined by the basis ([`LRASolver::branch_combine`]).
+    fn combine(
+        &mut self,
         stack: &mut Vec<BranchFrame>,
         child: &mut Option<NodeOutcome>,
+        root: &mut Option<Conflict<BoundRef>>,
         outcome: NodeOutcome,
-    ) {
+    ) -> SolverResult<()> {
         let top = stack.len() - 1;
-        let x = stack[top].x;
         match outcome {
             NodeOutcome::Feasible(assg) => {
                 Self::finish_frame(stack, child, NodeOutcome::Feasible(assg))
             }
             NodeOutcome::Unknown => Self::finish_frame(stack, child, NodeOutcome::Unknown),
-            NodeOutcome::Pruned(floor_conflict) => {
-                // Optimization: a floor conflict independent of the floor bound proves this node
-                // infeasible on its own; the ceil branch cannot change that, so skip it.
-                let floor_bound = BranchSide::Floor.bound_ref(x);
-                if !floor_conflict.contains(&floor_bound) {
-                    debug_println!(
-                        15,
-                        0,
-                        "lia::lira_solver: floor conflict independent of {floor_bound}"
-                    );
-                    Self::finish_frame(stack, child, NodeOutcome::Pruned(floor_conflict));
-                } else {
-                    // Keep the floor conflict and explore the ceil branch next.
-                    stack[top].floor_conflict = Some(floor_conflict);
+            NodeOutcome::Pruned => match self.lra_solver.branch_combine()? {
+                BranchNext::Ceil => {
+                    if !matches!(stack[top].stage, Stage::ExploreFloor | Stage::AwaitFloor) {
+                        return Err(SolverError(
+                            "branch-and-bound: ceil branch after the ceil branch".to_string(),
+                        ));
+                    }
                     stack[top].stage = Stage::ExploreCeil;
                 }
-            }
-        }
-    }
-
-    /// Fold the ceil branch's `outcome` into the top frame, then pop-and-propagate the node's
-    /// final outcome.
-    fn combine_ceil(
-        stack: &mut Vec<BranchFrame>,
-        child: &mut Option<NodeOutcome>,
-        outcome: NodeOutcome,
-    ) {
-        let top = stack.len() - 1;
-        let x = stack[top].x;
-        let final_outcome = match outcome {
-            NodeOutcome::Feasible(assg) => NodeOutcome::Feasible(assg),
-            NodeOutcome::Unknown => NodeOutcome::Unknown,
-            NodeOutcome::Pruned(mut ceil_conflict) => {
-                let ceil_bound = BranchSide::Ceil.bound_ref(x);
-                if !ceil_conflict.contains(&ceil_bound) {
-                    debug_println!(
-                        15,
-                        0,
-                        "lia::lira_solver: ceil conflict independent of {ceil_bound}"
-                    );
-                    NodeOutcome::Pruned(ceil_conflict)
-                } else {
-                    // Both branches are infeasible and both depend on their branch bound. Resolve
-                    // on the branch bounds to obtain a conflict that no longer mentions them,
-                    // proving this node infeasible. Any other bound on `x` in either conflict was
-                    // asserted above this node and stays.
-                    let mut floor_conflict = stack[top]
-                        .floor_conflict
-                        .take()
-                        .expect("ceil branch completed without a saved floor conflict");
-                    floor_conflict.remove(&BranchSide::Floor.bound_ref(x));
-                    ceil_conflict.remove(&ceil_bound);
-                    let resolved = floor_conflict.union(&ceil_conflict);
-                    // An empty resolved would surface as `Infeasible({})`, which the propagator
-                    // reads as an empty learned clause and hence unconditional (global) UNSAT.
-                    // That is only ever the case if each branch was infeasible on its branch
-                    // bound *alone*. A single bound is always satisfiable on its own, and at a
-                    // fractional node `L(x) <= floor(v) < v < ceil(v) <= U(x)`, so neither branch
-                    // can be trivially infeasible either: a real relaxation conflict always drags
-                    // in the other bounds that constrained `x`. The `resolved` is therefore never
-                    // empty.
-                    assert!(
-                        !resolved.is_empty(),
-                        "branch-and-bound resolved an empty conflict on {x:?}; \
-                         an empty theory core would force spurious global UNSAT"
-                    );
-                    NodeOutcome::Pruned(resolved)
+                BranchNext::Up => {
+                    debug_println!(15, 0, "lia::lira_solver: node pruned");
+                    if top == 0 {
+                        return Err(SolverError(
+                            "branch-and-bound: the root has no parent".to_string(),
+                        ));
+                    }
+                    Self::finish_frame(stack, child, NodeOutcome::Pruned);
                 }
-            }
-        };
-        Self::finish_frame(stack, child, final_outcome);
+                BranchNext::Root(conflict) => {
+                    if top != 0 {
+                        return Err(SolverError(
+                            "branch-and-bound: an inner node closed the search".to_string(),
+                        ));
+                    }
+                    *root = Some(conflict.into_iter().collect());
+                    Self::finish_frame(stack, child, NodeOutcome::Pruned);
+                }
+            },
+        }
+        Ok(())
     }
 
     /// Pop the top frame and hand its `outcome` to whatever explored it (its parent frame, or
@@ -450,8 +401,8 @@ impl LIRASolver {
     /// Enter a branch node given the LRA solver already holds a feasible rational model.
     ///
     /// Returns [`Descent::Solved`] when the model is already integral (a real solution), and
-    /// [`Descent::Branch`] with a fresh [`BranchFrame`] otherwise. `depth` is the node's
-    /// distance from the root.
+    /// [`Descent::Branch`] with a fresh [`BranchFrame`] otherwise, after opening the node in the
+    /// basis. `depth` is the node's distance from the root.
     fn descend(&mut self, depth: usize) -> SolverResult<Descent> {
         let (x, val) = match self.find_fractional_int_var() {
             // Every integer variable is integral: this rational model is a real solution.
@@ -467,13 +418,12 @@ impl LIRASolver {
             Some(pair) => pair,
         };
         debug_println!(15, 0, "lia::lira_solver: branching on {x} = {val}");
+        // The floor child bounds `x <= floor(val)`, the ceil child `x >= floor(val) + 1`, which
+        // is `ceil(val)` since `val` is not an integer.
+        self.lra_solver.branch_push(&x, val.floor())?;
         Ok(Descent::Branch(BranchFrame {
-            x,
-            floor_bound: val.floor(),
-            ceil_bound: val.ceil(),
             depth,
             stage: Stage::ExploreFloor,
-            floor_conflict: None,
             pending_level: None,
         }))
     }
@@ -493,23 +443,16 @@ impl LIRASolver {
         Ok(())
     }
 
-    /// Assert one side of a branch on `x` and solve the relaxation under it.
+    /// Assert the bound of the top node's next child (floor, then ceil) and solve the relaxation
+    /// under it.
     ///
-    /// `bound` is `floor(val)` (asserted as an upper bound) or `ceil(val)` (asserted as a
-    /// lower bound) depending on `side`.
-    ///
-    /// Returns [`ExploreStep::Done`] — with the LRA solver already backtracked — when the
-    /// branch resolves without needing a child (budget hit, trivial contradiction, or an
-    /// infeasible relaxation). Returns [`ExploreStep::Recurse`] with the outstanding
-    /// backtrack `level` when the relaxation is feasible-but-fractional and a child should be
-    /// explored; the caller must `backtrack(level)` once that child completes.
-    fn step(
-        &mut self,
-        x: Var,
-        side: BranchSide,
-        bound: Integer,
-        depth: usize,
-    ) -> SolverResult<ExploreStep> {
+    /// Returns [`ExploreStep::Done`] — with the branch bound put back and the LRA solver
+    /// backtracked — when the branch resolves without needing a child (budget hit, trivial
+    /// contradiction, or an infeasible relaxation). Returns [`ExploreStep::Recurse`] with the
+    /// outstanding backtrack `level` when the relaxation is feasible-but-fractional and a child
+    /// should be explored; the caller must put the bound back and `backtrack(level)` once that
+    /// child completes.
+    fn step(&mut self, depth: usize) -> SolverResult<ExploreStep> {
         // Guard the LRA-solve budget and the (now heap-bounded) branch depth.
         if self.over_budget(depth) {
             return Ok(ExploreStep::Done(NodeOutcome::Unknown));
@@ -520,43 +463,30 @@ impl LIRASolver {
         // branch is properly scoped.
         self.lra_solver.clear_unsat_state();
         let level = self.lra_solver.set_backtrack();
-        let qbound = QDelta::from(Rational::from(bound));
-        let assert_res = match side {
-            BranchSide::Floor => self.lra_solver.assert_upper(&x, &qbound)?,
-            BranchSide::Ceil => self.lra_solver.assert_lower(&x, &qbound)?,
-        };
 
-        if let Some(false) = assert_res {
+        if !self.lra_solver.branch_install()? {
             // The bound directly contradicts an existing one on `x`, so the branch is
             // infeasible without any solving. The conflict is `x`'s two bounds alone.
-            debug_println!(
-                15,
-                0,
-                "lia::lira_solver: branch on {x} trivially infeasible"
-            );
+            debug_println!(15, 0, "lia::lira_solver: branch trivially infeasible");
+            self.lra_solver.branch_restore()?;
             self.lra_solver.backtrack(level);
-            return Ok(ExploreStep::Done(NodeOutcome::Pruned(
-                [BoundRef::lower(x), BoundRef::upper(x)]
-                    .into_iter()
-                    .collect(),
-            )));
+            return Ok(ExploreStep::Done(NodeOutcome::Pruned));
         }
 
         // Solve the relaxation under the new bound.
-        let (ret, bound_conflict) = self.lra_solver.solve_with_bound_conflict()?;
-        self.stats.combine(&ret.stats);
-        match ret.decision {
-            SolverDecision::INFEASIBLE(_) => {
+        let (stats, outcome) = self.lra_solver.solve_relaxation()?;
+        self.stats.combine(&stats);
+        match outcome {
+            RelaxOutcome::Infeasible(row) => {
+                self.lra_solver.branch_leaf(row)?;
+                self.lra_solver.branch_restore()?;
                 self.lra_solver.backtrack(level);
-                let conflict = bound_conflict.expect("infeasible solve without a bound conflict");
-                Ok(ExploreStep::Done(NodeOutcome::Pruned(conflict)))
+                Ok(ExploreStep::Done(NodeOutcome::Pruned))
             }
             // Feasible but not necessarily integral: keep the bound live and branch deeper.
-            // The caller backtracks `level` once the child subtree completes.
-            SolverDecision::FEASIBLE(_) => Ok(ExploreStep::Recurse { level }),
-            SolverDecision::UNKNOWN => {
-                unreachable!("lra_solver decision cannot be UNKNOWN after solve")
-            }
+            // The caller restores the bound and backtracks `level` once the child subtree
+            // completes.
+            RelaxOutcome::Feasible => Ok(ExploreStep::Recurse { level }),
         }
     }
 
@@ -623,8 +553,12 @@ mod tests {
     use crate::arithmetic::lia::config::SolverConfig;
     use crate::arithmetic::lia::frontend::{smt_to_lra_solver, solve_smtlib};
     use crate::arithmetic::lia::lira_solver::LIRASolver;
-    use crate::arithmetic::lia::solver_result::SolverDecision;
+    use crate::arithmetic::lia::lra_solver::RelaxOutcome;
+    use crate::arithmetic::lia::qdelta::QDelta;
+    use crate::arithmetic::lia::solver_result::{BoundRef, SolverDecision};
     use crate::arithmetic::lia::solver_result_api::SolverDecisionApi;
+    use crate::arithmetic::lia::variables::Var;
+    use crate::verified::basis::BranchNext;
 
     /// Execute branch and bound manually on an UNSAT QF_LIA problem
     #[test]
@@ -836,7 +770,7 @@ mod tests {
     /// A node where *both* branches on the same integer variable are infeasible is the only
     /// place branch-and-bound resolves two conflicts on a variable `x`. The resolvent must never be empty:
     /// an empty theory core surfaces downstream as an empty learned clause and forces spurious
-    /// *global* UNSAT (see the `assert!` invariant in `combine_ceil`).
+    /// *global* UNSAT (see the check at the end of `run`).
     ///
     /// Both problems below are the classic "integer trapped in a fractional interval": the real
     /// relaxation is feasible (e.g. `x = y = 1/3`) but there is no integer in `[1/3, 2/3]`, so
@@ -1206,5 +1140,121 @@ mod tests {
             matches!(result, SolverDecisionApi::FEASIBLE(_)),
             "{result:?}"
         );
+    }
+
+    /// The bounds of every variable record, for comparing before and after a search.
+    fn all_bounds(s: &LIRASolver) -> Vec<(Option<QDelta>, Option<QDelta>)> {
+        s.lra_solver()
+            .basis()
+            .variables()
+            .iter()
+            .map(|v| (v.bounds.lower.clone(), v.bounds.upper.clone()))
+            .collect()
+    }
+
+    /// Branch-and-bound puts every branch bound back, whether the search ends infeasible or
+    /// feasible, and leaves no node open in the basis.
+    #[test]
+    fn branch_and_bound_restores_all_bounds() {
+        let infeasible = r#"
+        (set-logic QF_LIA)
+        (declare-fun x () Int)
+        (declare-fun y () Int)
+        (assert (>= y x))
+        (assert (>= (* 3 x) 1))
+        (assert (<= (* 3 y) 2))
+            "#;
+        let feasible = r#"
+        (set-logic QF_LIA)
+        (declare-fun x () Int)
+        (declare-fun y () Int)
+        (assert (>= (* 3 x) 1))
+        (assert (<= (* 3 x) 5))
+        (assert (>= (+ (* 2 x) (* 2 y)) 3))
+        (assert (<= (+ (* 2 x) (* 2 y)) 5))
+            "#;
+        for (smt, sat) in [(infeasible, false), (feasible, true)] {
+            let lra_solver = smt_to_lra_solver(smt, &SolverConfig::default())
+                .expect("Failed to create LRA solver");
+            let mut lira_solver = LIRASolver::new(lra_solver, SolverConfig::default());
+            let before = all_bounds(&lira_solver);
+            let decision = lira_solver.solve().unwrap().decision;
+            assert_eq!(
+                matches!(decision, SolverDecision::FEASIBLE(_)),
+                sat,
+                "{decision:?}"
+            );
+            assert_eq!(
+                all_bounds(&lira_solver),
+                before,
+                "a branch bound was not put back"
+            );
+            assert_eq!(lira_solver.lra_solver().branch_depth(), 0);
+        }
+    }
+
+    /// A branch whose bound is no tighter than the existing one leaves the bounds as they are,
+    /// so a conflict found under it is the node's own and keeps the existing bound `U(x)`.
+    #[test]
+    fn branch_bound_not_tighter_keeps_existing_bound() {
+        let smt_input = r#"
+        (set-logic QF_LIA)
+        (declare-fun x () Int)
+        (declare-fun y () Int)
+        (assert (<= y 1))
+        (assert (>= (+ x y) 4))
+            "#;
+        let mut lra = smt_to_lra_solver(smt_input, &SolverConfig::default())
+            .expect("Failed to create LRA solver");
+        let x = lra.get_var("x").unwrap();
+        let upper = Some(QDelta::from(Rational::from(2)));
+        lra.assert_upper(&x, upper.as_ref().unwrap()).unwrap();
+        assert_eq!(lra.get_bounds(&x).unwrap().upper, upper);
+        // Floor child `x <= 5`: the existing `x <= 2` is tighter.
+        lra.branch_push(&x, dashu::Integer::from(5)).unwrap();
+        assert!(lra.branch_install().unwrap());
+        assert_eq!(lra.get_bounds(&x).unwrap().upper, upper);
+        let row = match lra.solve_relaxation().unwrap().1 {
+            RelaxOutcome::Infeasible(row) => row,
+            RelaxOutcome::Feasible => panic!("expected an infeasible relaxation"),
+        };
+        lra.branch_leaf(row).unwrap();
+        lra.branch_restore().unwrap();
+        match lra.branch_combine().unwrap() {
+            BranchNext::Root(c) => assert!(c.contains(&BoundRef::upper(x)), "{c:?}"),
+            _ => panic!("the node should be pruned by its floor child alone"),
+        }
+        assert_eq!(lra.branch_depth(), 0);
+        assert_eq!(lra.get_bounds(&x).unwrap().upper, upper);
+    }
+
+    /// The branch methods check the order they are called in: out of order they fail instead of
+    /// producing a conflict, and no relation can be added while a node is open.
+    #[test]
+    fn branch_protocol_violations_are_errors() {
+        let smt_input = r#"
+        (set-logic QF_LIA)
+        (declare-fun x () Int)
+        (assert (>= (* 3 x) 1))
+        (assert (<= (* 3 x) 2))
+            "#;
+        let mut lra = smt_to_lra_solver(smt_input, &SolverConfig::default())
+            .expect("Failed to create LRA solver");
+        let x = lra.get_var("x").unwrap();
+        assert!(lra.branch_install().is_err());
+        assert!(lra.branch_combine().is_err());
+        assert!(lra.branch_restore().is_err());
+        lra.branch_push(&x, dashu::Integer::from(0)).unwrap();
+        // No child yet: nothing to restore or combine.
+        assert!(lra.branch_restore().is_err());
+        assert!(lra.branch_combine().is_err());
+        assert!(lra.branch_install().unwrap());
+        // The child is open: a second install, or a combine before its conflict, fails.
+        assert!(lra.branch_install().is_err());
+        assert!(lra.branch_combine().is_err());
+        assert!(lra.ensure_var(Var::int(1000)).is_err());
+        lra.branch_abort();
+        assert_eq!(lra.branch_depth(), 0);
+        assert!(lra.get_bounds(&x).unwrap().upper.is_none());
     }
 }
