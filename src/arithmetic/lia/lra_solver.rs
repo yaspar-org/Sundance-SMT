@@ -16,13 +16,14 @@ use crate::arithmetic::lia::context::ConvContext;
 use crate::arithmetic::lia::linear_system::Rel;
 use crate::arithmetic::lia::qdelta::QDelta;
 use crate::arithmetic::lia::solver_result::{
-    Assignment, BoundRef, Conflict, SolverDecision, SolverError, SolverResult, SolverReturn,
+    Assignment, BoundRef, BoundSide, Conflict, SolverDecision, SolverError, SolverResult,
+    SolverReturn,
 };
 use crate::arithmetic::lia::stats::Stats;
 use crate::arithmetic::lia::tableau::{Tableau, TableauKind};
 use crate::arithmetic::lia::types::Rational;
 use crate::arithmetic::lia::variables::{Owner, Var, VarInfo, VarType};
-use crate::verified::basis::{Basis, BranchNext, Snapshot, crosses_lower, crosses_upper};
+use crate::verified::basis::{Basis, BranchNext, NormRel, Refutation, Snapshot};
 use dashu::Integer;
 use dashu::base::Abs;
 
@@ -91,19 +92,8 @@ pub struct LRASolver {
     // -- Non-variable solver state --
     /// Solver decision state
     state: LRASolverState,
-    /// old asserted lower bounds and the level they were asserted at
-    old_lower_bounds: Vec<(
-        /* var */ Var,
-        /* bound, None = -inf */ Option<QDelta>,
-        /* bt level */ usize,
-    )>,
-    /// old asserted upper bounds and the level they were asserted at
-    old_upper_bounds: Vec<(
-        /* var */ Var,
-        /* bound, None = +inf */ Option<QDelta>,
-        /* bt level */ usize,
-    )>,
-    /// backtracking level
+    /// backtracking level: bounds asserted at it are relaxed by backtracking below it (the bound
+    /// trail itself, with each bound's reason, is kept by the basis)
     backtrack_level: usize,
     /// backup copy of the solver's assignment at some backtracking point
     old_assignment: Option<BTreeMap<Var, QDelta>>,
@@ -308,31 +298,11 @@ impl LRASolver {
             l,
             v.is_non_basic().is_some()
         );
-
-        let bs = &v.bounds;
-        if crosses_upper(bs, l) {
-            // new lower bound is inconsistent with current upper bound (verified: no value
-            // satisfies both)
-            return Ok(Some(false));
-        } else if bs.above_lower(l) {
-            // `l` is a tighter lower bound
-            self.old_lower_bounds
-                .push((v.var, v.bounds.lower.clone(), self.backtrack_level));
-            self.basis.set_lower(idx, Some(l.clone()));
-        }
-        let v = &self.variables()[idx];
-        // Note: in this check, l can be infinitesimally (in the QDelta sense) less or
-        // equal to v.val
-        if *l <= v.val {
-            return Ok(Some(true));
-        }
-        // if v.val is now outside the new lower bound, and v is a non-basic variable,
-        // update v.val and adjust the basic variable values to maintain the tableau
-        // invariant
-        if let Some(col) = v.is_non_basic() {
-            self.basis.update(col, l)?;
-        }
-        Ok(None)
+        // Verified (`Basis::assert_untracked`): the crossing test (no value satisfies both
+        // bounds), then a tighter bound goes on the bound trail with no reason, and a non-basic
+        // variable outside it is moved onto it.
+        self.basis
+            .assert_untracked(idx, BoundSide::Lower, l, self.backtrack_level)
     }
 
     /// Assert a new upper bound for `x`
@@ -348,31 +318,57 @@ impl LRASolver {
             .var_to_idx
             .get(x)
             .ok_or(SolverError(format!("variable {0:?} does not exist", x)))?;
-        let v = &self.variables()[idx];
+        // Verified (`Basis::assert_untracked`), as for `assert_lower`.
+        self.basis
+            .assert_untracked(idx, BoundSide::Upper, u, self.backtrack_level)
+    }
 
-        let bs = &v.bounds;
-        if crosses_lower(bs, u) {
-            // new upper bound is inconsistent with current lower bound (verified: no value
-            // satisfies both)
-            return Ok(Some(false));
-        } else if bs.below_upper(u) {
-            // `u` is a tighter upper bound
-            self.old_upper_bounds
-                .push((v.var, v.bounds.upper.clone(), self.backtrack_level));
-            self.basis.set_upper(idx, Some(u.clone()));
-        }
-        let v = &self.variables()[idx];
-        // Note: in this check, v.val can be infinitesimally greater or equal to u
-        if v.val <= *u {
-            return Ok(Some(true));
-        }
-        // if v.val is now above the new upper bound, and v is a non-basic variable,
-        // update v.val and adjust the basic variable values to maintain the tableau
-        // invariant
-        if let Some(col) = v.is_non_basic() {
-            self.basis.update(col, u)?;
-        }
-        Ok(None)
+    /// Assert the bounds of the prepared relation `n` on `x`, which stands for `n`'s terms: `x`
+    /// itself (`form` is `None`) or the slack of the `form`-th definition added by
+    /// [`Self::add_relation`]. The reason is the SAT literal `lit`, or, for `None`, a permanent
+    /// (definitional) bound. Returns the conflict of a side that crosses the opposite bound
+    /// (that side is not asserted). Verified ([`Basis::assert_rel`]): each bound is justified by
+    /// `n`'s relation, and the bound and its reason are kept, and restored on backtracking,
+    /// together.
+    pub fn assert_rel(
+        &mut self,
+        x: &Var,
+        form: Option<usize>,
+        n: &NormRel,
+        lit: Option<i32>,
+    ) -> SolverResult<Option<Refutation>> {
+        let idx = *self
+            .var_to_idx
+            .get(x)
+            .ok_or(SolverError(format!("variable {0:?} does not exist", x)))?;
+        self.basis
+            .assert_rel(idx, form, n, lit, self.backtrack_level)
+    }
+
+    /// The literal whose constraint set the `side` bound of `x`, if any (a permanent bound, or
+    /// one with no reason, has none).
+    pub fn bound_lit(&self, x: &Var, side: BoundSide) -> Option<i32> {
+        let idx = *self.var_to_idx.get(x)?;
+        self.basis.bound_lit(idx, side)
+    }
+
+    /// The conflict clause of the last infeasible [`Self::solve`] (or branch-and-bound search):
+    /// the negated literals of the reasons of the bounds of its variables ([`Basis::explain`],
+    /// verified). An error if the bounds changed since, or if a cited bound has no reason.
+    pub fn explain_conflict(&self) -> SolverResult<Refutation> {
+        let refs = self
+            .basis
+            .last_conflict()
+            .ok_or_else(|| SolverError("explain: no conflict".to_string()))?;
+        let hints =
+            refs.iter()
+                .map(|b| {
+                    self.var_to_idx.get(&b.var).copied().ok_or_else(|| {
+                        SolverError(format!("explain: unknown variable {:?}", b.var))
+                    })
+                })
+                .collect::<SolverResult<Vec<usize>>>()?;
+        self.basis.explain(&hints)
     }
 
     /// Backup the current assignment for use in backtracking
@@ -481,16 +477,10 @@ impl LRASolver {
         self.relax_bounds_above(level);
     }
 
-    /// Restore the bounds recorded for levels above `level`.
+    /// Restore the bounds recorded for levels above `level`, each with its reason (verified,
+    /// [`Basis::relax_above`]).
     fn relax_bounds_above(&mut self, level: usize) {
-        while let Some((var, bound, _)) = self.old_lower_bounds.pop_if(|(_, _, l)| *l > level) {
-            let var_info_idx = self.var_to_idx.get(&var).unwrap();
-            self.basis.set_lower(*var_info_idx, bound);
-        }
-        while let Some((var, bound, _)) = self.old_upper_bounds.pop_if(|(_, _, l)| *l > level) {
-            let var_info_idx = self.var_to_idx.get(&var).unwrap();
-            self.basis.set_upper(*var_info_idx, bound);
-        }
+        self.basis.relax_above(level);
     }
 
     /// Clear a terminal `Unsat` state back to `Unknown`, so the solver can be reused after a
@@ -956,8 +946,11 @@ impl LRASolver {
     /// Verified ([`Basis::conflict`]): no rational valuation satisfying the slack definitions
     /// satisfies every cited bound. The basis checks that each cited non-basic variable is at the
     /// cited bound, and errors otherwise (never seen).
-    fn compute_conflict(&self, row: usize) -> SolverResult<Conflict<BoundRef>> {
-        Ok(self.basis.conflict(row)?.into_iter().collect())
+    ///
+    /// With no branch-and-bound search open, the basis also keeps the conflict, for
+    /// [`Self::explain_conflict`] ([`Basis::conflict_at_root`]).
+    fn compute_conflict(&mut self, row: usize) -> SolverResult<Conflict<BoundRef>> {
+        Ok(self.basis.conflict_at_root(row)?.into_iter().collect())
     }
 
     /// Open a branch-and-bound node on the integer variable `x` with floor bound `k`
@@ -1335,8 +1328,6 @@ impl LRASolver {
         Ok(Self {
             basis,
             state: LRASolverState::Unknown,
-            old_lower_bounds: vec![],
-            old_upper_bounds: vec![],
             backtrack_level: 0,
             old_assignment: None,
             pivot_heuristic: PivotHeuristic::Greedy,
@@ -1355,6 +1346,7 @@ mod tests {
     use crate::arithmetic::lia::linear_system::Mon;
     use crate::arithmetic::lia::tableau::{TableauImpl, TableauKind};
     use crate::arithmetic::lia::tableau_dense::TableauDense;
+    use crate::arithmetic::lia::types::Rational;
     use crate::arithmetic::lia::variables::{Var, VarInfo};
     use dashu::rbig;
 
@@ -2698,5 +2690,129 @@ mod tests {
             SolverDecision::FEASIBLE(_)
         ));
         assert!(solver.is_valid());
+    }
+
+    /// The seed the incremental front end uses: one inert row `s = d` over two fresh variables.
+    fn seeded() -> LRASolver {
+        let basic = vec![VarInfo::new(Var::int(1), Owner::Basic(0))];
+        let non_basic = vec![VarInfo::new(Var::int(0), Owner::NonBasic(0))];
+        LRASolver::from_eqs(
+            basic,
+            non_basic,
+            vec![vec![rbig!(1)]],
+            ConvContext::new(),
+            TableauKind::Sparse,
+        )
+        .unwrap()
+    }
+
+    /// `coeff·var ⋈ c` as a relation bounded as it is.
+    fn exact(
+        mk: fn(Vec<Mon<Rational>>, Rational) -> Rel<Rational>,
+        terms: Vec<Mon<Rational>>,
+        c: i32,
+    ) -> NormRel {
+        NormRel::exact(mk(terms, Rational::from(c)))
+    }
+
+    #[test]
+    fn untracked_bound_cannot_be_explained() {
+        // ex_sum_sparse: s1 = x + y with the input bound s1 >= 2, which has no reason.
+        let mut solver = ex_sum_sparse();
+        let slack = Var::real(2);
+        let terms = vec![Mon::new(1, Var::real(10)), Mon::new(1, Var::real(11))];
+        solver
+            .add_relation(Rel::mk_eq(terms.clone(), 0), slack)
+            .unwrap();
+        // s_new = x + y <= 1, citing literal 7: infeasible together with s1 >= 2.
+        let n = exact(Rel::mk_le, terms, 1);
+        assert!(
+            solver
+                .assert_rel(&slack, Some(0), &n, Some(7))
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            solver.solve().unwrap().decision,
+            SolverDecision::INFEASIBLE(_)
+        ));
+        // The conflict rests on s1 >= 2, which no literal justifies: no clause is produced.
+        assert!(solver.explain_conflict().is_err());
+    }
+
+    #[test]
+    fn bounds_and_reasons_backtrack_together() {
+        let mut solver = seeded();
+        let x = Var::int(5);
+        solver.ensure_var(x).unwrap();
+        let one_x = || vec![Mon::new(1, x)];
+        // x <= 5 (lit 1) at the outer level, x <= 3 (lit 2) at the inner one.
+        assert!(
+            solver
+                .assert_rel(&x, None, &exact(Rel::mk_le, one_x(), 5), Some(1))
+                .unwrap()
+                .is_none()
+        );
+        let level = solver.set_bounds_backtrack();
+        assert!(
+            solver
+                .assert_rel(&x, None, &exact(Rel::mk_le, one_x(), 3), Some(2))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(solver.bound_lit(&x, BoundSide::Upper), Some(2));
+        // x >= 4 (lit 3) crosses x <= 3: the conflict cites both literals.
+        let c = solver
+            .assert_rel(&x, None, &exact(Rel::mk_ge, one_x(), 4), Some(3))
+            .unwrap();
+        assert_eq!(c.unwrap().clause(), &vec![-3, -2]);
+        // Backtracking puts back x <= 5 together with its literal.
+        solver.backtrack_bounds(level);
+        assert_eq!(solver.bound_lit(&x, BoundSide::Upper), Some(1));
+        let c = solver
+            .assert_rel(&x, None, &exact(Rel::mk_ge, one_x(), 6), Some(4))
+            .unwrap();
+        assert_eq!(c.unwrap().clause(), &vec![-4, -1]);
+        // The variable must stand for the relation's terms.
+        assert!(
+            solver
+                .assert_rel(
+                    &x,
+                    None,
+                    &exact(Rel::mk_le, vec![Mon::new(2, x)], 9),
+                    Some(5)
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn crossing_a_permanent_bound_cites_only_the_literal() {
+        let mut solver = seeded();
+        let (y, p) = (Var::int(5), Var::int(6));
+        let terms = vec![Mon::new(1, y)];
+        let k = solver.basis().num_forms();
+        solver
+            .add_relation(Rel::mk_eq(terms.clone(), 0), p)
+            .unwrap();
+        // A permanent bound p >= 0 on the row p = y.
+        assert!(
+            solver
+                .assert_rel(&p, Some(k), &exact(Rel::mk_ge, terms.clone(), 0), None)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(solver.bound_lit(&p, BoundSide::Lower), None);
+        // p <= -1 (lit 9) crosses it: the permanent bound needs no literal.
+        let c = solver
+            .assert_rel(&p, Some(k), &exact(Rel::mk_le, terms.clone(), -1), Some(9))
+            .unwrap();
+        assert_eq!(c.unwrap().clause(), &vec![-9]);
+        // The wrong definition index is rejected.
+        assert!(
+            solver
+                .assert_rel(&p, Some(k + 1), &exact(Rel::mk_le, terms, 3), Some(10))
+                .is_err()
+        );
     }
 }

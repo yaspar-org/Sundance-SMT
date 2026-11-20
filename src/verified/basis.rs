@@ -63,11 +63,29 @@
 //! the child's conflict into the node (the argument is in `verified/branch.rs`).
 //! Verified: every conflict held is an integer conflict of the bounds of its node, and the
 //! conflict [`Basis::branch_combine`] returns for the root is an **integer conflict of the
-//! current bounds** (`int_infeasible`), which are again those the search started from. A bound
-//! changed by anything else while a node is open (`set_lower` / `set_upper`) marks the search
-//! stale, and it then fails instead of answering; no row or column can be added meanwhile.
-//! The variables have distinct ids, so the bound a branch replaces is the only bound of `x` on
-//! that side.
+//! current bounds** (`int_infeasible`), which are again those the search started from. No
+//! other bound can change while a node is open (asserting one is an error, and relaxing one
+//! closes the search first), and no row or column can be added. The variables have distinct
+//! ids, so the bound a branch replaces is the only bound of `x` on that side.
+//!
+//! **Bound reasons.** Every bound of every record carries a [`Reason`]: the SAT literal whose
+//! constraint it came from, together with (ghost) the relation of that constraint; or
+//! *permanent*, for a definitional bound, whose relation joins the permanent relations; or
+//! *untracked*, which claims nothing (the bounds the solver asserts for itself). The bound trail
+//! is kept here too: an entry holds a bound and its reason as they were before a tighter bound
+//! replaced them, and backtracking ([`Basis::relax_above`]) puts both back at once. Verified
+//! (`rs_ok`): **every bound is justified by its reason**, at the bounds the search started from
+//! and in every trail entry: every integer valuation that satisfies the definitions and the
+//! reason's relation satisfies the bound (`justifies`). Bounds go in only through
+//! [`Basis::assert_rel`] (a relation prepared by [`prepare`] or [`NormRel::exact`], on a
+//! variable checked to stand for its terms) and [`Basis::assert_untracked`]. The conflict
+//! clauses of the incremental front end are built here, as [`Refutation`]s: the crossing of two
+//! bounds ([`Basis::assert_rel`]), a constraint with no integer solution ([`prepare`]), and the
+//! last conflict of the simplex or of branch-and-bound ([`Basis::explain`]), which the basis
+//! keeps for as long as the bounds are those it was found for. Verified (the type invariant of
+//! [`Refutation`]): the clause negates every literal it cites, and the cited literals'
+//! relations have no common integer solution that satisfies the definitions and the permanent
+//! relations (`refutes`). A conflict resting on an untracked bound is an error, never a clause.
 //!
 //! [`Basis::def_matches`] lets the slack cache of the incremental front end reuse a slack only
 //! for the same linear form: it compares the form with an exec copy of the slack's definition.
@@ -80,7 +98,7 @@
 //! they replaced.
 
 use crate::arithmetic::lia::bounds::Bounds;
-use crate::arithmetic::lia::linear_system::Mon;
+use crate::arithmetic::lia::linear_system::{Constraint, Mon, Rel};
 use crate::arithmetic::lia::qdelta::QDelta;
 use crate::arithmetic::lia::solver_result::{BoundRef, BoundSide, SolverError, SolverResult};
 use crate::arithmetic::lia::tableau::{TableauError, TableauImpl, TableauKind, TableauResult};
@@ -99,12 +117,14 @@ use crate::verified::qdelta::lemma_qdelta_wf;
 use crate::verified::sparse::*;
 use dashu::integer::IBig;
 use dashu::rational::RBig;
+use std::cmp::Ordering;
 #[cfg(verus_only)]
 use sundance_spec::farkas::*;
 #[cfg(verus_only)]
 use sundance_spec::qdelta::*;
 #[cfg(verus_only)]
 use sundance_spec::rat::*;
+use sundance_spec::rel::RelV;
 #[cfg(verus_only)]
 use sundance_spec::rel::*;
 #[cfg(verus_only)]
@@ -1029,8 +1049,6 @@ pub struct BranchNode {
 pub struct Branching {
     nodes: Vec<BranchNode>,
     pending: Option<Vec<BoundRef>>,
-    /// A bound was changed by something other than the search while it was open.
-    tainted: bool,
 }
 
 impl Branching {
@@ -1041,14 +1059,14 @@ impl Branching {
     }
 
     pub closed spec fn idle(&self) -> bool {
-        self.nodes@.len() == 0 && self.pending is None && !self.tainted
+        self.nodes@.len() == 0 && self.pending is None
     }
 
     pub fn empty() -> (r: Branching)
         ensures
             r.idle(),
     {
-        Branching { nodes: Vec::new(), pending: None, tainted: false }
+        Branching { nodes: Vec::new(), pending: None }
     }
 }
 
@@ -1257,6 +1275,567 @@ fn union_except(a: &Vec<BoundRef>, ea: BoundRef, b: &Vec<BoundRef>, eb: BoundRef
     out
 }
 
+// ---------------------------------------------------------------------------
+// Bound reasons
+// ---------------------------------------------------------------------------
+
+/// Why a bound holds.
+pub enum Why {
+    /// No claim: a bound the solver asserted for itself (the unit cube test's tightened bounds,
+    /// the from-scratch front end's input bounds). No conflict clause may rest on it.
+    Untracked,
+    /// The SAT literal whose constraint the bound came from.
+    Lit(i32),
+    /// A definitional bound (a quotient row's): its relation is one of the permanent relations,
+    /// which hold whenever the definitions of the quotients do, so it cites no literal.
+    Permanent,
+}
+
+/// The reason for one side of a variable's bounds: why it holds, and the relation it was derived
+/// from (ghost; an `Untracked` reason claims nothing about it).
+pub struct Reason {
+    why: Why,
+    rel: Ghost<RelV<Var>>,
+}
+
+/// An entry of the bound trail: the `side` bound of record `idx` and its reason before a bound
+/// asserted at backtrack level `level` replaced them.
+struct Undo {
+    idx: usize,
+    side: BoundSide,
+    bound: Option<QDelta>,
+    reason: Reason,
+    level: usize,
+}
+
+/// The reasons for the records' bounds, the trail that restores bounds and reasons together on
+/// backtracking, the permanent relations, and the last conflict found at the root.
+pub struct Reasons {
+    /// The reason for each record's lower bound, by index.
+    lower: Vec<Reason>,
+    /// The reason for each record's upper bound, by index.
+    upper: Vec<Reason>,
+    /// The bound trail, oldest first.
+    trail: Vec<Undo>,
+    /// The relations of every permanent bound asserted so far.
+    perms: Ghost<Set<RelV<Var>>>,
+    /// The conflict of the last infeasible relaxation or branch-and-bound search, while the
+    /// bounds are those it was found for.
+    last: Option<Vec<BoundRef>>,
+}
+
+/// The `Q_δ` value `x` satisfies the `side` bound `b` (an absent bound is satisfied).
+pub open spec fn side_sat(b: Option<QDelta>, side: BoundSide, x: QD) -> bool {
+    match side {
+        BoundSide::Lower => b is Some ==> qle(b->Some_0@, x),
+        BoundSide::Upper => b is Some ==> qle(x, b->Some_0@),
+    }
+}
+
+/// Every relation of `perms` holds under `y`.
+pub open spec fn perms_hold(perms: Set<RelV<Var>>, y: spec_fn(Var) -> Rat) -> bool {
+    forall|r: RelV<Var>| #[trigger] perms.contains(r) ==> rel_holds(y, r)
+}
+
+/// **The conflict `cites`**: no integer valuation that satisfies the definitions and every
+/// permanent relation satisfies the relation of every cited literal.
+pub open spec fn refutes(defs: Seq<Def>, perms: Set<RelV<Var>>, cites: Seq<(i32, RelV<Var>)>) -> bool {
+    forall|y: spec_fn(Var) -> Rat|
+        val_wf(y) && int_val(y) && #[trigger] defs_hold(defs, y) && perms_hold(perms, y) ==> exists|k: int|
+            0 <= k < cites.len() && !rel_holds(y, #[trigger] cites[k].1)
+}
+
+/// The reason `r` justifies the `side` bound `b` of `var`: every integer valuation that
+/// satisfies the definitions and `r`'s relation satisfies the bound.
+spec fn justifies(defs: Seq<Def>, var: Var, side: BoundSide, b: Option<QDelta>, r: Reason) -> bool {
+    r.why is Untracked || forall|y: spec_fn(Var) -> Rat|
+        val_wf(y) && int_val(y) && defs_hold(defs, y) && rel_holds(y, r.rel@) ==> #[trigger] side_sat(b, side, qof(y(var)))
+}
+
+/// A literal reason has a literal that can be negated; a permanent one's relation is permanent.
+spec fn reason_wf(r: Reason, perms: Set<RelV<Var>>) -> bool {
+    match r.why {
+        Why::Untracked => true,
+        Why::Lit(l) => l != 0 && l != i32::MIN,
+        Why::Permanent => perms.contains(r.rel@),
+    }
+}
+
+/// A trail entry names a record, and its reason justifies its bound.
+spec fn undo_ok(e: Undo, defs: Seq<Def>, vars: Seq<Var>, perms: Set<RelV<Var>>, n: nat) -> bool {
+    &&& e.idx < n
+    &&& justifies(defs, vars[e.idx as int], e.side, e.bound, e.reason)
+    &&& reason_wf(e.reason, perms)
+}
+
+/// The definitions `d0` hold whenever the longer `d1` do.
+proof fn lemma_defs_prefix(d0: Seq<Def>, d1: Seq<Def>, y: spec_fn(Var) -> Rat)
+    requires
+        d0.is_prefix_of(d1),
+        defs_hold(d1, y),
+    ensures
+        defs_hold(d0, y),
+{
+    assert forall|k: int| 0 <= k < d0.len() implies req(y((#[trigger] d0[k]).0), lsum(y, d0[k].1)) by {
+        assert(d1[k] == d0[k]);
+    }
+}
+
+/// A justification stays one when definitions are added.
+proof fn lemma_justifies_prefix(d0: Seq<Def>, d1: Seq<Def>, var: Var, side: BoundSide, b: Option<QDelta>, r: Reason)
+    requires
+        justifies(d0, var, side, b, r),
+        d0.is_prefix_of(d1),
+    ensures
+        justifies(d1, var, side, b, r),
+{
+    if !(r.why is Untracked) {
+        assert forall|y: spec_fn(Var) -> Rat| val_wf(y) && int_val(y) && defs_hold(d1, y) && rel_holds(y, r.rel@) implies #[trigger] side_sat(
+            b,
+            side,
+            qof(y(var)),
+        ) by {
+            lemma_defs_prefix(d0, d1, y);
+        }
+    }
+}
+
+/// The negation of a literal, as a literal.
+pub open spec fn neg(l: i32) -> i32 {
+    (-l) as i32
+}
+
+/// Strictly increasing.
+pub open spec fn sorted_strict(s: Seq<i32>) -> bool {
+    forall|i: int, j: int| 0 <= i < j < s.len() ==> #[trigger] s[i] < #[trigger] s[j]
+}
+
+/// Insert `x` into the strictly increasing `v`, unless it is there already.
+fn insert_sorted(v: &mut Vec<i32>, x: i32)
+    requires
+        sorted_strict(old(v)@),
+    ensures
+        sorted_strict(final(v)@),
+        final(v)@.contains(x),
+        forall|z: i32| old(v)@.contains(z) ==> #[trigger] final(v)@.contains(z),
+{
+    let mut lo: usize = 0;
+    let mut hi: usize = v.len();
+    while lo < hi
+        invariant
+            0 <= lo <= hi <= v@.len(),
+            forall|i: int| 0 <= i < lo ==> #[trigger] v@[i] < x,
+            forall|i: int| hi <= i < v@.len() ==> #[trigger] v@[i] >= x,
+            sorted_strict(v@),
+        decreases hi - lo,
+    {
+        let mid = lo + (hi - lo) / 2;
+        if v[mid] < x {
+            proof {
+                assert forall|i: int| 0 <= i < mid + 1 implies #[trigger] v@[i] < x by {
+                    if i < mid {
+                        assert(v@[i] < v@[mid as int]);
+                    }
+                }
+            }
+            lo = mid + 1;
+        } else {
+            proof {
+                assert forall|i: int| mid <= i < v@.len() implies #[trigger] v@[i] >= x by {
+                    if i > mid {
+                        assert(v@[mid as int] < v@[i]);
+                    }
+                }
+            }
+            hi = mid;
+        }
+    }
+    if lo < v.len() && v[lo] == x {
+        proof {
+            assert(v@[lo as int] == x);
+        }
+        return ;
+    }
+    let ghost s0 = v@;
+    v.insert(lo, x);
+    proof {
+        let s = v@;
+        assert(s == s0.insert(lo as int, x));
+        assert(s[lo as int] == x);
+        assert forall|z: i32| s0.contains(z) implies #[trigger] s.contains(z) by {
+            let i = choose|i: int| 0 <= i < s0.len() && s0[i] == z;
+            if i < lo {
+                assert(s[i] == z);
+            } else {
+                assert(s[i + 1] == z);
+            }
+        }
+        assert forall|i: int, j: int| 0 <= i < j < s.len() implies #[trigger] s[i] < #[trigger] s[j] by {
+            if j < lo {
+                assert(s0[i] < s0[j]);
+            } else if j == lo {
+                assert(s0[i] < x);
+            } else if i < lo {
+                assert(s0[i] < x);
+                assert(s0[j - 1] >= x);
+            } else if i == lo {
+                assert(s0[j - 1] >= x);
+                assert(s0[j - 1] != x) by {
+                    if lo < s0.len() {
+                        assert(s0[lo as int] != x);
+                        if j - 1 > lo {
+                            assert(s0[lo as int] < s0[j - 1]);
+                        }
+                    }
+                }
+            } else {
+                assert(s0[i - 1] < s0[j - 1]);
+            }
+        }
+    }
+}
+
+/// The literals a conflict cites, each with the relation of its constraint.
+pub type Cites = Seq<(i32, RelV<Var>)>;
+
+/// Every cited literal can be negated, and the clause holds its negation.
+spec fn cites_in(cites: Seq<(i32, RelV<Var>)>, clause: Seq<i32>) -> bool {
+    forall|k: int| 0 <= k < cites.len() ==> (#[trigger] cites[k]).0 != 0 && cites[k].0 != i32::MIN && clause.contains(neg(cites[k].0))
+}
+
+/// The bound `b` with reason `r` is accounted for by `cites`: a literal reason is cited, a
+/// permanent one needs nothing, and a bound with no reason must be absent.
+spec fn covered(r: Reason, b: Option<QDelta>, cites: Seq<(i32, RelV<Var>)>) -> bool {
+    match r.why {
+        Why::Untracked => b is None,
+        Why::Lit(l) => cites.contains((l, r.rel@)),
+        Why::Permanent => true,
+    }
+}
+
+proof fn lemma_covered_prefix(r: Reason, b: Option<QDelta>, c0: Seq<(i32, RelV<Var>)>, c1: Seq<(i32, RelV<Var>)>)
+    requires
+        covered(r, b, c0),
+        c0.is_prefix_of(c1),
+    ensures
+        covered(r, b, c1),
+{
+    if let Why::Lit(l) = r.why {
+        let k = choose|k: int| 0 <= k < c0.len() && c0[k] == (l, r.rel@);
+        assert(c1[k] == c0[k]);
+    }
+}
+
+/// Under a valuation satisfying every cited relation and every permanent one, the relation of
+/// a covered reason holds.
+proof fn lemma_covered_holds(r: Reason, b: Option<QDelta>, cites: Seq<(i32, RelV<Var>)>, perms: Set<RelV<Var>>, y: spec_fn(Var) -> Rat)
+    requires
+        covered(r, b, cites),
+        reason_wf(r, perms),
+        perms_hold(perms, y),
+        forall|k: int| 0 <= k < cites.len() ==> rel_holds(y, #[trigger] cites[k].1),
+    ensures
+        r.why is Untracked ==> b is None,
+        !(r.why is Untracked) ==> rel_holds(y, r.rel@),
+{
+    if let Why::Lit(l) = r.why {
+        let k = choose|k: int| 0 <= k < cites.len() && cites[k] == (l, r.rel@);
+        assert(rel_holds(y, cites[k].1));
+    }
+}
+
+/// Account for the bound `b` with reason `r` in the conflict clause: insert the negation of a
+/// literal reason and cite it; an error for a bound with no reason.
+#[allow(unused_variables)]  // `p` is used in proofs only
+fn cite(clause: &mut Vec<i32>, cites: Ghost<Cites>, r: &Reason, b: &Option<QDelta>, p: Ghost<Set<RelV<Var>>>) -> (res: SolverResult<
+    Ghost<Cites>,
+>)
+    requires
+        sorted_strict(old(clause)@),
+        cites_in(cites@, old(clause)@),
+        reason_wf(*r, p@),
+    ensures
+        res matches Ok(c2) ==> sorted_strict(final(clause)@) && cites_in(c2@, final(clause)@) && covered(*r, *b, c2@)
+            && cites@.is_prefix_of(c2@),
+{
+    match &r.why {
+        Why::Untracked => {
+            if b.is_some() {
+                return Err(solver_error("explain: a cited bound has no reason"));
+            }
+            Ok(cites)
+        },
+        Why::Lit(l) => {
+            let ghost k0 = clause@;
+            insert_sorted(clause, -*l);
+            let c2: Ghost<Seq<(i32, RelV<Var>)>> = Ghost(cites@.push((*l, r.rel@)));
+            proof {
+                assert forall|k: int| 0 <= k < c2@.len() implies (#[trigger] c2@[k]).0 != 0 && c2@[k].0 != i32::MIN && clause@.contains(neg(c2@[k].0)) by {
+                    if k < cites@.len() {
+                        assert(c2@[k] == cites@[k]);
+                        assert(k0.contains(neg(cites@[k].0)));
+                    }
+                }
+                assert(c2@[cites@.len() as int] == (*l, r.rel@));
+                assert(cites@.is_prefix_of(c2@));
+            }
+            Ok(c2)
+        },
+        Why::Permanent => Ok(cites),
+    }
+}
+
+/// A copy of a list of bound references.
+fn copy_refs(c: &Vec<BoundRef>) -> (r: Vec<BoundRef>)
+    ensures
+        r@ == c@,
+{
+    let mut out: Vec<BoundRef> = Vec::new();
+    let mut i: usize = 0;
+    while i < c.len()
+        invariant
+            i <= c@.len(),
+            out@ == c@.subrange(0, i as int),
+        decreases c@.len() - i,
+    {
+        out.push(c[i]);
+        proof {
+            assert(out@ =~= c@.subrange(0, i + 1));
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(out@ =~= c@);
+    }
+    out
+}
+
+/// `n` reasons with no claim.
+fn untracked(n: usize) -> (r: Vec<Reason>)
+    ensures
+        r@.len() == n,
+        forall|i: int| 0 <= i < n ==> (#[trigger] r@[i]).why is Untracked,
+{
+    let mut out: Vec<Reason> = Vec::new();
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            i <= n,
+            out@.len() == i,
+            forall|j: int| 0 <= j < i ==> (#[trigger] out@[j]).why is Untracked,
+        decreases n - i,
+    {
+        out.push(Reason { why: Why::Untracked, rel: Ghost(arbitrary()) });
+        i = i + 1;
+    }
+    out
+}
+
+/// A relation prepared for bounding one variable: the normalized and tightened relation `rel`
+/// derived from a constraint's relation `raw` (ghost), and the `Q_δ` bounds of `rel`'s terms.
+/// Verified (the type invariant): `rel` has the same integer solutions as `raw`, and a rational
+/// value of `rel`'s terms is within `bounds` exactly when it satisfies `rel`.
+pub struct NormRel {
+    rel: Rel<RBig>,
+    bounds: Bounds<QDelta>,
+    raw: Ghost<RelV<Var>>,
+}
+
+impl NormRel {
+    #[verifier::type_invariant]
+    spec fn wf(&self) -> bool {
+        &&& int_same_sols(rel_view(self.rel), self.raw@)
+        &&& forall|l: Rat| l.wf() ==> #[trigger] in_qbounds(self.bounds, qof(l)) == kind_holds(
+            kind_view(self.rel.constraint_type),
+            l,
+            rbig_view(self.rel.constant),
+        )
+    }
+
+    /// The terms of the relation (normalized: sorted by variable, coprime integer coefficients,
+    /// the first one positive).
+    pub fn terms(&self) -> &Vec<Mon<RBig>> {
+        &self.rel.terms
+    }
+
+    /// The relation itself, bounded as it is: for a definitional row, whose slack is defined by
+    /// these very terms.
+    pub fn exact(rel: Rel<RBig>) -> (r: NormRel) {
+        let bounds = rel.to_qdelta_bounds();
+        let ghost raw = rel_view(rel);
+        proof {
+            lemma_int_same_sols_refl(raw);
+        }
+        NormRel { rel, bounds, raw: Ghost(raw) }
+    }
+}
+
+/// A relation has the same integer solutions as itself.
+proof fn lemma_int_same_sols_refl(a: RelV<Var>)
+    ensures
+        int_same_sols(a, a),
+{
+}
+
+/// What [`prepare`] made of a constraint's relation.
+#[allow(clippy::large_enum_variant)]  // a short-lived value, as the relation it replaces was
+pub enum Prepared {
+    /// It has no variables and holds.
+    Holds,
+    /// It has no integer solution: the conflict of its literal alone.
+    Conflict(Refutation),
+    /// The relation to bound.
+    Bounds(NormRel),
+}
+
+/// Prepare the relation `raw` of the constraint of literal `lit` for bounding: a relation with no
+/// terms is decided by its constant; otherwise it is normalized ([`Rel::normalize`]) and
+/// tightened to the integer grid ([`Rel::tighten_integral`]), which may find it has no integer
+/// solution. An error if `lit` is `0` or `i32::MIN`.
+pub fn prepare(raw: Rel<RBig>, lit: i32) -> (r: SolverResult<Prepared>)
+    ensures
+        r matches Ok(Prepared::Bounds(n)) ==> n.raw_s() == rel_view(raw),
+        r matches Ok(Prepared::Conflict(c)) ==> c.cites_s() == seq![(lit, rel_view(raw))],
+{
+    if lit == 0 || lit == i32::MIN {
+        return Err(solver_error("lira-inc: a constraint's literal is 0 or i32::MIN"));
+    }
+    let ghost r0 = rel_view(raw);
+    let mut rel = raw;
+    if rel.terms.len() == 0 {
+        let zero = rbig_zero();
+        let o = rbig_cmp(&zero, &rel.constant);
+        let holds = match rel.constraint_type {
+            Constraint::Eq => matches!(o, Ordering::Equal),
+            Constraint::Le => !matches!(o, Ordering::Greater),
+            Constraint::Lt => matches!(o, Ordering::Less),
+            Constraint::Ge => !matches!(o, Ordering::Less),
+            Constraint::Gt => matches!(o, Ordering::Greater),
+        };
+        proof {
+            let c = rbig_view(rel.constant);
+            let z = rbig_view(zero);
+            lemma_rle_total(z, c);
+            lemma_kind_cong(r0.kind, z, rzero(), c, c);
+            assert(holds == kind_holds(r0.kind, z, c));
+            assert forall|y: spec_fn(Var) -> Rat| #[trigger] rel_holds(y, r0) == kind_holds(r0.kind, rzero(), c) by {
+                assert(lsum(y, r0.terms) == rzero());
+            }
+        }
+        if holds {
+            return Ok(Prepared::Holds);
+        }
+        return Ok(Prepared::Conflict(Refutation::single(lit, Ghost(r0))));
+    }
+    rel.normalize();
+    let ghost r1 = rel_view(rel);
+    if rel.tighten_integral() {
+        proof {
+            assert forall|y: spec_fn(Var) -> Rat| val_wf(y) && int_val(y) implies !#[trigger] rel_holds(y, r0) by {
+                assert(rel_holds(y, r1) == rel_holds(y, r0));
+                if rel_holds(y, r1) {
+                    assert(!(val_wf(y) && int_val(y)));
+                }
+            }
+        }
+        return Ok(Prepared::Conflict(Refutation::single(lit, Ghost(r0))));
+    }
+    let bounds = rel.to_qdelta_bounds();
+    proof {
+        assert forall|y: spec_fn(Var) -> Rat| val_wf(y) && int_val(y) implies #[trigger] rel_holds(y, rel_view(rel)) == rel_holds(y, r0) by {
+            assert(rel_holds(y, rel_view(rel)) == rel_holds(y, r1));
+            assert(rel_holds(y, r1) == rel_holds(y, r0));
+        }
+    }
+    Ok(Prepared::Bounds(NormRel { rel, bounds, raw: Ghost(r0) }))
+}
+
+impl NormRel {
+    pub closed spec fn raw_s(&self) -> RelV<Var> {
+        self.raw@
+    }
+}
+
+/// A conflict clause of the incremental front end, built by verified code from the reasons of
+/// the bounds a conflict cites. Verified (the type invariant): the clause holds the negation of
+/// every cited literal, and the cited literals' relations have no common integer solution that
+/// satisfies the definitions and the permanent relations (`refutes`).
+pub struct Refutation {
+    clause: Vec<i32>,
+    cites: Ghost<Seq<(i32, RelV<Var>)>>,
+    defs: Ghost<Seq<Def>>,
+    perms: Ghost<Set<RelV<Var>>>,
+}
+
+impl Refutation {
+    #[verifier::type_invariant]
+    spec fn wf(&self) -> bool {
+        &&& forall|k: int|
+            0 <= k < self.cites@.len() ==> (#[trigger] self.cites@[k]).0 != 0 && self.cites@[k].0 != i32::MIN && self.clause@.contains(neg(self.cites@[k].0))
+        &&& refutes(self.defs@, self.perms@, self.cites@)
+    }
+
+    pub closed spec fn clause_s(&self) -> Seq<i32> {
+        self.clause@
+    }
+
+    /// The literals cited, each with the relation of its constraint.
+    pub closed spec fn cites_s(&self) -> Seq<(i32, RelV<Var>)> {
+        self.cites@
+    }
+
+    /// The definitions the conflict is about.
+    pub closed spec fn defs_s(&self) -> Seq<Def> {
+        self.defs@
+    }
+
+    /// The permanent relations it may rely on.
+    pub closed spec fn perms_s(&self) -> Set<RelV<Var>> {
+        self.perms@
+    }
+
+    /// What a refutation guarantees.
+    pub proof fn lemma_sound(tracked &self)
+        ensures
+            forall|k: int| 0 <= k < self.cites_s().len() ==> self.clause_s().contains(neg((#[trigger] self.cites_s()[k]).0)),
+            refutes(self.defs_s(), self.perms_s(), self.cites_s()),
+    {
+        use_type_invariant(self);
+    }
+
+    /// The conflict clause: the negated literals.
+    pub fn clause(&self) -> (r: &Vec<i32>)
+        ensures
+            r@ == self.clause_s(),
+    {
+        &self.clause
+    }
+
+    /// The conflict of one literal whose relation has no integer solution.
+    #[allow(unused_variables)]  // `raw` is used in proofs only
+    fn single(lit: i32, raw: Ghost<RelV<Var>>) -> (r: Refutation)
+        requires
+            lit != 0 && lit != i32::MIN,
+            forall|y: spec_fn(Var) -> Rat| val_wf(y) && int_val(y) ==> !#[trigger] rel_holds(y, raw@),
+        ensures
+            r.cites_s() == seq![(lit, raw@)],
+    {
+        let mut clause = Vec::new();
+        clause.push(-lit);
+        let ghost cites = seq![(lit, raw@)];
+        proof {
+            assert(clause@[0] == neg(lit));
+            assert forall|y: spec_fn(Var) -> Rat| val_wf(y) && int_val(y) && #[trigger] defs_hold(Seq::empty(), y) && perms_hold(
+                Set::empty(),
+                y,
+            ) implies exists|k: int| 0 <= k < cites.len() && !rel_holds(y, #[trigger] cites[k].1) by {
+                assert(!rel_holds(y, cites[0].1));
+            }
+        }
+        Refutation { clause, cites: Ghost(cites), defs: Ghost(Seq::empty()), perms: Ghost(Set::empty()) }
+    }
+}
+
 /// The tableau, the owners of its rows and columns, and the definitions behind it.
 pub struct Basis {
     /// Low-level tableau representing equations b/w basic and non-basic variables. The tableau has
@@ -1284,6 +1863,8 @@ pub struct Basis {
     vals_fresh: bool,
     /// The open nodes of a branch-and-bound search, with their bounds and conflicts.
     br: Branching,
+    /// The reason for every bound, and the bound trail.
+    rs: Reasons,
 }
 
 impl Basis {
@@ -1355,6 +1936,178 @@ impl Basis {
         self.br
     }
 
+    /// The reasons and the bound trail.
+    pub closed spec fn rs_s(&self) -> Reasons {
+        self.rs
+    }
+
+    /// The relations of the permanent bounds asserted so far.
+    pub closed spec fn perms(&self) -> Set<RelV<Var>> {
+        self.rs.perms@
+    }
+
+    /// The bounds the branch-and-bound search started from: the records' bounds, or the root
+    /// node's while a search is open.
+    pub closed spec fn root_bnds(&self) -> Seq<Bounds<QDelta>> {
+        if self.br.nodes@.len() == 0 {
+            bnds(self.vinfo())
+        } else {
+            self.br.nodes@[0].node@
+        }
+    }
+
+    /// **Every bound is justified by its reason** (`justifies`): the reasons of each record's
+    /// bounds at the root of the search, and those of every trail entry. The last conflict, if
+    /// any, is an integer conflict of the current bounds, with no search open.
+    #[verifier::opaque]
+    pub closed spec fn rs_ok(&self) -> bool {
+        let st = self.root_bnds();
+        let n = self.vinfo().len();
+        let defs = self.defs();
+        let vars = self.vars_s();
+        let p = self.rs.perms@;
+        &&& self.rs.lower@.len() == n
+        &&& self.rs.upper@.len() == n
+        &&& forall|i: int|
+            0 <= i < n ==> justifies(defs, vars[i], BoundSide::Lower, st[i].lower, #[trigger] self.rs.lower@[i]) && reason_wf(
+                self.rs.lower@[i],
+                p,
+            )
+        &&& forall|i: int|
+            0 <= i < n ==> justifies(defs, vars[i], BoundSide::Upper, st[i].upper, #[trigger] self.rs.upper@[i]) && reason_wf(
+                self.rs.upper@[i],
+                p,
+            )
+        &&& forall|k: int| 0 <= k < self.rs.trail@.len() ==> undo_ok(#[trigger] self.rs.trail@[k], defs, vars, p, n)
+        &&& self.rs.last is Some ==> self.br.nodes@.len() == 0 && self.int_infeasible(self.rs.last->Some_0@)
+    }
+
+    /// The reasons are kept when nothing they depend on changes (the conflict, if kept, is one
+    /// of the same bounds).
+    proof fn lemma_rs_frame(b0: &Basis, b1: &Basis)
+        requires
+            b0.rs_ok(),
+            b1.rs.lower == b0.rs.lower,
+            b1.rs.upper == b0.rs.upper,
+            b1.rs.trail == b0.rs.trail,
+            b1.rs.perms == b0.rs.perms,
+            b0.defs().is_prefix_of(b1.defs()),
+            b0.vars_s().is_prefix_of(b1.vars_s()),
+            b1.vinfo().len() == b0.vinfo().len(),
+            b0.vinfo().len() == b0.vars_s().len(),
+            b1.vars_s().len() == b0.vars_s().len(),
+            b1.root_bnds() == b0.root_bnds(),
+            b1.rs.last is Some ==> b1.br.nodes@.len() == 0 && b1.int_infeasible(b1.rs.last->Some_0@),
+        ensures
+            b1.rs_ok(),
+    {
+        reveal(Basis::rs_ok);
+        let n = b0.vinfo().len();
+        let st = b0.root_bnds();
+        assert forall|i: int| 0 <= i < n implies justifies(b1.defs(), b1.vars_s()[i], BoundSide::Lower, st[i].lower, #[trigger] b1.rs.lower@[i]) by {
+            assert(justifies(b0.defs(), b0.vars_s()[i], BoundSide::Lower, st[i].lower, b0.rs.lower@[i]));
+            assert(b1.vars_s()[i] == b0.vars_s()[i]);
+            lemma_justifies_prefix(b0.defs(), b1.defs(), b0.vars_s()[i], BoundSide::Lower, st[i].lower, b0.rs.lower@[i]);
+        }
+        assert forall|i: int| 0 <= i < n implies justifies(b1.defs(), b1.vars_s()[i], BoundSide::Upper, st[i].upper, #[trigger] b1.rs.upper@[i]) by {
+            assert(justifies(b0.defs(), b0.vars_s()[i], BoundSide::Upper, st[i].upper, b0.rs.upper@[i]));
+            assert(b1.vars_s()[i] == b0.vars_s()[i]);
+            lemma_justifies_prefix(b0.defs(), b1.defs(), b0.vars_s()[i], BoundSide::Upper, st[i].upper, b0.rs.upper@[i]);
+        }
+        assert forall|k: int| 0 <= k < b1.rs.trail@.len() implies undo_ok(#[trigger] b1.rs.trail@[k], b1.defs(), b1.vars_s(), b1.rs.perms@, n) by {
+            let e = b0.rs.trail@[k];
+            assert(undo_ok(e, b0.defs(), b0.vars_s(), b0.rs.perms@, n));
+            assert(b1.vars_s()[e.idx as int] == b0.vars_s()[e.idx as int]);
+            lemma_justifies_prefix(b0.defs(), b1.defs(), b0.vars_s()[e.idx as int], e.side, e.bound, e.reason);
+        }
+    }
+
+    /// The reasons are kept when only what they do not depend on changes.
+    proof fn lemma_rs_keep(b0: &Basis, b1: &Basis)
+        requires
+            b0.rs_ok(),
+            b0.vinfo().len() == b0.vars_s().len(),
+            b1.rs == b0.rs,
+            b1.defs() == b0.defs(),
+            b1.vars_s() == b0.vars_s(),
+            b1.vinfo().len() == b0.vinfo().len(),
+            b1.br.nodes@.len() == b0.br.nodes@.len(),
+            b1.root_bnds() == b0.root_bnds(),
+        ensures
+            b1.rs_ok(),
+    {
+        reveal(Basis::rs_ok);
+        if b1.rs.last is Some {
+            assert(bnds(b1.vinfo()) == b1.root_bnds());
+            assert(bnds(b0.vinfo()) == b0.root_bnds());
+        }
+        Self::lemma_rs_frame(b0, b1);
+    }
+
+    /// A new record with no bound and no reason, and possibly a new definition, with no search
+    /// open: the reasons carry over.
+    proof fn lemma_rs_grow(b0: &Basis, b1: &Basis)
+        requires
+            b0.rs_ok(),
+            b0.br.nodes@.len() == 0,
+            b1.br.nodes@.len() == 0,
+            b0.defs().is_prefix_of(b1.defs()),
+            b0.vars_s().is_prefix_of(b1.vars_s()),
+            b0.vinfo().len() == b0.vars_s().len(),
+            b1.vinfo().len() == b0.vinfo().len() + 1,
+            b1.vars_s().len() == b1.vinfo().len(),
+            forall|i: int| 0 <= i < b0.vinfo().len() ==> (#[trigger] b1.vinfo()[i]).bounds == b0.vinfo()[i].bounds,
+            b1.rs.lower@.len() == b1.vinfo().len(),
+            b1.rs.upper@.len() == b1.vinfo().len(),
+            forall|i: int| 0 <= i < b0.vinfo().len() ==> #[trigger] b1.rs.lower@[i] == b0.rs.lower@[i],
+            forall|i: int| 0 <= i < b0.vinfo().len() ==> #[trigger] b1.rs.upper@[i] == b0.rs.upper@[i],
+            b1.rs.lower@[b0.vinfo().len() as int].why is Untracked,
+            b1.rs.upper@[b0.vinfo().len() as int].why is Untracked,
+            b1.rs.trail == b0.rs.trail,
+            b1.rs.perms == b0.rs.perms,
+            b1.rs.last is None,
+        ensures
+            b1.rs_ok(),
+    {
+        reveal(Basis::rs_ok);
+        let n0 = b0.vinfo().len();
+        let st = bnds(b1.vinfo());
+        let st0 = bnds(b0.vinfo());
+        assert(b1.root_bnds() == st);
+        assert(b0.root_bnds() == st0);
+        let p = b1.rs.perms@;
+        assert forall|i: int| 0 <= i < b1.vinfo().len() implies justifies(b1.defs(), b1.vars_s()[i], BoundSide::Lower, st[i].lower, #[trigger] b1.rs.lower@[i])
+            && reason_wf(b1.rs.lower@[i], p) by {
+            if i < n0 {
+                assert(st[i] == st0[i]) by {
+                    assert(st[i] == b1.vinfo()[i].bounds);
+                    assert(st0[i] == b0.vinfo()[i].bounds);
+                }
+                assert(b1.vars_s()[i] == b0.vars_s()[i]);
+                assert(justifies(b0.defs(), b0.vars_s()[i], BoundSide::Lower, st0[i].lower, b0.rs.lower@[i]));
+                lemma_justifies_prefix(b0.defs(), b1.defs(), b0.vars_s()[i], BoundSide::Lower, st0[i].lower, b0.rs.lower@[i]);
+            }
+        }
+        assert forall|i: int| 0 <= i < b1.vinfo().len() implies justifies(b1.defs(), b1.vars_s()[i], BoundSide::Upper, st[i].upper, #[trigger] b1.rs.upper@[i])
+            && reason_wf(b1.rs.upper@[i], p) by {
+            if i < n0 {
+                assert(st[i] == st0[i]) by {
+                    assert(st[i] == b1.vinfo()[i].bounds);
+                    assert(st0[i] == b0.vinfo()[i].bounds);
+                }
+                assert(b1.vars_s()[i] == b0.vars_s()[i]);
+                assert(justifies(b0.defs(), b0.vars_s()[i], BoundSide::Upper, st0[i].upper, b0.rs.upper@[i]));
+                lemma_justifies_prefix(b0.defs(), b1.defs(), b0.vars_s()[i], BoundSide::Upper, st0[i].upper, b0.rs.upper@[i]);
+            }
+        }
+        assert forall|k: int| 0 <= k < b1.rs.trail@.len() implies undo_ok(#[trigger] b1.rs.trail@[k], b1.defs(), b1.vars_s(), p, b1.vinfo().len()) by {
+            let e = b0.rs.trail@[k];
+            assert(undo_ok(e, b0.defs(), b0.vars_s(), p, n0));
+            assert(b1.vars_s()[e.idx as int] == b0.vars_s()[e.idx as int]);
+            lemma_justifies_prefix(b0.defs(), b1.defs(), b0.vars_s()[e.idx as int], e.side, e.bound, e.reason);
+        }
+    }
+
     /// The number of open branch-and-bound nodes.
     pub closed spec fn depth(&self) -> int {
         self.br.nodes@.len() as int
@@ -1393,6 +2146,7 @@ impl Basis {
         &&& self.fresh() ==> self.vals_ok()
         &&& ids_distinct(self.vars_s())
         &&& self.br_ok()
+        &&& self.rs_ok()
     }
 
     /// Only the values of the variables changed: the rows, owners, definitions, bounds and
@@ -1405,6 +2159,7 @@ impl Basis {
         &&& self.defs() == old.defs()
         &&& self.nforms() == old.nforms()
         &&& self.br_s() == old.br_s()
+        &&& self.rs_s() == old.rs_s()
         &&& self.vinfo().len() == old.vinfo().len()
         &&& forall|i: int|
             0 <= i < self.vinfo().len() ==> (#[trigger] self.vinfo()[i]).bounds == old.vinfo()[i].bounds && self.vinfo()[i].owner
@@ -1456,8 +2211,8 @@ impl Basis {
         &self.variables
     }
 
-    /// The basis is `b0` with other bounds and owners, and the same values: the invariant
-    /// carries over.
+    /// The basis is `b0` with other bounds and reasons and the same values, with no search open
+    /// and every bound justified: the invariant carries over.
     proof fn lemma_frame(b0: &Basis, b1: &Basis)
         requires
             b0.inv(),
@@ -1469,19 +2224,16 @@ impl Basis {
             b1.forms == b0.forms,
             b1.seed == b0.seed,
             b1.vals_fresh == b0.vals_fresh,
-            b1.br.nodes == b0.br.nodes,
-            b1.br.pending == b0.br.pending,
-            b1.br.nodes@.len() > 0 ==> b1.br.tainted,
+            b1.br.nodes@.len() == 0,
             b1.variables@.len() == b0.variables@.len(),
             forall|i: int|
                 0 <= i < b1.variables@.len() ==> (#[trigger] b1.variables@[i]).val == b0.variables@[i].val && b1.variables@[i].var
                     == b0.variables@[i].var,
+            b1.rs_ok(),
         ensures
             b1.inv(),
     {
-        reveal(Basis::br_ok);
         assert(b1.defs() =~= b0.defs());
-        assert(bnds(b1.vinfo()).len() == bnds(b0.vinfo()).len());
         let n = b0.variables@.len() as int;
         assert forall|i: int| 0 <= i < n implies #[trigger] b0.xr()(i) == b1.xr()(i) && b0.xi()(i) == b1.xi()(i) by {
             assert(b1.variables@[i].val == b0.variables@[i].val);
@@ -1493,49 +2245,886 @@ impl Basis {
         assert forall|i: int| 0 <= i < n implies (#[trigger] b1.vinfo()[i]).var == b1.vars_s()[i] by {
             assert(b1.variables@[i].var == b0.variables@[i].var);
         }
+        Self::lemma_br_empty(b1);
     }
 
-    /// Set the lower bound of variable `idx` (nothing happens if there is no such variable).
-    pub fn set_lower(&mut self, idx: usize, bound: Option<QDelta>)
+    /// Only the last conflict changed, to one of the current bounds: the invariant carries over.
+    proof fn lemma_last_only(b0: &Basis, b1: &Basis)
+        requires
+            b0.inv(),
+            b1.tableau == b0.tableau,
+            b1.basic == b0.basic,
+            b1.non_basic == b0.non_basic,
+            b1.vars == b0.vars,
+            b1.seen == b0.seen,
+            b1.forms == b0.forms,
+            b1.seed == b0.seed,
+            b1.vals_fresh == b0.vals_fresh,
+            b1.variables == b0.variables,
+            b1.br == b0.br,
+            b1.rs.lower == b0.rs.lower,
+            b1.rs.upper == b0.rs.upper,
+            b1.rs.trail == b0.rs.trail,
+            b1.rs.perms == b0.rs.perms,
+            b1.rs.last is Some ==> b1.br.nodes@.len() == 0 && b1.int_infeasible(b1.rs.last->Some_0@),
+        ensures
+            b1.inv(),
+    {
+        assert(b1.defs() =~= b0.defs());
+        Self::lemma_rs_frame(b0, b1);
+        reveal(Basis::br_ok);
+    }
+
+    /// Put `val` in place as the `side` bound of record `idx`, with `reason`, if it is tighter than
+    /// the current one (the old bound and its reason go on the trail, at `level`). Then, unless
+    /// the bound was not tighter and `skip_loose` is set, a non-basic variable outside the new
+    /// bound is moved onto it. `Some(true)`: the variable's value satisfies the new bound.
+    fn put_bound(&mut self, idx: usize, side: BoundSide, val: &QDelta, reason: Reason, level: usize, skip_loose: bool) -> (r: SolverResult<
+        Option<bool>,
+    >)
+        requires
+            old(self).inv(),
+            old(self).depth() == 0,
+            idx < old(self).vinfo().len(),
+            reason_wf(reason, old(self).rs.perms@),
+            justifies(old(self).defs(), old(self).vars_s()[idx as int], side, Some(*val), reason),
+        ensures
+            final(self).inv(),
+            final(self).defs() == old(self).defs(),
+            final(self).vars_s() == old(self).vars_s(),
+            final(self).nforms() == old(self).nforms(),
+            final(self).depth() == 0,
+            final(self).rs.perms == old(self).rs.perms,
+    {
+        proof {
+            reveal(Basis::rs_ok);
+        }
+        let lower = match side {
+            BoundSide::Lower => true,
+            BoundSide::Upper => false,
+        };
+        let tighter = if lower {
+            match &self.variables[idx].bounds.lower {
+                None => true,
+                Some(l) => matches!(l.compare(val), Ordering::Less),
+            }
+        } else {
+            match &self.variables[idx].bounds.upper {
+                None => true,
+                Some(u) => matches!(val.compare(u), Ordering::Less),
+            }
+        };
+        if tighter {
+            let ghost b0 = *self;
+            let ghost r0 = reason;
+            let mut slot = Some(val.duplicate());
+            let mut why = reason;
+            if lower {
+                core::mem::swap(&mut self.variables[idx].bounds.lower, &mut slot);
+                core::mem::swap(&mut self.rs.lower[idx], &mut why);
+            } else {
+                core::mem::swap(&mut self.variables[idx].bounds.upper, &mut slot);
+                core::mem::swap(&mut self.rs.upper[idx], &mut why);
+            }
+            let ghost e = Undo { idx, side, bound: slot, reason: why, level };
+            self.rs.trail.push(Undo { idx, side, bound: slot, reason: why, level });
+            self.rs.last = None;
+            proof {
+                reveal(Basis::rs_ok);
+                let i = idx as int;
+                let n = b0.vinfo().len();
+                let st = bnds(self.vinfo());
+                let st0 = bnds(b0.vinfo());
+                let defs = self.defs();
+                let vars = self.vars_s();
+                assert(defs =~= b0.defs());
+                assert(self.root_bnds() == st);
+                assert(b0.root_bnds() == st0);
+                let p = self.rs.perms@;
+                // The new bound is justified by its reason.
+                let nb = if lower {
+                    st[i].lower
+                } else {
+                    st[i].upper
+                };
+                assert(nb is Some && nb->Some_0@ == val@) by {
+                    assert(st[i] == self.vinfo()[i].bounds);
+                }
+                if !(r0.why is Untracked) {
+                    assert forall|y: spec_fn(Var) -> Rat| val_wf(y) && int_val(y) && defs_hold(defs, y) && rel_holds(y, r0.rel@) implies #[trigger] side_sat(
+                        nb,
+                        side,
+                        qof(y(vars[i])),
+                    ) by {
+                        assert(side_sat(Some(*val), side, qof(y(vars[i]))));
+                    }
+                }
+                assert(justifies(defs, vars[i], side, nb, r0));
+                assert forall|j: int| 0 <= j < n implies justifies(defs, vars[j], BoundSide::Lower, st[j].lower, #[trigger] self.rs.lower@[j])
+                    && reason_wf(self.rs.lower@[j], p) by {
+                    assert(st[j] == self.vinfo()[j].bounds);
+                    assert(st0[j] == b0.vinfo()[j].bounds);
+                    if j != i || !lower {
+                        assert(self.rs.lower@[j] == b0.rs.lower@[j]);
+                        assert(st[j].lower == st0[j].lower);
+                    }
+                }
+                assert forall|j: int| 0 <= j < n implies justifies(defs, vars[j], BoundSide::Upper, st[j].upper, #[trigger] self.rs.upper@[j])
+                    && reason_wf(self.rs.upper@[j], p) by {
+                    assert(st[j] == self.vinfo()[j].bounds);
+                    assert(st0[j] == b0.vinfo()[j].bounds);
+                    if j != i || lower {
+                        assert(self.rs.upper@[j] == b0.rs.upper@[j]);
+                        assert(st[j].upper == st0[j].upper);
+                    }
+                }
+                // The entry holds the old bound and its reason.
+                assert(undo_ok(e, defs, vars, p, n)) by {
+                    assert(st0[i] == b0.vinfo()[i].bounds);
+                    if lower {
+                        assert(justifies(defs, vars[i], BoundSide::Lower, st0[i].lower, b0.rs.lower@[i]));
+                    } else {
+                        assert(justifies(defs, vars[i], BoundSide::Upper, st0[i].upper, b0.rs.upper@[i]));
+                    }
+                }
+                assert forall|k: int| 0 <= k < self.rs.trail@.len() implies undo_ok(#[trigger] self.rs.trail@[k], defs, vars, p, n) by {
+                    if k < b0.rs.trail@.len() {
+                        assert(self.rs.trail@[k] == b0.rs.trail@[k]);
+                    } else {
+                        assert(self.rs.trail@[k] == e);
+                    }
+                }
+                assert(self.rs_ok());
+                Self::lemma_frame(&b0, self);
+            }
+        } else if skip_loose {
+            return Ok(None);
+        }
+        let satisfied = if lower {
+            !matches!(val.compare(&self.variables[idx].val), Ordering::Greater)
+        } else {
+            !matches!(self.variables[idx].val.compare(val), Ordering::Greater)
+        };
+        if satisfied {
+            return Ok(Some(true));
+        }
+        let col = match &self.variables[idx].owner {
+            Owner::NonBasic(c) => Some(*c),
+            Owner::Basic(_) => None,
+        };
+        if let Some(c) = col {
+            self.update(c, val)?;
+        }
+        Ok(None)
+    }
+
+    /// Assert `val` as the `side` bound of record `idx`, with no reason (the old
+    /// `LRASolver::assert_lower` / `assert_upper`): `Some(false)` if it crosses the opposite
+    /// bound (nothing is asserted), `Some(true)` if the variable's value satisfies it. A bound
+    /// that is not tighter is not asserted. An error while a branch-and-bound search is open.
+    pub fn assert_untracked(&mut self, idx: usize, side: BoundSide, val: &QDelta, level: usize) -> (r: SolverResult<Option<bool>>)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
             final(self).defs() == old(self).defs(),
+            final(self).vars_s() == old(self).vars_s(),
+            final(self).nforms() == old(self).nforms(),
     {
-        let ghost b0 = *self;
-        if idx < self.variables.len() {
-            self.variables[idx].bounds.lower = bound;
-        }
-        // A bound changed under an open branch-and-bound search: its nodes' bounds are no longer
-        // the basis's, so the search can only fail from here.
         if self.br.nodes.len() > 0 {
-            self.br.tainted = true;
+            return Err(solver_error("assert bound: a branch-and-bound search is open"));
         }
-        proof {
-            Self::lemma_frame(&b0, self);
+        if idx >= self.variables.len() {
+            return Err(solver_error("assert bound: no such variable"));
         }
+        let crossed = match side {
+            BoundSide::Lower => crosses_upper(&self.variables[idx].bounds, val),
+            BoundSide::Upper => crosses_lower(&self.variables[idx].bounds, val),
+        };
+        if crossed {
+            return Ok(Some(false));
+        }
+        self.put_bound(idx, side, val, Reason { why: Why::Untracked, rel: Ghost(arbitrary()) }, level, false)
     }
 
-    /// Set the upper bound of variable `idx` (nothing happens if there is no such variable).
-    pub fn set_upper(&mut self, idx: usize, bound: Option<QDelta>)
+    /// Record `idx`'s variable stands for `terms`: its value is theirs under every valuation that
+    /// satisfies the definitions.
+    pub open spec fn stands_for(&self, idx: int, terms: Seq<(Var, Rat)>) -> bool {
+        forall|y: spec_fn(Var) -> Rat| val_wf(y) && #[trigger] defs_hold(self.defs(), y) ==> req(y(self.vars_s()[idx]), lsum(y, terms))
+    }
+
+    /// Assert the bounds of the prepared relation `n` (lower first) on record `idx`, whose
+    /// variable must stand for `n`'s terms: the variable itself (`form` is `None`, and the terms
+    /// are `1·x`) or the slack of the `form`-th definition added by [`Self::add_row`]
+    /// ([`Self::def_matches`]). The reason is the literal `lit`, or, for `None`, a permanent bound
+    /// (its relation becomes a permanent relation). A side that crosses the opposite bound is not
+    /// asserted: its conflict is returned. With a literal, a bound no tighter than the current one
+    /// is skipped. Verified: every bound asserted is justified by `n`'s relation. An error if a
+    /// branch-and-bound search is open, if the variable does not stand for the terms, if the
+    /// literal is `0` or `i32::MIN`, or if a crossed bound has no reason.
+    pub fn assert_rel(&mut self, idx: usize, form: Option<usize>, n: &NormRel, lit: Option<i32>, level: usize) -> (r: SolverResult<
+        Option<Refutation>,
+    >)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
             final(self).defs() == old(self).defs(),
+            final(self).vars_s() == old(self).vars_s(),
+            final(self).nforms() == old(self).nforms(),
+            old(self).perms().subset_of(final(self).perms()),
+            r is Ok && lit is None ==> final(self).perms().contains(n.raw_s()),
+            r matches Ok(Some(c)) ==> c.defs_s() == final(self).defs() && c.perms_s() == final(self).perms(),
     {
-        let ghost b0 = *self;
-        if idx < self.variables.len() {
-            self.variables[idx].bounds.upper = bound;
-        }
-        // A bound changed under an open branch-and-bound search: its nodes' bounds are no longer
-        // the basis's, so the search can only fail from here.
         if self.br.nodes.len() > 0 {
-            self.br.tainted = true;
+            return Err(solver_error("assert bound: a branch-and-bound search is open"));
+        }
+        if idx >= self.variables.len() {
+            return Err(solver_error("assert bound: no such variable"));
+        }
+        match lit {
+            Some(l) => {
+                if l == 0 || l == i32::MIN {
+                    return Err(solver_error("assert bound: the literal is 0 or i32::MIN"));
+                }
+            },
+            None => {},
         }
         proof {
-            Self::lemma_frame(&b0, self);
+            use_type_invariant(n);
+        }
+        let x = self.vars[idx];
+        let one = rbig_one();
+        let stands = match form {
+            None => n.rel.terms.len() == 1 && var_eq(n.rel.terms[0].var, x) && rbig_eq(&n.rel.terms[0].coeff, &one),
+            Some(k) => match self.def_matches(k, n.rel.terms.as_slice()) {
+                Some(s) => var_eq(s, x),
+                None => false,
+            },
+        };
+        if !stands {
+            return Err(solver_error("assert bound: the variable does not stand for the relation's terms"));
+        }
+        proof {
+            if form is None {
+                lemma_req_trans(rbig_view(n.rel.terms@[0].coeff), rbig_view(one), rone());
+            }
+        }
+        let ghost ts = mons_view(n.rel.terms@);
+        proof {
+            lemma_mons_wf(n.rel.terms@);
+            self.lemma_stands(idx as int, form, n.rel.terms@);
+        }
+        let ghost raw = n.raw@;
+        if lit.is_none() {
+            let ghost b0 = *self;
+            self.rs.perms = Ghost(self.rs.perms@.insert(raw));
+            proof {
+                reveal(Basis::rs_ok);
+                let p0 = b0.rs.perms@;
+                let p = self.rs.perms@;
+                assert forall|i: int| 0 <= i < self.vinfo().len() implies reason_wf(#[trigger] self.rs.lower@[i], p) by {
+                    assert(reason_wf(b0.rs.lower@[i], p0));
+                }
+                assert forall|i: int| 0 <= i < self.vinfo().len() implies reason_wf(#[trigger] self.rs.upper@[i], p) by {
+                    assert(reason_wf(b0.rs.upper@[i], p0));
+                }
+                assert forall|k: int| 0 <= k < self.rs.trail@.len() implies undo_ok(
+                    #[trigger] self.rs.trail@[k],
+                    self.defs(),
+                    self.vars_s(),
+                    p,
+                    self.vinfo().len(),
+                ) by {
+                    assert(undo_ok(b0.rs.trail@[k], b0.defs(), b0.vars_s(), p0, b0.vinfo().len()));
+                }
+                assert(self.defs() =~= b0.defs());
+                assert(self.rs_ok());
+                assert(self.inv()) by {
+                    reveal(Basis::br_ok);
+                }
+            }
+        }
+        if let Some(v) = &n.bounds.lower {
+            proof {
+                self.lemma_norm_side(idx as int, n, BoundSide::Lower, *v);
+            }
+            if let Some(c) = self.assert_side_rel(idx, BoundSide::Lower, v, lit, Ghost(raw), level)? {
+                return Ok(Some(c));
+            }
+        }
+        if let Some(v) = &n.bounds.upper {
+            proof {
+                self.lemma_norm_side(idx as int, n, BoundSide::Upper, *v);
+            }
+            if let Some(c) = self.assert_side_rel(idx, BoundSide::Upper, v, lit, Ghost(raw), level)? {
+                return Ok(Some(c));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Why record `idx` stands for the terms `assert_rel` checked.
+    proof fn lemma_stands(&self, idx: int, form: Option<usize>, terms: Seq<Mon<RBig>>)
+        requires
+            self.inv(),
+            0 <= idx < self.vinfo().len(),
+            form is None ==> terms.len() == 1 && terms[0].var == self.vars_s()[idx] && req(rbig_view(terms[0].coeff), rone()),
+            form is Some ==> exists|kk: int|
+                0 <= kk < self.defs().len() && (#[trigger] self.defs()[kk]).0 == self.vars_s()[idx] && terms_req(
+                    self.defs()[kk].1,
+                    mons_view(terms),
+                ),
+        ensures
+            self.stands_for(idx, mons_view(terms)),
+    {
+        let ts = mons_view(terms);
+        lemma_mons_wf(terms);
+        let x = self.vars_s()[idx];
+        assert forall|y: spec_fn(Var) -> Rat| val_wf(y) && #[trigger] defs_hold(self.defs(), y) implies req(y(x), lsum(y, ts)) by {
+            lemma_val_wf(y, x);
+            if form is None {
+                let c = ts[0].1;
+                assert(ts[0] == mon_view(terms[0]));
+                let yx = y(x);
+                lemma_rat_ops_wf(c, yx);
+                lemma_rat_ops_wf(rzero(), rmul(c, yx));
+                lemma_rv_ops(c, yx);
+                lemma_rv_ops(rzero(), rmul(c, yx));
+                lemma_rv_int(0);
+                lemma_rv_req(c, rone());
+                assert(lsum(y, ts) == radd(rsum(y, ts, 0), tval(y, ts[0])));
+                assert(rv(lsum(y, ts)) == rv(yx));
+                lemma_lsum_wf(y, ts);
+                lemma_rv_req(yx, lsum(y, ts));
+            } else {
+                let kk = choose|kk: int|
+                    0 <= kk < self.defs().len() && (#[trigger] self.defs()[kk]).0 == x && terms_req(self.defs()[kk].1, ts);
+                let d = self.defs()[kk];
+                assert(req(y(d.0), lsum(y, d.1)));
+                assert(terms_wf(d.1));
+                lemma_lsum_terms_req(y, d.1, ts);
+                lemma_lsum_wf(y, d.1);
+                lemma_lsum_wf(y, ts);
+                lemma_req_trans(y(x), lsum(y, d.1), lsum(y, ts));
+            }
+        }
+    }
+
+    /// A side of a prepared relation's bounds is justified by its relation, for a variable that
+    /// stands for its terms.
+    proof fn lemma_norm_side(&self, idx: int, n: &NormRel, side: BoundSide, v: QDelta)
+        requires
+            self.inv(),
+            0 <= idx < self.vinfo().len(),
+            n.wf(),
+            self.stands_for(idx, mons_view(n.rel.terms@)),
+            side is Lower ==> n.bounds.lower == Some(v),
+            side is Upper ==> n.bounds.upper == Some(v),
+        ensures
+            forall|y: spec_fn(Var) -> Rat|
+                val_wf(y) && int_val(y) && defs_hold(self.defs(), y) && rel_holds(y, n.raw@) ==> #[trigger] side_sat(
+                    Some(v),
+                    side,
+                    qof(y(self.vars_s()[idx])),
+                ),
+    {
+        let ts = mons_view(n.rel.terms@);
+        lemma_mons_wf(n.rel.terms@);
+        let x = self.vars_s()[idx];
+        assert forall|y: spec_fn(Var) -> Rat| val_wf(y) && int_val(y) && defs_hold(self.defs(), y) && rel_holds(y, n.raw@) implies #[trigger] side_sat(
+            Some(v),
+            side,
+            qof(y(x)),
+        ) by {
+            assert(rel_holds(y, rel_view(n.rel)) == rel_holds(y, n.raw@));
+            let l = lsum(y, ts);
+            lemma_lsum_wf(y, ts);
+            lemma_val_wf(y, x);
+            assert(rel_view(n.rel).terms == ts);
+            assert(in_qbounds(n.bounds, qof(l)));
+            assert(req(y(x), l));
+            lemma_qdelta_wf(v);
+            lemma_req_refl(rzero());
+            assert(qeq(qof(y(x)), qof(l)));
+            assert(qof(y(x)).wf() && qof(l).wf());
+            if side is Lower {
+                lemma_qle_cong(v@, v@, qof(l), qof(y(x)));
+            } else {
+                lemma_qle_cong(qof(l), qof(y(x)), v@, v@);
+            }
+        }
+    }
+
+    /// One side of `assert_rel`: the conflict if `v` crosses the opposite bound, otherwise
+    /// [`Self::put_bound`] with the reason of `lit` (or a permanent one) and `raw`.
+    fn assert_side_rel(&mut self, idx: usize, side: BoundSide, v: &QDelta, lit: Option<i32>, raw: Ghost<RelV<Var>>, level: usize) -> (r:
+        SolverResult<Option<Refutation>>)
+        requires
+            old(self).inv(),
+            old(self).depth() == 0,
+            idx < old(self).vinfo().len(),
+            lit matches Some(l) ==> l != 0 && l != i32::MIN,
+            lit is None ==> old(self).perms().contains(raw@),
+            forall|y: spec_fn(Var) -> Rat|
+                val_wf(y) && int_val(y) && defs_hold(old(self).defs(), y) && rel_holds(y, raw@) ==> #[trigger] side_sat(
+                    Some(*v),
+                    side,
+                    qof(y(old(self).vars_s()[idx as int])),
+                ),
+        ensures
+            final(self).inv(),
+            final(self).defs() == old(self).defs(),
+            final(self).vars_s() == old(self).vars_s(),
+            final(self).nforms() == old(self).nforms(),
+            final(self).depth() == 0,
+            final(self).perms() == old(self).perms(),
+            r matches Ok(Some(c)) ==> c.defs_s() == final(self).defs() && c.perms_s() == final(self).perms(),
+    {
+        proof {
+            reveal(Basis::rs_ok);
+        }
+        let crossed = match side {
+            BoundSide::Lower => crosses_upper(&self.variables[idx].bounds, v),
+            BoundSide::Upper => crosses_lower(&self.variables[idx].bounds, v),
+        };
+        if crossed {
+            let opp = match side {
+                BoundSide::Lower => &self.rs.upper[idx],
+                BoundSide::Upper => &self.rs.lower[idx],
+            };
+            let mut clause: Vec<i32> = Vec::new();
+            let ghost mut cites: Seq<(i32, RelV<Var>)> = Seq::empty();
+            match lit {
+                Some(l) => {
+                    clause.push(-l);
+                    proof {
+                        cites = cites.push((l, raw@));
+                    }
+                },
+                None => {},
+            }
+            match &opp.why {
+                Why::Untracked => {
+                    return Err(solver_error("lira-inc: crossed bound has no reason"));
+                },
+                Why::Lit(l2) => {
+                    clause.push(-*l2);
+                    proof {
+                        cites = cites.push((*l2, opp.rel@));
+                    }
+                },
+                Why::Permanent => {},
+            }
+            proof {
+                self.lemma_crossing(idx as int, side, *v, lit, raw@, clause@, cites);
+            }
+            return Ok(Some(Refutation { clause, cites: Ghost(cites), defs: Ghost(self.defs()), perms: Ghost(self.rs.perms@) }));
+        }
+        let why = match lit {
+            Some(l) => Why::Lit(l),
+            None => Why::Permanent,
+        };
+        let reason = Reason { why, rel: raw };
+        proof {
+            assert(justifies(self.defs(), self.vars_s()[idx as int], side, Some(*v), reason));
+        }
+        self.put_bound(idx, side, v, reason, level, lit.is_some())?;
+        Ok(None)
+    }
+
+    /// The conflict of a new bound crossing the opposite one: the literal of the new bound (if
+    /// any) and that of the opposite one (if it is not permanent).
+    proof fn lemma_crossing(&self, idx: int, side: BoundSide, v: QDelta, lit: Option<i32>, raw: RelV<Var>, clause: Seq<i32>, cites: Seq<(i32, RelV<Var>)>)
+        requires
+            self.inv(),
+            self.depth() == 0,
+            0 <= idx < self.vinfo().len(),
+            lit matches Some(l) ==> l != 0 && l != i32::MIN,
+            lit is None ==> self.perms().contains(raw),
+            forall|y: spec_fn(Var) -> Rat|
+                val_wf(y) && int_val(y) && defs_hold(self.defs(), y) && rel_holds(y, raw) ==> #[trigger] side_sat(
+                    Some(v),
+                    side,
+                    qof(y(self.vars_s()[idx])),
+                ),
+            side is Lower ==> self.vinfo()[idx].bounds.upper is Some && forall|x: QD|
+                x.wf() ==> !(qle(v@, x) && #[trigger] qle(x, self.vinfo()[idx].bounds.upper->Some_0@)),
+            side is Upper ==> self.vinfo()[idx].bounds.lower is Some && forall|x: QD|
+                x.wf() ==> !(#[trigger] qle(self.vinfo()[idx].bounds.lower->Some_0@, x) && qle(x, v@)),
+            ({
+                let opp = if side is Lower {
+                    self.rs.upper@[idx]
+                } else {
+                    self.rs.lower@[idx]
+                };
+                let c0: Seq<(i32, RelV<Var>)> = if lit is Some {
+                    seq![(lit->Some_0, raw)]
+                } else {
+                    Seq::empty()
+                };
+                let k0: Seq<i32> = if lit is Some {
+                    seq![neg(lit->Some_0)]
+                } else {
+                    Seq::empty()
+                };
+                &&& !(opp.why is Untracked)
+                &&& opp.why matches Why::Lit(l2) ==> cites == c0.push((l2, opp.rel@)) && clause == k0.push(neg(l2))
+                &&& opp.why is Permanent ==> cites == c0 && clause == k0
+            }),
+        ensures
+            forall|k: int|
+                0 <= k < cites.len() ==> (#[trigger] cites[k]).0 != 0 && cites[k].0 != i32::MIN && clause.contains(neg(cites[k].0)),
+            refutes(self.defs(), self.perms(), cites),
+    {
+        reveal(Basis::rs_ok);
+        let i = idx;
+        let x = self.vars_s()[i];
+        let st = bnds(self.vinfo());
+        assert(self.root_bnds() == st);
+        assert(st[i] == self.vinfo()[i].bounds);
+        let opp = if side is Lower {
+            self.rs.upper@[i]
+        } else {
+            self.rs.lower@[i]
+        };
+        let oside = if side is Lower {
+            BoundSide::Upper
+        } else {
+            BoundSide::Lower
+        };
+        let ob = if side is Lower {
+            st[i].upper
+        } else {
+            st[i].lower
+        };
+        assert(justifies(self.defs(), x, oside, ob, opp) && reason_wf(opp, self.perms()));
+        assert forall|k: int| 0 <= k < cites.len() implies (#[trigger] cites[k]).0 != 0 && cites[k].0 != i32::MIN && clause.contains(neg(cites[k].0)) by {
+            if lit is Some && k == 0 {
+                assert(clause[0] == neg(cites[k].0));
+            } else {
+                assert(clause[clause.len() - 1] == neg(cites[k].0));
+            }
+        }
+        assert forall|y: spec_fn(Var) -> Rat| val_wf(y) && int_val(y) && #[trigger] defs_hold(self.defs(), y) && perms_hold(self.perms(), y) implies exists|
+            k: int,
+        | 0 <= k < cites.len() && !rel_holds(y, #[trigger] cites[k].1) by {
+            if forall|k: int| 0 <= k < cites.len() ==> rel_holds(y, #[trigger] cites[k].1) {
+                // The new bound holds.
+                if lit is Some {
+                    assert(cites[0].1 == raw);
+                } else {
+                    assert(self.perms().contains(raw));
+                }
+                assert(rel_holds(y, raw));
+                assert(side_sat(Some(v), side, qof(y(x))));
+                // So does the opposite one.
+                if opp.why is Permanent {
+                    assert(self.perms().contains(opp.rel@));
+                } else {
+                    assert(cites[cites.len() - 1].1 == opp.rel@);
+                }
+                assert(rel_holds(y, opp.rel@));
+                assert(side_sat(ob, oside, qof(y(x))));
+                lemma_val_wf(y, x);
+                lemma_req_refl(rzero());
+                assert(qof(y(x)).wf());
+            }
+        }
+    }
+
+    /// Relax the bounds asserted at backtrack levels above `level`: pop the trail entries of those
+    /// levels, newest first, putting back each bound together with its reason. (A
+    /// branch-and-bound search open at that point, which never happens, is closed first.)
+    pub fn relax_above(&mut self, level: usize)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).defs() == old(self).defs(),
+            final(self).vars_s() == old(self).vars_s(),
+            final(self).nforms() == old(self).nforms(),
+    {
+        let ghost b00 = *self;
+        loop
+            invariant
+                self.inv(),
+                self.defs() == b00.defs(),
+                self.vars_s() == b00.vars_s(),
+                self.nforms() == b00.nforms(),
+            decreases self.rs.trail@.len(),
+        {
+            let n = self.rs.trail.len();
+            if n == 0 || self.rs.trail[n - 1].level <= level {
+                break ;
+            }
+            if self.br.nodes.len() > 0 {
+                self.branch_abort();
+            }
+            let ghost b0 = *self;
+            let e = match self.rs.trail.pop() {
+                Some(e) => e,
+                None => {
+                    break ;
+                },
+            };
+            let idx = e.idx;
+            let side = e.side;
+            let bound = e.bound;
+            let reason = e.reason;
+            proof {
+                reveal(Basis::rs_ok);
+                assert(b0.rs.trail@[n - 1] == e);
+                assert(undo_ok(e, b0.defs(), b0.vars_s(), b0.rs.perms@, b0.vinfo().len()));
+            }
+            let ghost r0 = reason;
+            let ghost bd = bound;
+            match side {
+                BoundSide::Lower => {
+                    self.variables[idx].bounds.lower = bound;
+                    self.rs.lower[idx] = reason;
+                },
+                BoundSide::Upper => {
+                    self.variables[idx].bounds.upper = bound;
+                    self.rs.upper[idx] = reason;
+                },
+            }
+            self.rs.last = None;
+            proof {
+                reveal(Basis::rs_ok);
+                let i = idx as int;
+                let nn = b0.vinfo().len();
+                let st = bnds(self.vinfo());
+                let st0 = bnds(b0.vinfo());
+                let defs = self.defs();
+                let vars = self.vars_s();
+                let p = self.rs.perms@;
+                assert(defs =~= b0.defs());
+                assert(self.root_bnds() == st);
+                assert(b0.root_bnds() == st0);
+                assert forall|j: int| 0 <= j < nn implies justifies(defs, vars[j], BoundSide::Lower, st[j].lower, #[trigger] self.rs.lower@[j])
+                    && reason_wf(self.rs.lower@[j], p) by {
+                    assert(st[j] == self.vinfo()[j].bounds);
+                    assert(st0[j] == b0.vinfo()[j].bounds);
+                    if j != i || !(side is Lower) {
+                        assert(self.rs.lower@[j] == b0.rs.lower@[j]);
+                        assert(st[j].lower == st0[j].lower);
+                    } else {
+                        assert(st[j].lower == bd);
+                        assert(self.rs.lower@[j] == r0);
+                    }
+                }
+                assert forall|j: int| 0 <= j < nn implies justifies(defs, vars[j], BoundSide::Upper, st[j].upper, #[trigger] self.rs.upper@[j])
+                    && reason_wf(self.rs.upper@[j], p) by {
+                    assert(st[j] == self.vinfo()[j].bounds);
+                    assert(st0[j] == b0.vinfo()[j].bounds);
+                    if j != i || !(side is Upper) {
+                        assert(self.rs.upper@[j] == b0.rs.upper@[j]);
+                        assert(st[j].upper == st0[j].upper);
+                    } else {
+                        assert(st[j].upper == bd);
+                        assert(self.rs.upper@[j] == r0);
+                    }
+                }
+                assert forall|k: int| 0 <= k < self.rs.trail@.len() implies undo_ok(#[trigger] self.rs.trail@[k], defs, vars, p, nn) by {
+                    assert(self.rs.trail@[k] == b0.rs.trail@[k]);
+                }
+                assert(self.rs_ok());
+                Self::lemma_frame(&b0, self);
+            }
+        }
+    }
+
+    /// [`Self::conflict`], remembered as the last conflict when no branch-and-bound search is open
+    /// (the root relaxation's, which [`Self::explain`] explains).
+    pub fn conflict_at_root(&mut self, row: usize) -> (r: SolverResult<Vec<BoundRef>>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).defs() == old(self).defs(),
+            final(self).vars_s() == old(self).vars_s(),
+            final(self).nforms() == old(self).nforms(),
+            r matches Ok(c) ==> old(self).infeasible(c@),
+    {
+        let c = self.conflict(row)?;
+        if self.br.nodes.len() == 0 {
+            let copy = copy_refs(&c);
+            let ghost b0 = *self;
+            proof {
+                self.lemma_infeasible_int(c@);
+            }
+            self.rs.last = Some(copy);
+            proof {
+                Self::lemma_last_only(&b0, self);
+            }
+        }
+        Ok(c)
+    }
+
+    /// The literal of the reason for the `side` bound of record `idx`, if the reason is one.
+    pub fn bound_lit(&self, idx: usize, side: BoundSide) -> Option<i32> {
+        let rs = match side {
+            BoundSide::Lower => &self.rs.lower,
+            BoundSide::Upper => &self.rs.upper,
+        };
+        if idx >= rs.len() {
+            return None;
+        }
+        match &rs[idx].why {
+            Why::Lit(l) => Some(*l),
+            _ => None,
+        }
+    }
+
+    /// The last conflict found at the root, while the bounds are those it was found for.
+    pub fn last_conflict(&self) -> (r: Option<&Vec<BoundRef>>) {
+        match &self.rs.last {
+            Some(c) => Some(c),
+            None => None,
+        }
+    }
+
+    /// **The conflict clause of the last conflict** ([`Self::last_conflict`]): the negated
+    /// literals of the reasons of both bounds of every variable the conflict cites (a superset
+    /// of the bounds it cites), each once, in increasing order. `hints[k]` is the record of the
+    /// `k`-th cited variable; it is checked. Verified: the literals' relations have no common
+    /// integer solution that satisfies the definitions and the permanent relations. An error if
+    /// there is no last conflict, if a hint is wrong, or if a cited bound has no reason.
+    pub fn explain(&self, hints: &Vec<usize>) -> (r: SolverResult<Refutation>)
+        requires
+            self.inv(),
+        ensures
+            r matches Ok(c) ==> c.defs_s() == self.defs() && c.perms_s() == self.perms(),
+    {
+        let c = match &self.rs.last {
+            Some(c) => c,
+            None => {
+                return Err(solver_error("explain: no conflict"));
+            },
+        };
+        if hints.len() != c.len() {
+            return Err(solver_error("explain: wrong number of hints"));
+        }
+        let mut clause: Vec<i32> = Vec::new();
+        let mut cites: Ghost<Seq<(i32, RelV<Var>)>> = Ghost(Seq::empty());
+        let ghost p = self.rs.perms@;
+        proof {
+            reveal(Basis::rs_ok);
+        }
+        let mut k: usize = 0;
+        while k < c.len()
+            invariant
+                self.inv(),
+                self.rs.last is Some,
+                self.rs.last->Some_0@ == c@,
+                self.depth() == 0,
+                p == self.rs.perms@,
+                k <= c@.len(),
+                hints@.len() == c@.len(),
+                sorted_strict(clause@),
+                cites_in(cites@, clause@),
+                forall|q: int|
+                    0 <= q < k ==> (#[trigger] hints@[q]) < self.vinfo().len() && self.vars_s()[hints@[q] as int] == c@[q].var
+                        && covered(self.rs.lower@[hints@[q] as int], self.vinfo()[hints@[q] as int].bounds.lower, cites@) && covered(
+                        self.rs.upper@[hints@[q] as int],
+                        self.vinfo()[hints@[q] as int].bounds.upper,
+                        cites@,
+                    ),
+            decreases c@.len() - k,
+        {
+            let i = hints[k];
+            if i >= self.variables.len() || !var_eq(self.vars[i], c[k].var) {
+                return Err(solver_error("explain: wrong hint"));
+            }
+            proof {
+                reveal(Basis::rs_ok);
+                assert(self.vinfo().len() == self.rs.lower@.len());
+            }
+            let ghost c0 = cites@;
+            cites = cite(&mut clause, cites, &self.rs.lower[i], &self.variables[i].bounds.lower, Ghost(p))?;
+            let ghost c1 = cites@;
+            cites = cite(&mut clause, cites, &self.rs.upper[i], &self.variables[i].bounds.upper, Ghost(p))?;
+            proof {
+                assert(c0.is_prefix_of(cites@));
+                assert forall|q: int|
+                    0 <= q < k + 1 implies (#[trigger] hints@[q]) < self.vinfo().len() && self.vars_s()[hints@[q] as int] == c@[q].var
+                        && covered(self.rs.lower@[hints@[q] as int], self.vinfo()[hints@[q] as int].bounds.lower, cites@) && covered(
+                        self.rs.upper@[hints@[q] as int],
+                        self.vinfo()[hints@[q] as int].bounds.upper,
+                        cites@,
+                    ) by {
+                    if q < k {
+                        lemma_covered_prefix(self.rs.lower@[hints@[q] as int], self.vinfo()[hints@[q] as int].bounds.lower, c0, cites@);
+                        lemma_covered_prefix(self.rs.upper@[hints@[q] as int], self.vinfo()[hints@[q] as int].bounds.upper, c0, cites@);
+                    } else {
+                        lemma_covered_prefix(self.rs.lower@[i as int], self.vinfo()[i as int].bounds.lower, c1, cites@);
+                    }
+                }
+            }
+            k = k + 1;
+        }
+        proof {
+            self.lemma_explain(c@, hints@, cites@);
+        }
+        Ok(Refutation { clause, cites, defs: Ghost(self.defs()), perms: Ghost(p) })
+    }
+
+    /// Why [`Self::explain`]'s literals are a conflict: under a valuation satisfying all their
+    /// relations (and the permanent ones), every bound of the cited variables holds, so the last
+    /// conflict, an integer conflict of these bounds, would not be one.
+    proof fn lemma_explain(&self, c: Seq<BoundRef>, hints: Seq<usize>, cites: Seq<(i32, RelV<Var>)>)
+        requires
+            self.inv(),
+            self.rs.last is Some,
+            self.rs.last->Some_0@ == c,
+            hints.len() == c.len(),
+            forall|q: int|
+                0 <= q < c.len() ==> (#[trigger] hints[q]) < self.vinfo().len() && self.vars_s()[hints[q] as int] == c[q].var && covered(
+                    self.rs.lower@[hints[q] as int],
+                    self.vinfo()[hints[q] as int].bounds.lower,
+                    cites,
+                ) && covered(self.rs.upper@[hints[q] as int], self.vinfo()[hints[q] as int].bounds.upper, cites),
+        ensures
+            refutes(self.defs(), self.perms(), cites),
+    {
+        reveal(Basis::rs_ok);
+        let st = bnds(self.vinfo());
+        let vars = self.vars_s();
+        let defs = self.defs();
+        assert(self.root_bnds() == st);
+        assert(self.int_infeasible(c));
+        assert forall|y: spec_fn(Var) -> Rat| val_wf(y) && int_val(y) && #[trigger] defs_hold(defs, y) && perms_hold(self.perms(), y) implies exists|
+            k: int,
+        | 0 <= k < cites.len() && !rel_holds(y, #[trigger] cites[k].1) by {
+            if forall|k: int| 0 <= k < cites.len() ==> rel_holds(y, #[trigger] cites[k].1) {
+                assert forall|q: int| 0 <= q < c.len() implies sat_in(st, vars, y, #[trigger] c[q]) by {
+                    let h = hints[q] as int;
+                    assert forall|j: int| 0 <= j < st.len() && j < vars.len() && vars[j] == c[q].var implies bound_sat(
+                        #[trigger] st[j],
+                        c[q].side,
+                        qof(y(c[q].var)),
+                    ) by {
+                        if j != h {
+                            assert(vars[j].id != vars[h].id);
+                        }
+                        assert(st[h] == self.vinfo()[h].bounds);
+                        let rl = self.rs.lower@[h];
+                        let ru = self.rs.upper@[h];
+                        assert(justifies(defs, vars[h], BoundSide::Lower, st[h].lower, rl) && reason_wf(rl, self.perms()));
+                        assert(justifies(defs, vars[h], BoundSide::Upper, st[h].upper, ru) && reason_wf(ru, self.perms()));
+                        lemma_covered_holds(rl, st[h].lower, cites, self.perms(), y);
+                        lemma_covered_holds(ru, st[h].upper, cites, self.perms(), y);
+                        if !(rl.why is Untracked) {
+                            assert(side_sat(st[h].lower, BoundSide::Lower, qof(y(vars[h]))));
+                        }
+                        if !(ru.why is Untracked) {
+                            assert(side_sat(st[h].upper, BoundSide::Upper, qof(y(vars[h]))));
+                        }
+                    }
+                }
+                assert(exists|k: int| 0 <= k < c.len() && !sat_in(st, vars, y, #[trigger] c[k]));
+            }
         }
     }
 
@@ -1554,6 +3143,7 @@ impl Basis {
             final(self).seen == old(self).seen,
             final(self).forms == old(self).forms,
             final(self).seed == old(self).seed,
+            final(self).rs == old(self).rs,
             final(self).vals_fresh == old(self).vals_fresh,
             final(self).variables@.len() == old(self).variables@.len(),
             forall|i: int|
@@ -1602,6 +3192,7 @@ impl Basis {
                         self.seen == b0.seen,
                         self.forms == b0.forms,
                         self.seed == b0.seed,
+                        self.rs == b0.rs,
                         self.vals_fresh == b0.vals_fresh,
                         self.variables@.len() == b0.variables@.len(),
                         forall|i: int|
@@ -2022,6 +3613,7 @@ impl Basis {
                 self.seen == b0.seen,
                 self.forms == b0.forms,
                 self.seed == b0.seed,
+                self.rs == b0.rs,
                 forall|c: int| 0 <= c < b0.nc() ==> self.variables@[#[trigger] b0.nb_s()[c] as int].val == b0.variables@[b0.nb_s()[c] as int].val,
                 forall|r: int| 0 <= r < row ==> #[trigger] row_holds_x(self.tab(), self.basic_s(), self.nb_s(), self.xr(), r)
                     && row_holds_x(self.tab(), self.basic_s(), self.nb_s(), self.xi(), r),
@@ -2118,6 +3710,7 @@ impl Basis {
                 self.seen == b0.seen,
                 self.forms == b0.forms,
                 self.seed == b0.seed,
+                self.rs == b0.rs,
             decreases c,
         {
             c = c - 1;
@@ -2669,11 +4262,24 @@ impl Basis {
             nrows as nat,
             |r: int| (basic_vars@[r], Seq::new(equations@[r]@.len(), |c: int| (non_basic_vars@[c], rbig_view(equations@[r]@[c])))),
         );
+        let nv = variables.len();
         let tableau = match kind {
             TableauKind::Dense => {
                 let t = dense_from_eqs(nrows, ncols, equations)?;
                 return Ok(
-                    Basis { tableau: t, basic, non_basic, vars, seen: ids, forms: Vec::new(), seed: Ghost(seed), variables, vals_fresh: false, br: Branching::empty() },
+                    Basis {
+                        tableau: t,
+                        basic,
+                        non_basic,
+                        vars,
+                        seen: ids,
+                        forms: Vec::new(),
+                        seed: Ghost(seed),
+                        variables,
+                        vals_fresh: false,
+                        br: Branching::empty(),
+                        rs: Reasons { lower: untracked(nv), upper: untracked(nv), trail: Vec::new(), perms: Ghost(Set::empty()), last: None },
+                    },
                 );
             },
             TableauKind::Sparse => {
@@ -2748,8 +4354,22 @@ impl Basis {
                 TableauImpl::Sparse(TableauSparse { matrix: m })
             },
         };
-        let b = Basis { tableau, basic, non_basic, vars, seen: ids, forms: Vec::new(), seed: Ghost(seed), variables, vals_fresh: false, br: Branching::empty() };
+        let b = Basis {
+            tableau,
+            basic,
+            non_basic,
+            vars,
+            seen: ids,
+            forms: Vec::new(),
+            seed: Ghost(seed),
+            variables,
+            vals_fresh: false,
+            br: Branching::empty(),
+            rs: Reasons { lower: untracked(nv), upper: untracked(nv), trail: Vec::new(), perms: Ghost(Set::empty()), last: None },
+        };
         proof {
+            reveal(Basis::rs_ok);
+            assert(b.root_bnds() == bnds(b.vinfo()));
             let m = b.tab();
             assert(b.defs() =~= seed);
             assert(owners_distinct(b.basic_s(), b.nb_s()));
@@ -2852,7 +4472,16 @@ impl Basis {
         let zero = QDelta::zero_value();
         let ghost z = zero;
         self.variables.push(VarInfo { var: v, val: zero, bounds: Bounds { lower: None, upper: None }, owner: Owner::NonBasic(new_col) });
+        self.rs.lower.push(Reason { why: Why::Untracked, rel: Ghost(arbitrary()) });
+        self.rs.upper.push(Reason { why: Why::Untracked, rel: Ghost(arbitrary()) });
+        self.rs.last = None;
         proof {
+            assert(self.defs() =~= b0.defs());
+            assert forall|i: int| 0 <= i < b0.vinfo().len() implies (#[trigger] self.vinfo()[i]).bounds == b0.vinfo()[i].bounds by {
+                assert(self.vinfo()[i] == b0.vinfo()[i]);
+            }
+            reveal(Basis::rs_ok);
+            Self::lemma_rs_grow(&b0, self);
             let m0 = b0.tab();
             let m = self.tab();
             assert(b0.vars_s().is_prefix_of(self.vars_s()));
@@ -3108,6 +4737,7 @@ impl Basis {
                 self.seen == b0.seen,
                 self.forms == b0.forms,
                 self.seed == b0.seed,
+                self.rs == b0.rs,
                 self.variables == b0.variables,
                 self.vals_fresh == b0.vals_fresh,
                 new_row == b0.nr(),
@@ -3151,7 +4781,18 @@ impl Basis {
         let form = copy_terms(terms);
         self.forms.push((slack, form));
         self.variables.push(VarInfo { var: slack, val: beta, bounds: Bounds { lower: None, upper: None }, owner: Owner::Basic(new_row) });
+        self.rs.lower.push(Reason { why: Why::Untracked, rel: Ghost(arbitrary()) });
+        self.rs.upper.push(Reason { why: Why::Untracked, rel: Ghost(arbitrary()) });
+        self.rs.last = None;
         proof {
+            assert(b0.defs().is_prefix_of(self.defs())) by {
+                assert(self.defs() =~= b0.defs().push((slack, mons_view(terms@))));
+            }
+            assert forall|i: int| 0 <= i < b0.vinfo().len() implies (#[trigger] self.vinfo()[i]).bounds == b0.vinfo()[i].bounds by {
+                assert(self.vinfo()[i] == b0.vinfo()[i]);
+            }
+            reveal(Basis::rs_ok);
+            Self::lemma_rs_grow(&b0, self);
             let n0 = b0.vars@.len() as int;
             assert forall|i: int| 0 <= i < self.vinfo().len() implies (#[trigger] self.vinfo()[i]).var == self.vars_s()[i] by {
                 if i < n0 {
@@ -3520,6 +5161,7 @@ impl Basis {
                 self.seen == b0.seen,
                 self.forms == b0.forms,
                 self.seed == b0.seed,
+                self.rs == b0.rs,
                 !self.vals_fresh,
             decreases self.variables@.len() - i,
         {
@@ -3639,7 +5281,7 @@ impl Basis {
             ns[n - 1].child@,
             self.br.pending->Some_0@,
         )
-        &&& n > 0 && !self.br.tainted ==> bnds(self.vinfo()) == (if ns[n - 1].installed {
+        &&& n > 0 ==> bnds(self.vinfo()) == (if ns[n - 1].installed {
             ns[n - 1].child@
         } else {
             ns[n - 1].node@
@@ -3650,6 +5292,9 @@ impl Basis {
     proof fn lemma_br_keep(b0: &Basis, b1: &Basis)
         requires
             b0.br_ok(),
+            b0.rs_ok(),
+            b0.vinfo().len() == b0.vars_s().len(),
+            b1.rs == b0.rs,
             b1.br == b0.br,
             b1.vars_s() == b0.vars_s(),
             b1.defs() == b0.defs(),
@@ -3657,9 +5302,11 @@ impl Basis {
             forall|i: int| 0 <= i < b1.vinfo().len() ==> (#[trigger] b1.vinfo()[i]).bounds == b0.vinfo()[i].bounds,
         ensures
             b1.br_ok(),
+            b1.rs_ok(),
     {
         reveal(Basis::br_ok);
         assert(bnds(b1.vinfo()) =~= bnds(b0.vinfo()));
+        Self::lemma_rs_keep(b0, b1);
     }
 
     /// No search is open: the search invariant holds.
@@ -3729,6 +5376,7 @@ impl Basis {
             final(self).defs() == old(self).defs(),
             final(self).vars_s() == old(self).vars_s(),
     {
+        let ghost bin = *self;
         if idx >= self.vars.len() {
             return Err(solver_error("branch: no such variable"));
         }
@@ -3741,7 +5389,7 @@ impl Basis {
         let n = self.br.nodes.len();
         if n == 0 {
             self.br.pending = None;
-            self.br.tainted = false;
+            self.rs.last = None;
         } else {
             let top = &self.br.nodes[n - 1];
             if !top.cur || (top.owned && !top.installed) || self.br.pending.is_some() {
@@ -3788,6 +5436,14 @@ impl Basis {
                     assert(ns[i + 1] == b0.br.nodes@[i + 1]);
                 }
             }
+            reveal(Basis::rs_ok);
+            assert(self.root_bnds() == bin.root_bnds()) by {
+                if n > 0 {
+                    assert(ns[0] == bin.br.nodes@[0]);
+                }
+            }
+            assert(self.defs() =~= bin.defs());
+            Self::lemma_rs_frame(&bin, self);
         }
         Ok(())
     }
@@ -3806,7 +5462,7 @@ impl Basis {
             final(self).vars_s() == old(self).vars_s(),
     {
         let n = self.br.nodes.len();
-        if n == 0 || self.br.pending.is_some() || self.br.tainted {
+        if n == 0 || self.br.pending.is_some() {
             return Err(solver_error("branch: no node to explore"));
         }
         if self.br.nodes[n - 1].cur {
@@ -3939,18 +5595,17 @@ impl Basis {
                     && self.variables@[i].var == b0.variables@[i].var && self.variables@[i].owner == b0.variables@[i].owner,
             self.br.nodes@.len() == b0.br.nodes@.len(),
             self.br.nodes@.len() > 0,
-            self.br.tainted == b0.br.tainted,
+            self.rs == b0.rs,
             forall|i: int| 0 <= i < self.br.nodes@.len() - 1 ==> #[trigger] self.br.nodes@[i] == b0.br.nodes@[i],
             node_ok(self.br.nodes@[self.br.nodes@.len() - 1], self.vars_s(), self.defs()),
-            self.br.nodes@.len() > 1 ==> self.br.nodes@[self.br.nodes@.len() - 1].node@ == b0.br.nodes@[self.br.nodes@.len()
-                - 1].node@,
+            self.br.nodes@[self.br.nodes@.len() - 1].node@ == b0.br.nodes@[self.br.nodes@.len() - 1].node@,
             self.br.pending is Some ==> self.br.nodes@[self.br.nodes@.len() - 1].cur && int_inf(
                 self.defs(),
                 self.vars_s(),
                 self.br.nodes@[self.br.nodes@.len() - 1].child@,
                 self.br.pending->Some_0@,
             ),
-            !self.br.tainted ==> bnds(self.vinfo()) == (if self.br.nodes@[self.br.nodes@.len() - 1].installed {
+            bnds(self.vinfo()) == (if self.br.nodes@[self.br.nodes@.len() - 1].installed {
                 self.br.nodes@[self.br.nodes@.len() - 1].child@
             } else {
                 self.br.nodes@[self.br.nodes@.len() - 1].node@
@@ -3988,6 +5643,12 @@ impl Basis {
         assert forall|i: int| 0 <= i < self.vinfo().len() implies (#[trigger] self.vinfo()[i]).var == self.vars_s()[i] by {
             assert(self.variables@[i].var == b0.variables@[i].var);
         }
+        assert(self.root_bnds() == b0.root_bnds()) by {
+            if n > 1 {
+                assert(ns[0] == ns0[0]);
+            }
+        }
+        Self::lemma_rs_keep(b0, self);
     }
 
     /// The top node's current child's relaxation is infeasible, with `row` the row of a basic
@@ -4002,7 +5663,7 @@ impl Basis {
             final(self).vars_s() == old(self).vars_s(),
     {
         let n = self.br.nodes.len();
-        if n == 0 || self.br.pending.is_some() || self.br.tainted {
+        if n == 0 || self.br.pending.is_some() {
             return Err(solver_error("branch: no open child"));
         }
         let top = &self.br.nodes[n - 1];
@@ -4037,7 +5698,8 @@ impl Basis {
             final(self).vars_s() == old(self).vars_s(),
             final(self).br.nodes@.len() == old(self).br.nodes@.len(),
             final(self).br.pending == old(self).br.pending,
-            final(self).br.tainted == old(self).br.tainted,
+            final(self).rs == old(self).rs,
+            final(self).forms == old(self).forms,
             !final(self).br.nodes@[final(self).br.nodes@.len() - 1].installed,
             forall|i: int| 0 <= i < final(self).br.nodes@.len() - 1 ==> #[trigger] final(self).br.nodes@[i] == old(self).br.nodes@[i],
             final(self).br.nodes@[final(self).br.nodes@.len() - 1].node@ == old(self).br.nodes@[old(self).br.nodes@.len() - 1].node@,
@@ -4082,16 +5744,14 @@ impl Basis {
             } else {
                 Bounds { lower: b0.vinfo()[i].bounds.lower, upper: nd.saved }
             }));
-            if !self.br.tainted {
-                assert(bnds(b0.vinfo()) == nd.child@);
-                assert forall|j: int| 0 <= j < bnds(self.vinfo()).len() implies #[trigger] bnds(self.vinfo())[j] == nd.node@[j] by {
-                    assert(bnds(b0.vinfo())[j] == nd.child@[j]);
-                    if j != i {
-                        assert(self.vinfo()[j] == b0.vinfo()[j]);
-                    }
+            assert(bnds(b0.vinfo()) == nd.child@);
+            assert forall|j: int| 0 <= j < bnds(self.vinfo()).len() implies #[trigger] bnds(self.vinfo())[j] == nd.node@[j] by {
+                assert(bnds(b0.vinfo())[j] == nd.child@[j]);
+                if j != i {
+                    assert(self.vinfo()[j] == b0.vinfo()[j]);
                 }
-                assert(bnds(self.vinfo()) =~= nd.node@);
             }
+            assert(bnds(self.vinfo()) =~= nd.node@);
             assert(node_ok(self.br.nodes@[n - 1], self.vars_s(), self.defs()));
             self.lemma_top_changed(&b0);
         }
@@ -4232,12 +5892,29 @@ impl Basis {
             }
         }
         if n == 1 {
-            if self.br.tainted {
-                return Err(solver_error("branch: a bound changed during the search"));
+            let copy = copy_refs(&r);
+            self.rs.last = Some(copy);
+            proof {
+                assert(bnds(self.vinfo()) == nd.node@);
+                assert(self.int_infeasible(r@));
+                reveal(Basis::rs_ok);
+                assert(b0.root_bnds() == nd.node@);
+                assert(self.root_bnds() == nd.node@);
+                assert(self.defs() =~= b0.defs());
+                Self::lemma_rs_frame(&b0, self);
+                Self::lemma_br_empty(self);
             }
             return Ok(BranchNext::Root(r));
         }
         self.br.pending = Some(r);
+        proof {
+            reveal(Basis::rs_ok);
+            assert(self.root_bnds() == b0.root_bnds()) by {
+                assert(self.br.nodes@[0] == b0.br.nodes@[0]);
+            }
+            assert(self.defs() =~= b0.defs());
+            Self::lemma_rs_frame(&b0, self);
+        }
         Ok(BranchNext::Up)
     }
 
@@ -4251,6 +5928,8 @@ impl Basis {
             final(self).defs() == old(self).defs(),
             final(self).vars_s() == old(self).vars_s(),
             final(self).depth() == 0,
+            final(self).rs_s() == old(self).rs_s(),
+            final(self).nforms() == old(self).nforms(),
     {
         let ghost b00 = *self;
         self.br.pending = None;
@@ -4264,6 +5943,8 @@ impl Basis {
                 self.br.pending is None,
                 self.defs() == b00.defs(),
                 self.vars_s() == b00.vars_s(),
+                self.rs == b00.rs,
+                self.nforms() == b00.nforms(),
             decreases self.br.nodes@.len(),
         {
             self.restore_top();
@@ -4284,6 +5965,8 @@ impl Basis {
             final(self).vars_s() == old(self).vars_s(),
             final(self).br.pending is None,
             final(self).br.nodes@.len() == old(self).br.nodes@.len() - 1,
+            final(self).rs == old(self).rs,
+            final(self).forms == old(self).forms,
     {
         let ghost b0 = *self;
         let ghost n = self.br.nodes@.len();
@@ -4307,6 +5990,15 @@ impl Basis {
                 assert(pn.cur && (pn.installed || !pn.owned) && nd.node@ == pn.child@);
                 assert(node_ok(pn, self.vars_s(), self.defs()));
             }
+            reveal(Basis::rs_ok);
+            assert(self.root_bnds() == b0.root_bnds()) by {
+                if n > 1 {
+                    assert(ns[0] == b0.br.nodes@[0]);
+                } else {
+                    assert(bnds(b0.vinfo()) == nd.node@);
+                }
+            }
+            Self::lemma_rs_frame(&b0, self);
         }
     }
 
@@ -4324,14 +6016,23 @@ impl Basis {
             b1.vals_fresh == b0.vals_fresh,
             b1.variables == b0.variables,
             b1.br.nodes == b0.br.nodes,
-            b1.br.tainted == b0.br.tainted,
             b1.br.pending is None,
+            b1.rs == b0.rs,
         ensures
             b1.inv(),
     {
         reveal(Basis::br_ok);
         assert(b1.defs() =~= b0.defs());
+        Self::lemma_rs_keep(b0, b1);
     }
 }
 
 } // verus!
+
+impl std::fmt::Debug for Refutation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Refutation")
+            .field("clause", &self.clause)
+            .finish()
+    }
+}

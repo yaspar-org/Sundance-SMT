@@ -22,10 +22,13 @@
 //!   negation, or the same form with another constant shares one row. The tableau grows with the
 //!   number of distinct forms, not the number of pushes; on backtrack the bound trail relaxes the
 //!   bounds and the rows stay.
-//! - Each bounded var tracks which literal set its current lower and upper bound
-//!   (a backtrackable trail mirroring the solver's). Conflicts cite those literals. A bound that
-//!   crosses the opposite one is never asserted; it is recorded as a pending conflict and reported
-//!   by the next check.
+//! - Every bound carries its *reason*: the literal whose constraint it came from (with the
+//!   relation, as ghost state), or "permanent" for a definitional bound. The bound and its reason
+//!   live together in the verified basis (`verified/basis.rs`), which also keeps the bound trail,
+//!   so backtracking restores both at once. Conflict clauses are built by verified code from the
+//!   reasons ([`LRASolver::explain_conflict`], [`LRASolver::assert_rel`]). A bound that crosses
+//!   the opposite one is never asserted; it is recorded as a pending conflict and reported by the
+//!   next check.
 //! - Decision levels are tracked by capturing an [`LRASolver::set_bounds_backtrack`] token at each
 //!   level boundary and replaying it via [`LRASolver::backtrack_bounds`]. A SAT backtrack only
 //!   relaxes bounds and keeps the current assignment, which still satisfies the simplex
@@ -48,20 +51,18 @@
 use crate::arithmetic::incremental_solver::{
     ArithCheckResult, ArithConstraint, ArithExpr, IncrementalArithSolver, PartialCheckResult, VarId,
 };
-use crate::arithmetic::lia::bounds::Bounds;
 use crate::arithmetic::lia::config::SolverConfig;
 use crate::arithmetic::lia::context::ConvContext;
 use crate::arithmetic::lia::linear_system::{Mon, Rel};
 use crate::arithmetic::lia::lira_solver::LIRASolver;
 use crate::arithmetic::lia::lra_solver::LRASolver;
-use crate::arithmetic::lia::qdelta::QDelta;
-use crate::arithmetic::lia::solver_result::{Conflict, SolverDecision, SolverError, SolverResult};
+use crate::arithmetic::lia::solver_result::{SolverDecision, SolverError, SolverResult};
 use crate::arithmetic::lia::tableau::TableauKind;
 use crate::arithmetic::lia::types::Rational;
 use crate::arithmetic::lia::variables::{Owner, Var, VarInfo};
 use crate::debug_println;
 use crate::utils::{DeterministicHashMap, DeterministicHashSet};
-use crate::verified::basis::{crosses_lower, crosses_upper};
+use crate::verified::basis::{NormRel, Prepared, Refutation, prepare};
 use dashu::integer::IBig;
 
 /// Min new constraints before `check_partial_trail` actually runs simplex.
@@ -130,19 +131,15 @@ impl Affine {
     }
 }
 
-/// Which side of a variable's bounds.
-#[derive(Debug, Clone, Copy)]
-enum Side {
-    Lower,
-    Upper,
-}
-
-/// An entry of the undo trail for `lower_lits` / `upper_lits`: the var whose bound literal was
-/// overwritten on that side, and the literal it held before (`None` if it had none).
-#[derive(Debug, Clone, Copy)]
-enum BoundUndo {
-    Lower { var: Var, prev: Option<i32> },
-    Upper { var: Var, prev: Option<i32> },
+/// A permanent (definitional) row `slack = Σ terms`, the `form`-th definition of the basis, with
+/// the bounds `lower ≤ slack ≤ upper`.
+#[derive(Debug, Clone)]
+struct PermanentRow {
+    slack: Var,
+    form: usize,
+    terms: Vec<Mon<Rational>>,
+    lower: Rational,
+    upper: Rational,
 }
 
 /// Incremental LIRA backend: a persistent [`LIRASolver`] driven by push/pop of constraints keyed
@@ -167,26 +164,17 @@ pub struct LiraIncrementalState {
     /// Normalized multi-variable linear form `Σ aᵢ xᵢ` → the index of its slack's definition in
     /// the basis (`Basis::def_matches`).
     slacks: DeterministicHashMap<Vec<(Var, Rational)>, usize>,
-    /// The literal that set a var's current lower bound. Vars bounded only permanently (or not
-    /// at all) have no entry.
-    lower_lits: DeterministicHashMap<Var, i32>,
-    /// The literal that set a var's current upper bound.
-    upper_lits: DeterministicHashMap<Var, i32>,
-    /// Undo trail for `lower_lits` / `upper_lits`.
-    bound_trail: Vec<BoundUndo>,
-    /// `bound_marks[l]` is the `bound_trail` length at the `l → l+1` decision-level boundary.
-    bound_marks: Vec<usize>,
     /// A conflict found while pushing (a bound crossing the opposite one, or a constraint
     /// infeasible on its own), with the decision level it was found at. Reported by the next
     /// check; cleared by backtracking below that level.
-    pending_conflict: Option<(Vec<i32>, usize)>,
+    pending_conflict: Option<(Refutation, usize)>,
     /// Literals whose constraint is currently asserted (re-pushes are no-ops).
     active_lits: DeterministicHashSet<i32>,
     /// `lits_by_level[l]`: literals pushed at decision level `l`.
     lits_by_level: Vec<Vec<i32>>,
-    /// `permanent_by_level[l]`: permanent bounds whose trail entry lives at level `l`; re-asserted
-    /// at the surviving level when a backtrack relaxes them.
-    permanent_by_level: Vec<Vec<(Var, Bounds<QDelta>)>>,
+    /// `permanent_by_level[l]`: permanent rows whose bounds' trail entries live at level `l`;
+    /// re-asserted at the surviving level when a backtrack relaxes them.
+    permanent_by_level: Vec<Vec<PermanentRow>>,
     /// Current SAT decision level.
     sat_level: usize,
     /// `lra_tokens[l]` is the [`LRASolver::set_bounds_backtrack`] token captured at the `l → l+1`
@@ -234,10 +222,6 @@ impl LiraIncrementalState {
             opaque_divs: DeterministicHashMap::new(),
             opaque_mods: DeterministicHashMap::new(),
             slacks: DeterministicHashMap::new(),
-            lower_lits: DeterministicHashMap::new(),
-            upper_lits: DeterministicHashMap::new(),
-            bound_trail: Vec::new(),
-            bound_marks: Vec::new(),
             pending_conflict: None,
             active_lits: DeterministicHashSet::default(),
             lits_by_level: vec![Vec::new()],
@@ -307,8 +291,7 @@ impl LiraIncrementalState {
         let abs_n = if *n < IBig::ZERO { -n } else { n.clone() };
         let lower = Rational::from(-&r.constant);
         let upper = Rational::from(abs_n - IBig::ONE - &r.constant);
-        let bounds = Bounds::new(Some(lower.into()), Some(upper.into()));
-        self.add_permanent_row(r.monomials(), bounds)?;
+        self.add_permanent_row(r.monomials(), lower, upper)?;
         self.quotients.insert((a, n.clone()), q);
         Ok(q)
     }
@@ -347,42 +330,51 @@ impl LiraIncrementalState {
         Ok(out)
     }
 
-    /// Assert permanent `bounds` on `slack` at the current decision level.
-    fn assert_permanent_bounds(&mut self, slack: Var, bounds: &Bounds<QDelta>) -> SolverResult<()> {
+    /// Assert the permanent bounds of `row` at the current decision level, each with a permanent
+    /// reason (its relation, `lower ≤ Σ terms` or `Σ terms ≤ upper`, over the row's own slack).
+    fn assert_permanent_bounds(&mut self, row: &PermanentRow) -> SolverResult<()> {
         let lra = self.solver.lra_solver_mut();
-        // `Some(false)` (crossing an existing opposite bound) cannot happen: a permanent slack is
-        // dedicated to its row, carries only these bounds, and they are consistent.
-        if let Some(lower) = &bounds.lower {
-            let r = lra.assert_lower(&slack, lower)?;
-            debug_assert_ne!(r, Some(false), "lower bound crossed on permanent slack");
-        }
-        if let Some(upper) = &bounds.upper {
-            let r = lra.assert_upper(&slack, upper)?;
-            debug_assert_ne!(r, Some(false), "upper bound crossed on permanent slack");
+        // A crossing (`Some(_)`) cannot happen: a permanent slack is dedicated to its row,
+        // carries only these bounds, and they are consistent.
+        for rel in [
+            Rel::mk_ge(row.terms.clone(), row.lower.clone()),
+            Rel::mk_le(row.terms.clone(), row.upper.clone()),
+        ] {
+            let crossed = lra.assert_rel(&row.slack, Some(row.form), &NormRel::exact(rel), None)?;
+            debug_assert!(crossed.is_none(), "bound crossed on permanent slack");
         }
         Ok(())
     }
 
-    /// Add a fresh, dedicated slack row `slack = Σ terms` with permanent `bounds`: they cite no
-    /// literal and are re-asserted after any backtrack that relaxes them.
+    /// Add a fresh, dedicated slack row `slack = Σ terms` with permanent bounds
+    /// `lower ≤ slack ≤ upper`: they cite no literal and are re-asserted after any backtrack that
+    /// relaxes them.
     fn add_permanent_row(
         &mut self,
         terms: Vec<Mon<Rational>>,
-        bounds: Bounds<QDelta>,
+        lower: Rational,
+        upper: Rational,
     ) -> SolverResult<()> {
         let slack = self.fresh_var();
+        let lra = self.solver.lra_solver_mut();
+        let form = lra.basis().num_forms();
         // `add_relation` only reads the relation's terms; the bounds are asserted separately.
-        self.solver
-            .lra_solver_mut()
-            .add_relation(Rel::mk_eq(terms, Rational::ZERO), slack)?;
-        self.assert_permanent_bounds(slack, &bounds)?;
-        self.permanent_by_level[self.sat_level].push((slack, bounds));
+        lra.add_relation(Rel::mk_eq(terms.clone(), Rational::ZERO), slack)?;
+        let row = PermanentRow {
+            slack,
+            form,
+            terms,
+            lower,
+            upper,
+        };
+        self.assert_permanent_bounds(&row)?;
+        self.permanent_by_level[self.sat_level].push(row);
         Ok(())
     }
 
     /// The var to bound for a normalized linear form: the variable itself for `1·x`, otherwise
-    /// the form's cached slack (adding its row on first use).
-    fn bounded_var(&mut self, terms: &[Mon<Rational>]) -> SolverResult<Var> {
+    /// the form's cached slack (adding its row on first use), with the index of its definition.
+    fn bounded_var(&mut self, terms: &[Mon<Rational>]) -> SolverResult<(Var, Option<usize>)> {
         // Normalized coefficients are coprime with a positive leading term, so a single term has
         // coefficient 1. Any other single term gets a slack like a longer form: bounding `x`
         // itself would be wrong.
@@ -390,7 +382,7 @@ impl LiraIncrementalState {
             && *mon.coeff_ref() == Rational::ONE
         {
             self.solver.lra_solver_mut().ensure_var(mon.var())?;
-            return Ok(mon.var());
+            return Ok((mon.var(), None));
         }
         let key: Vec<(Var, Rational)> = terms
             .iter()
@@ -401,77 +393,21 @@ impl LiraIncrementalState {
         if let Some(&k) = self.slacks.get(&key)
             && let Some(slack) = self.solver.lra_solver().basis().def_matches(k, terms)
         {
-            return Ok(slack);
+            return Ok((slack, Some(k)));
         }
         let slack = self.fresh_var();
         let lra = self.solver.lra_solver_mut();
         let k = lra.basis().num_forms();
         lra.add_relation(Rel::mk_eq(terms.to_vec(), Rational::ZERO), slack)?;
         self.slacks.insert(key, k);
-        Ok(slack)
-    }
-
-    /// Assert `val` as the `side` bound of `var`, citing `lit`, at the current decision level.
-    ///
-    /// A bound no tighter than the current one is a no-op (the tighter bound's literal stays
-    /// responsible). A bound crossing the opposite one is not asserted; the conflict clause is
-    /// returned instead.
-    fn assert_bound(
-        &mut self,
-        var: Var,
-        side: Side,
-        val: &QDelta,
-        lit: i32,
-    ) -> SolverResult<Option<Vec<i32>>> {
-        let lra = self.solver.lra_solver_mut();
-        let bounds = lra
-            .get_bounds(&var)
-            .ok_or_else(|| SolverError(format!("bounded var {var:?} is not in the tableau")))?;
-        // `crosses` is verified: no value satisfies both the new bound and the opposite one.
-        let (tighter, crosses, opposite) = match side {
-            Side::Lower => (
-                bounds.above_lower(val),
-                crosses_upper(&bounds, val),
-                &self.upper_lits,
-            ),
-            Side::Upper => (
-                bounds.below_upper(val),
-                crosses_lower(&bounds, val),
-                &self.lower_lits,
-            ),
-        };
-        if crosses {
-            // Only literals bound these vars (permanent bounds live on dedicated slacks), so the
-            // opposite bound has one.
-            let other = opposite
-                .get(&var)
-                .expect("lira-inc: crossed bound has no literal");
-            return Ok(Some(vec![-lit, -other]));
-        }
-        if !tighter {
-            return Ok(None);
-        }
-        let undo = match side {
-            Side::Lower => {
-                lra.assert_lower(&var, val)?;
-                let prev = self.lower_lits.insert(var, lit);
-                BoundUndo::Lower { var, prev }
-            }
-            Side::Upper => {
-                lra.assert_upper(&var, val)?;
-                let prev = self.upper_lits.insert(var, lit);
-                BoundUndo::Upper { var, prev }
-            }
-        };
-        self.bound_trail.push(undo);
-        Ok(None)
+        Ok((slack, Some(k)))
     }
 
     /// Record a conflict found while pushing, unless one is already pending.
-    fn set_pending_conflict(&mut self, clause: Vec<i32>) {
-        debug_println!(21, 0, "[lira-inc] pending conflict {:?}", clause);
+    fn set_pending_conflict(&mut self, conflict: Refutation) {
+        debug_println!(21, 0, "[lira-inc] pending conflict {:?}", conflict.clause());
         if self.pending_conflict.is_none() {
-            self.pending_conflict = Some((clause, self.sat_level));
+            self.pending_conflict = Some((conflict, self.sat_level));
         }
     }
 
@@ -527,38 +463,30 @@ impl LiraIncrementalState {
             return Ok(());
         }
 
-        // A constraint with no variables left is decided by its constant.
-        if diff.terms.is_empty() {
-            let holds = match constraint {
-                ArithConstraint::Leq(..) => Rational::ZERO <= c,
-                ArithConstraint::Lt(..) => Rational::ZERO < c,
-                ArithConstraint::Eq(..) => Rational::ZERO == c,
-            };
-            if !holds {
-                self.set_pending_conflict(vec![-lit]);
-            }
-            return Ok(());
-        }
-
-        // Normalize and tighten to the integer grid (all internal vars are integers), then derive
-        // the QDelta bound(s) (handles strict-inequality δ adjustment for anything left strict).
-        let mut rel = mk(diff.monomials(), c);
-        rel.normalize();
-        if rel.tighten_integral() {
-            // No integer solution (e.g. `2x + 2y = 1`): the rational relaxation is feasible and
-            // branch-and-bound could diverge, so the constraint is a conflict on its own.
-            self.set_pending_conflict(vec![-lit]);
-            return Ok(());
-        }
-        let bounds = rel.to_qdelta_bounds();
-        let var = self.bounded_var(rel.terms_ref())?;
-        for (side, val) in [(Side::Lower, &bounds.lower), (Side::Upper, &bounds.upper)] {
-            if let Some(val) = val
-                && let Some(clause) = self.assert_bound(var, side, val, lit)?
-            {
-                self.set_pending_conflict(clause);
+        // Verified (`prepare`): a constraint with no variables left is decided by its constant;
+        // otherwise it is normalized and tightened to the integer grid (all internal vars are
+        // integers), and its QDelta bound(s) derived (with the δ adjustment for anything left
+        // strict). A constraint with no integer solution (e.g. `2x + 2y = 1`) is a conflict on its
+        // own: the rational relaxation is feasible and branch-and-bound could diverge.
+        let n = match prepare(mk(diff.monomials(), c), lit)? {
+            Prepared::Holds => return Ok(()),
+            Prepared::Conflict(conflict) => {
+                self.set_pending_conflict(conflict);
                 return Ok(());
             }
+            Prepared::Bounds(n) => n,
+        };
+        let (var, form) = self.bounded_var(n.terms())?;
+        // Verified (`Basis::assert_rel`): each bound goes in with `lit` as its reason, unless it
+        // is no tighter than the current one (whose reason stays responsible); a bound crossing
+        // the opposite one is not asserted, and its conflict is returned instead.
+        if let Some(conflict) =
+            self.solver
+                .lra_solver_mut()
+                .assert_rel(&var, form, &n, Some(lit))?
+        {
+            self.set_pending_conflict(conflict);
+            return Ok(());
         }
         self.pending_partial += 1;
         debug_println!(
@@ -589,22 +517,18 @@ impl LiraIncrementalState {
         buckets
     }
 
-    /// The conflict clause (negated tracking lits) for a conflict over internal vars.
-    ///
-    /// A [`Conflict`] names vars, not which of their bounds it uses, so both current bounds'
-    /// literals are cited (a superset of the Farkas explanation, hence still a valid clause).
-    fn conflict_clause(&self, conflict: &Conflict<Var>) -> Vec<i32> {
-        let lits: DeterministicHashSet<i32> = conflict
-            .iter()
-            .flat_map(|var| [self.lower_lits.get(var), self.upper_lits.get(var)])
-            .flatten()
-            .map(|lit| -lit)
-            .collect();
+    /// The conflict clause (negated tracking lits) of the solver's last conflict: the literals
+    /// of the reasons of both bounds of every variable it cites (a superset of the Farkas
+    /// explanation, hence still a valid clause), sorted. Built by verified code
+    /// ([`LRASolver::explain_conflict`]).
+    fn conflict_clause(&self) -> SolverResult<Vec<i32>> {
+        let conflict = self.solver.lra_solver().explain_conflict()?;
+        let clause = conflict.clause().clone();
         assert!(
-            !lits.is_empty(),
+            !clause.is_empty(),
             "lira-inc: empty unsat core (definitional rows alone are contradictory)"
         );
-        lits.into_iter().collect()
+        Ok(clause)
     }
 
     /// Check all currently-pushed constraints; see [`IncrementalArithSolver::check`].
@@ -612,8 +536,8 @@ impl LiraIncrementalState {
     /// Variables that are unconstrained (never referenced by any row) default to `0`.
     pub fn try_check(&mut self) -> SolverResult<ArithCheckResult> {
         self.pending_partial = 0;
-        if let Some((clause, _)) = &self.pending_conflict {
-            return Ok(ArithCheckResult::Unsat(clause.clone()));
+        if let Some((conflict, _)) = &self.pending_conflict {
+            return Ok(ArithCheckResult::Unsat(conflict.clause().clone()));
         }
         let decision = self.solver.solve()?.decision;
         Ok(match decision {
@@ -623,8 +547,8 @@ impl LiraIncrementalState {
                 debug_println!(21, 0, "[lira-inc] SAT buckets={:?}", buckets);
                 ArithCheckResult::Sat(buckets)
             }
-            SolverDecision::INFEASIBLE(conflict) => {
-                let clause = self.conflict_clause(&conflict);
+            SolverDecision::INFEASIBLE(_) => {
+                let clause = self.conflict_clause()?;
                 debug_println!(21, 0, "[lira-inc] UNSAT core={:?}", clause);
                 ArithCheckResult::Unsat(clause)
             }
@@ -636,8 +560,8 @@ impl LiraIncrementalState {
 
     /// Check the rational relaxation only; see [`IncrementalArithSolver::check_partial_trail`].
     pub fn try_check_partial_trail(&mut self) -> SolverResult<PartialCheckResult> {
-        if let Some((clause, _)) = &self.pending_conflict {
-            return Ok(PartialCheckResult::Unsat(clause.clone()));
+        if let Some((conflict, _)) = &self.pending_conflict {
+            return Ok(PartialCheckResult::Unsat(conflict.clause().clone()));
         }
         if self.pending_partial < PARTIAL_CHECK_ASSERTION_BATCH {
             return Ok(PartialCheckResult::Unchanged);
@@ -647,9 +571,7 @@ impl LiraIncrementalState {
         lra.clear_unsat_state();
         Ok(match lra.solve()?.decision {
             SolverDecision::FEASIBLE(_) => PartialCheckResult::Sat,
-            SolverDecision::INFEASIBLE(conflict) => {
-                PartialCheckResult::Unsat(self.conflict_clause(&conflict))
-            }
+            SolverDecision::INFEASIBLE(_) => PartialCheckResult::Unsat(self.conflict_clause()?),
             SolverDecision::UNKNOWN => PartialCheckResult::Unchanged,
         })
     }
@@ -676,7 +598,6 @@ impl IncrementalArithSolver for LiraIncrementalState {
         lra.clear_unsat_state();
         let token = lra.set_bounds_backtrack();
         self.lra_tokens.push(token);
-        self.bound_marks.push(self.bound_trail.len());
         self.sat_level += 1;
         self.lits_by_level.push(Vec::new());
         self.permanent_by_level.push(Vec::new());
@@ -688,26 +609,14 @@ impl IncrementalArithSolver for LiraIncrementalState {
             return;
         }
         // `lra_tokens[level]` is the token captured at the `level → level+1` boundary;
-        // replaying it relaxes all bounds asserted at levels > `level`.
+        // replaying it relaxes all bounds asserted at levels > `level`, each together with its
+        // reason (verified, `Basis::relax_above`).
         let token = self.lra_tokens[level];
         let lra = self.solver.lra_solver_mut();
         lra.backtrack_bounds(token);
         // Any `Unsat` state refers to bounds that may just have been relaxed.
         lra.clear_unsat_state();
         self.lra_tokens.truncate(level);
-        // Restore which literal is responsible for each bound, mirroring the solver's trail.
-        let mark = self.bound_marks[level];
-        self.bound_marks.truncate(level);
-        for undo in self.bound_trail.drain(mark..).rev() {
-            let (lits, var, prev) = match undo {
-                BoundUndo::Lower { var, prev } => (&mut self.lower_lits, var, prev),
-                BoundUndo::Upper { var, prev } => (&mut self.upper_lits, var, prev),
-            };
-            match prev {
-                Some(lit) => lits.insert(var, lit),
-                None => lits.remove(&var),
-            };
-        }
         if self
             .pending_conflict
             .as_ref()
@@ -726,10 +635,10 @@ impl IncrementalArithSolver for LiraIncrementalState {
         self.sat_level = level;
         // Permanent (definitional) bounds asserted above `level` were just relaxed; re-assert
         // them at the surviving level.
-        for (slack, bounds) in relaxed {
-            self.assert_permanent_bounds(slack, &bounds)
+        for row in relaxed {
+            self.assert_permanent_bounds(&row)
                 .unwrap_or_else(|e| panic!("lira-inc: re-asserting bound failed: {}", e.0));
-            self.permanent_by_level[level].push((slack, bounds));
+            self.permanent_by_level[level].push(row);
         }
         debug_println!(21, 0, "[lira-inc] backtrack to level {}", level);
     }
@@ -764,6 +673,7 @@ impl IncrementalArithSolver for LiraIncrementalState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arithmetic::lia::solver_result::BoundSide;
 
     /// Helper: linear expr `coeff * var`.
     fn term(var: VarId, coeff: i32) -> ArithExpr {
@@ -1671,8 +1581,9 @@ mod tests {
         s.try_push_constraint(ArithConstraint::Leq(ArithExpr::constant(4), term(x, 3)), 4)
             .unwrap();
         assert!(s.slacks.is_empty());
-        assert_eq!(s.upper_lits.get(&Var::int(2)), Some(&2));
-        assert_eq!(s.lower_lits.get(&Var::int(2)), Some(&4));
+        let lra = s.solver.lra_solver();
+        assert_eq!(lra.bound_lit(&Var::int(2), BoundSide::Upper), Some(2));
+        assert_eq!(lra.bound_lit(&Var::int(2), BoundSide::Lower), Some(4));
         assert!(is_sat(&s.try_check().unwrap()));
     }
 
