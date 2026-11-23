@@ -220,7 +220,7 @@ proof fn lemma_arith_names()
 }
 
 /// The function symbol of an application.
-spec fn app_head(a: ATerm) -> QualifiedIdentifier {
+pub open spec fn app_head(a: ATerm) -> QualifiedIdentifier {
     match a {
         ATerm::App(f, _, _) => f,
         _ => arbitrary(),

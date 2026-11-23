@@ -97,6 +97,8 @@ pub mod basis;
 // The meaning of branch-and-bound conflicts, and the soundness of combining them.
 #[cfg(verus_only)]
 pub mod branch;
+// The Nelson–Oppen trichotomy clause.
+pub mod trichotomy;
 // The yaspar-ir trust layer.
 #[allow(dead_code)]
 pub mod yaspar_spec;

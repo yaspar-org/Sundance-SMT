@@ -1418,6 +1418,7 @@ fn insert_sorted(v: &mut Vec<i32>, x: i32)
         sorted_strict(final(v)@),
         final(v)@.contains(x),
         forall|z: i32| old(v)@.contains(z) ==> #[trigger] final(v)@.contains(z),
+        forall|z: i32| #[trigger] final(v)@.contains(z) ==> old(v)@.contains(z) || z == x,
 {
     let mut lo: usize = 0;
     let mut hi: usize = v.len();
@@ -1462,6 +1463,14 @@ fn insert_sorted(v: &mut Vec<i32>, x: i32)
         let s = v@;
         assert(s == s0.insert(lo as int, x));
         assert(s[lo as int] == x);
+        assert forall|z: i32| #[trigger] s.contains(z) implies s0.contains(z) || z == x by {
+            let i = choose|i: int| 0 <= i < s.len() && s[i] == z;
+            if i < lo {
+                assert(s0[i] == z);
+            } else if i > lo {
+                assert(s0[i - 1] == z);
+            }
+        }
         assert forall|z: i32| s0.contains(z) implies #[trigger] s.contains(z) by {
             let i = choose|i: int| 0 <= i < s0.len() && s0[i] == z;
             if i < lo {
@@ -1501,6 +1510,31 @@ pub type Cites = Seq<(i32, RelV<Var>)>;
 /// Every cited literal can be negated, and the clause holds its negation.
 spec fn cites_in(cites: Seq<(i32, RelV<Var>)>, clause: Seq<i32>) -> bool {
     forall|k: int| 0 <= k < cites.len() ==> (#[trigger] cites[k]).0 != 0 && cites[k].0 != i32::MIN && clause.contains(neg(cites[k].0))
+}
+
+/// Every literal of the clause is the negation of a cited literal.
+pub open spec fn only_cited(cites: Seq<(i32, RelV<Var>)>, clause: Seq<i32>) -> bool {
+    forall|j: int| 0 <= j < clause.len() ==> is_cited(cites, #[trigger] clause[j])
+}
+
+/// `z` is the negation of a cited literal.
+pub open spec fn is_cited(cites: Seq<(i32, RelV<Var>)>, z: i32) -> bool {
+    exists|k: int| #![trigger cites[k]] 0 <= k < cites.len() && z == neg(cites[k].0)
+}
+
+/// `only_cited` survives citing more literals.
+proof fn lemma_only_cited_prefix(c0: Seq<(i32, RelV<Var>)>, c1: Seq<(i32, RelV<Var>)>, clause: Seq<i32>)
+    requires
+        only_cited(c0, clause),
+        c0.is_prefix_of(c1),
+    ensures
+        only_cited(c1, clause),
+{
+    assert forall|j: int| 0 <= j < clause.len() implies is_cited(c1, #[trigger] clause[j]) by {
+        let k = choose|k: int| #![trigger c0[k]] 0 <= k < c0.len() && clause[j] == neg(c0[k].0);
+        assert(c1[k] == c0[k]);
+        assert(clause[j] == neg(c1[k].0));
+    }
 }
 
 /// The bound `b` with reason `r` is accounted for by `cites`: a literal reason is cited, a
@@ -1553,10 +1587,11 @@ fn cite(clause: &mut Vec<i32>, cites: Ghost<Cites>, r: &Reason, b: &Option<QDelt
     requires
         sorted_strict(old(clause)@),
         cites_in(cites@, old(clause)@),
+        only_cited(cites@, old(clause)@),
         reason_wf(*r, p@),
     ensures
-        res matches Ok(c2) ==> sorted_strict(final(clause)@) && cites_in(c2@, final(clause)@) && covered(*r, *b, c2@)
-            && cites@.is_prefix_of(c2@),
+        res matches Ok(c2) ==> sorted_strict(final(clause)@) && cites_in(c2@, final(clause)@) && only_cited(c2@, final(clause)@)
+            && covered(*r, *b, c2@) && cites@.is_prefix_of(c2@),
 {
     match &r.why {
         Why::Untracked => {
@@ -1578,6 +1613,17 @@ fn cite(clause: &mut Vec<i32>, cites: Ghost<Cites>, r: &Reason, b: &Option<QDelt
                 }
                 assert(c2@[cites@.len() as int] == (*l, r.rel@));
                 assert(cites@.is_prefix_of(c2@));
+                assert forall|j: int| 0 <= j < clause@.len() implies is_cited(c2@, #[trigger] clause@[j]) by {
+                    let z = clause@[j];
+                    assert(clause@.contains(z));
+                    if z == -*l {
+                        assert(z == neg(c2@[cites@.len() as int].0));
+                    } else {
+                        let i = choose|i: int| 0 <= i < k0.len() && k0[i] == z;
+                        let k = choose|k: int| 0 <= k < cites@.len() && k0[i] == neg(cites@[k].0);
+                        assert(c2@[k] == cites@[k]);
+                    }
+                }
             }
             Ok(c2)
         },
@@ -1772,6 +1818,7 @@ impl Refutation {
     spec fn wf(&self) -> bool {
         &&& forall|k: int|
             0 <= k < self.cites@.len() ==> (#[trigger] self.cites@[k]).0 != 0 && self.cites@[k].0 != i32::MIN && self.clause@.contains(neg(self.cites@[k].0))
+        &&& only_cited(self.cites@, self.clause@)
         &&& refutes(self.defs@, self.perms@, self.cites@)
     }
 
@@ -1798,6 +1845,7 @@ impl Refutation {
     pub proof fn lemma_sound(tracked &self)
         ensures
             forall|k: int| 0 <= k < self.cites_s().len() ==> self.clause_s().contains(neg((#[trigger] self.cites_s()[k]).0)),
+            only_cited(self.cites_s(), self.clause_s()),
             refutes(self.defs_s(), self.perms_s(), self.cites_s()),
     {
         use_type_invariant(self);
@@ -1825,6 +1873,7 @@ impl Refutation {
         let ghost cites = seq![(lit, raw@)];
         proof {
             assert(clause@[0] == neg(lit));
+            assert(clause@[0] == neg(cites[0].0));
             assert forall|y: spec_fn(Var) -> Rat| val_wf(y) && int_val(y) && #[trigger] defs_hold(Seq::empty(), y) && perms_hold(
                 Set::empty(),
                 y,
@@ -2105,6 +2154,15 @@ impl Basis {
             assert(undo_ok(e, b0.defs(), b0.vars_s(), p, n0));
             assert(b1.vars_s()[e.idx as int] == b0.vars_s()[e.idx as int]);
             lemma_justifies_prefix(b0.defs(), b1.defs(), b0.vars_s()[e.idx as int], e.side, e.bound, e.reason);
+        }
+    }
+
+    /// The last conflict found at the root ([`Self::last_conflict`]), the one [`Self::explain`]
+    /// explains.
+    pub closed spec fn last_s(&self) -> Option<Seq<BoundRef>> {
+        match self.rs.last {
+            Some(c) => Some(c@),
+            None => None,
         }
     }
 
@@ -2775,9 +2833,13 @@ impl Basis {
         ensures
             forall|k: int|
                 0 <= k < cites.len() ==> (#[trigger] cites[k]).0 != 0 && cites[k].0 != i32::MIN && clause.contains(neg(cites[k].0)),
+            only_cited(cites, clause),
             refutes(self.defs(), self.perms(), cites),
     {
         reveal(Basis::rs_ok);
+        assert forall|j: int| 0 <= j < clause.len() implies is_cited(cites, #[trigger] clause[j]) by {
+            assert(clause[j] == neg(cites[j].0));
+        }
         let i = idx;
         let x = self.vars_s()[i];
         let st = bnds(self.vinfo());
@@ -2945,7 +3007,9 @@ impl Basis {
             final(self).defs() == old(self).defs(),
             final(self).vars_s() == old(self).vars_s(),
             final(self).nforms() == old(self).nforms(),
+            final(self).depth() == old(self).depth(),
             r matches Ok(c) ==> old(self).infeasible(c@),
+            r matches Ok(c) ==> old(self).depth() == 0 ==> final(self).last_s() == Some(c@),
     {
         let c = self.conflict(row)?;
         if self.br.nodes.len() == 0 {
@@ -2978,7 +3042,11 @@ impl Basis {
     }
 
     /// The last conflict found at the root, while the bounds are those it was found for.
-    pub fn last_conflict(&self) -> (r: Option<&Vec<BoundRef>>) {
+    pub fn last_conflict(&self) -> (r: Option<&Vec<BoundRef>>)
+        ensures
+            r matches Some(c) ==> self.last_s() == Some(c@),
+            r is None ==> self.last_s() is None,
+    {
         match &self.rs.last {
             Some(c) => Some(c),
             None => None,
@@ -2996,6 +3064,7 @@ impl Basis {
             self.inv(),
         ensures
             r matches Ok(c) ==> c.defs_s() == self.defs() && c.perms_s() == self.perms(),
+            r is Ok ==> self.last_s() is Some,
     {
         let c = match &self.rs.last {
             Some(c) => c,
@@ -3024,6 +3093,7 @@ impl Basis {
                 hints@.len() == c@.len(),
                 sorted_strict(clause@),
                 cites_in(cites@, clause@),
+                only_cited(cites@, clause@),
                 forall|q: int|
                     0 <= q < k ==> (#[trigger] hints@[q]) < self.vinfo().len() && self.vars_s()[hints@[q] as int] == c@[q].var
                         && covered(self.rs.lower@[hints@[q] as int], self.vinfo()[hints@[q] as int].bounds.lower, cites@) && covered(

@@ -502,12 +502,19 @@ pub fn mk_bool_sort(ctx: &mut Context) -> (r: YSort)
     ctx.bool_sort()
 }
 
-/// TRUSTED (T-Y3): `Context::int_sort`. Interning `"Int"` adds nothing (as for `Bool`). The
-/// result is only used as a sort annotation, which the view ignores.
+/// The characters of the unindexed sort name `Int`.
+pub open spec fn is_int_sort_repr(s: YSort) -> bool {
+    &&& sort_repr_of(s).0.indices@.len() == 0
+    &&& str_chars(sort_repr_of(s).0.symbol) == seq!['I', 'n', 't']
+}
+
+/// TRUSTED (T-Y3): `Context::int_sort` is the sort `Int` (`simple_sort("Int")`). Interning
+/// `"Int"` adds nothing (as for `Bool`).
 #[verifier::external_body]
 #[inline(always)]
 pub fn mk_int_sort(ctx: &mut Context) -> (r: YSort)
     ensures
+        is_int_sort_repr(r),
         ctx_frame(*old(ctx), *final(ctx)),
 {
     ctx.int_sort()
@@ -660,6 +667,32 @@ pub fn mk_qid_ge(ctx: &mut Context) -> (r: QualifiedIdentifier)
 {
     use yaspar_ir::ast::StrAllocator;
     QualifiedIdentifier::simple(ctx.allocate_symbol(">="))
+}
+
+/// TRUSTED (T-Y3, T-Y9), as for `mk_qid_ge`: the identifier `<`.
+#[verifier::external_body]
+#[inline(always)]
+pub fn mk_qid_lt(ctx: &mut Context) -> (r: QualifiedIdentifier)
+    ensures
+        r.0.indices@.len() == 0,
+        str_chars(r.0.symbol) == seq!['<'],
+        ctx_frame(*old(ctx), *final(ctx)),
+{
+    use yaspar_ir::ast::StrAllocator;
+    QualifiedIdentifier::simple(ctx.allocate_symbol("<"))
+}
+
+/// TRUSTED (T-Y3, T-Y9), as for `mk_qid_ge`: the identifier `>`.
+#[verifier::external_body]
+#[inline(always)]
+pub fn mk_qid_gt(ctx: &mut Context) -> (r: QualifiedIdentifier)
+    ensures
+        r.0.indices@.len() == 0,
+        str_chars(r.0.symbol) == seq!['>'],
+        ctx_frame(*old(ctx), *final(ctx)),
+{
+    use yaspar_ir::ast::StrAllocator;
+    QualifiedIdentifier::simple(ctx.allocate_symbol(">"))
 }
 
 /// TRUSTED (T-Y3, T-Y9), as for `mk_qid_ge`: the identifier `-`.

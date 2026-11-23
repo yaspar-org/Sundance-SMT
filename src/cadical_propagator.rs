@@ -5,7 +5,7 @@ use crate::arithmetic::incremental_solver::PartialCheckResult;
 use crate::arithmetic::incremental_solver::translation::ArithTranslator;
 use crate::arithmetic::lia::config::SolverConfig;
 use crate::arithmetic::lp::{ArithResult, ArithSolver, check_integer_constraints_satisfiable};
-use crate::arithmetic::nelsonoppen::nelson_oppen_trichotomy_terms;
+use crate::arithmetic::nelsonoppen::nelson_oppen_trichotomy;
 use crate::debug_println;
 use crate::egraphs::EgraphTrait;
 use crate::egraphs::traits::Conflict;
@@ -294,25 +294,14 @@ impl<'a> CustomExternalPropagator<'a> {
     }
 
     /// Emit `(x<y ∨ x>y ∨ x=y)` as a raw 3-literal clause (no Tseitin gate).
-    /// No-op if this pair's trichotomy has already been emitted. The `true`
-    /// on `insert_predecessor` is the `dynamic: true` flag — these atoms may
-    /// exist elsewhere in the egraph and we want congruence to find them.
+    /// No-op if this pair's trichotomy has already been emitted. The atoms are
+    /// registered as dynamic terms — they may exist elsewhere in the egraph and
+    /// we want congruence to find them. Proved valid (`trichotomy::trichotomy_clause`),
+    /// so it is queued without an admit.
     fn emit_trichotomy_for_pair(&mut self, x: u64, y: u64) {
-        if let Some((lt_term, gt_term, eq_term)) =
-            nelson_oppen_trichotomy_terms(x, y, self.solver_state)
-        {
-            self.solver_state
-                .insert_predecessor(&lt_term, None, None, true);
-            self.solver_state
-                .insert_predecessor(&gt_term, None, None, true);
-            self.solver_state
-                .insert_predecessor(&eq_term, None, None, true);
-            let lt_lit = self.solver_state.get_or_allocate_lit_for_term(&lt_term);
-            let gt_lit = self.solver_state.get_or_allocate_lit_for_term(&gt_term);
-            let eq_lit = self.solver_state.get_or_allocate_lit_for_term(&eq_term);
-            let clause = vec![lt_lit, gt_lit, eq_lit];
+        if let Some(clause) = nelson_oppen_trichotomy(x, y, self.solver_state) {
             self.sync_new_vars();
-            self.queue_theory_clause(clause, Theory::QfLia);
+            self.queue_proved_clause(&clause, Theory::QfLia);
         }
     }
 

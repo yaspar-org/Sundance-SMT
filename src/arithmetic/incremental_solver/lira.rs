@@ -517,10 +517,22 @@ impl LiraIncrementalState {
         buckets
     }
 
+    /// The clause of the conflict found while pushing, if any. Built by verified code
+    /// ([`Basis::assert_rel`] or [`prepare`]).
+    ///
+    /// [`Basis::assert_rel`]: crate::verified::basis::Basis::assert_rel
+    fn pending_clause(&self) -> Option<Vec<i32>> {
+        self.pending_conflict
+            .as_ref()
+            .map(|(conflict, _)| conflict.clause().clone())
+    }
+
     /// The conflict clause (negated tracking lits) of the solver's last conflict: the literals
     /// of the reasons of both bounds of every variable it cites (a superset of the Farkas
     /// explanation, hence still a valid clause), sorted. Built by verified code
-    /// ([`LRASolver::explain_conflict`]).
+    /// ([`LRASolver::explain_conflict`]). Both checks take their clause from here (or from
+    /// [`Self::pending_clause`]): the partial check's conflict is the rational relaxation's, the
+    /// full check's that or branch-and-bound's, and both are integer conflicts of the bounds.
     fn conflict_clause(&self) -> SolverResult<Vec<i32>> {
         let conflict = self.solver.lra_solver().explain_conflict()?;
         let clause = conflict.clause().clone();
@@ -536,8 +548,8 @@ impl LiraIncrementalState {
     /// Variables that are unconstrained (never referenced by any row) default to `0`.
     pub fn try_check(&mut self) -> SolverResult<ArithCheckResult> {
         self.pending_partial = 0;
-        if let Some((conflict, _)) = &self.pending_conflict {
-            return Ok(ArithCheckResult::Unsat(conflict.clause().clone()));
+        if let Some(clause) = self.pending_clause() {
+            return Ok(ArithCheckResult::Unsat(clause));
         }
         let decision = self.solver.solve()?.decision;
         Ok(match decision {
@@ -559,15 +571,27 @@ impl LiraIncrementalState {
     }
 
     /// Check the rational relaxation only; see [`IncrementalArithSolver::check_partial_trail`].
+    ///
+    /// The conflict is explained like the full check's (`conflict_clause`). The solve
+    /// runs at the root of the branch-and-bound search (a full check closes every search it
+    /// opens), which is where the basis keeps an infeasible relaxation's conflict for the
+    /// explanation ([`Basis::conflict_at_root`]); an open search is an error.
+    ///
+    /// [`Basis::conflict_at_root`]: crate::verified::basis::Basis::conflict_at_root
     pub fn try_check_partial_trail(&mut self) -> SolverResult<PartialCheckResult> {
-        if let Some((conflict, _)) = &self.pending_conflict {
-            return Ok(PartialCheckResult::Unsat(conflict.clause().clone()));
+        if let Some(clause) = self.pending_clause() {
+            return Ok(PartialCheckResult::Unsat(clause));
         }
         if self.pending_partial < PARTIAL_CHECK_ASSERTION_BATCH {
             return Ok(PartialCheckResult::Unchanged);
         }
         self.pending_partial = 0;
         let lra = self.solver.lra_solver_mut();
+        if lra.branch_depth() != 0 {
+            return Err(SolverError(
+                "partial check: a branch-and-bound search is open".to_string(),
+            ));
+        }
         lra.clear_unsat_state();
         Ok(match lra.solve()?.decision {
             SolverDecision::FEASIBLE(_) => PartialCheckResult::Sat,
@@ -1485,6 +1509,33 @@ mod tests {
             }
             r => panic!("expected partial UNSAT, got {r:?}"),
         }
+    }
+
+    #[test]
+    fn partial_and_full_checks_explain_the_same_conflict() {
+        // A conflict of the rational relaxation: the partial check and the full check that
+        // follows both explain the root conflict the basis keeps, so they give the same clause.
+        let mut s = LiraIncrementalState::new();
+        let x = s.try_register_var(None, true).unwrap();
+        let y = s.try_register_var(None, true).unwrap();
+        let sum = ArithExpr::linear(vec![(x, IBig::from(1)), (y, IBig::from(1))], IBig::ZERO);
+        s.try_push_constraint(ArithConstraint::Leq(ArithExpr::constant(5), sum), 1)
+            .unwrap();
+        s.try_push_constraint(ArithConstraint::Leq(term(x, 1), ArithExpr::constant(1)), 2)
+            .unwrap();
+        s.try_push_constraint(ArithConstraint::Leq(term(y, 1), ArithExpr::constant(1)), 3)
+            .unwrap();
+        s.pending_partial = PARTIAL_CHECK_ASSERTION_BATCH;
+        let partial = match s.try_check_partial_trail().unwrap() {
+            PartialCheckResult::Unsat(core) => core,
+            r => panic!("expected partial UNSAT, got {r:?}"),
+        };
+        let full = match s.try_check().unwrap() {
+            ArithCheckResult::Unsat(core) => core,
+            r => panic!("expected UNSAT, got {r:?}"),
+        };
+        assert_eq!(partial, vec![-3, -2, -1]);
+        assert_eq!(partial, full);
     }
 
     #[test]
