@@ -262,6 +262,162 @@ pub open spec fn defs_wf(defs: Seq<Def>, vars: Seq<Var>, seen: Set<usize>) -> bo
     &&& forall|i: int| 0 <= i < vars.len() ==> seen.contains((#[trigger] vars[i]).id)
 }
 
+/// The part of `defs_wf` about the definitions alone: well-formed coefficients, distinct slacks,
+/// and no definition mentions the slack of itself or of a later definition. A valuation can then
+/// be extended by the definitions in order (`verified/valuation.rs`).
+pub open spec fn defs_ord(defs: Seq<Def>) -> bool {
+    &&& forall|k: int| 0 <= k < defs.len() ==> terms_wf((#[trigger] defs[k]).1)
+    &&& forall|k1: int, k2: int| 0 <= k1 < k2 < defs.len() ==> (#[trigger] defs[k1]).0 != (#[trigger] defs[k2]).0
+    &&& forall|k1: int, k2: int, i: int|
+        0 <= k1 <= k2 < defs.len() && 0 <= i < defs[k1].1.len() ==> (#[trigger] defs[k1].1[i]).0 != (#[trigger] defs[k2]).0
+}
+
+/// The term `(x, a)` of an `Int` slack's definition: `a` is an integer, and `x` is an `Int`
+/// variable unless `a` is zero.
+pub open spec fn term_int(t: (Var, Rat)) -> bool {
+    &&& ris_int(t.1)
+    &&& t.0.typ == VarType::Int || t.1.num == 0
+}
+
+/// The definition of an `Int` slack has integer coefficients over `Int` variables, so every
+/// integral valuation that satisfies it gives the slack an integer value.
+pub open spec fn def_int(d: Def) -> bool {
+    d.0.typ == VarType::Int ==> forall|i: int| 0 <= i < d.1.len() ==> #[trigger] term_int(d.1[i])
+}
+
+/// Every definition is `def_int`.
+pub open spec fn defs_int(defs: Seq<Def>) -> bool {
+    forall|k: int| 0 <= k < defs.len() ==> #[trigger] def_int(defs[k])
+}
+
+/// `defs_wf` gives `defs_ord`.
+pub proof fn lemma_defs_ord(defs: Seq<Def>, vars: Seq<Var>, seen: Set<usize>)
+    requires
+        defs_wf(defs, vars, seen),
+    ensures
+        defs_ord(defs),
+{
+}
+
+/// `defs_int` holds for a prefix, and for one more `def_int` definition.
+pub proof fn lemma_defs_int_push(defs: Seq<Def>, d: Def)
+    requires
+        defs_int(defs),
+        def_int(d),
+    ensures
+        defs_int(defs.push(d)),
+{
+    assert forall|k: int| 0 <= k < defs.push(d).len() implies #[trigger] def_int(defs.push(d)[k]) by {
+        if k < defs.len() {
+            assert(defs.push(d)[k] == defs[k]);
+        }
+    }
+}
+
+/// The definition of row `r` of `from_eqs`: `basic[r] = Σ_c eqs[r][c]·non_basic[c]`.
+pub open spec fn eq_def(basic: Seq<Var>, non_basic: Seq<Var>, eqs: Seq<Vec<RBig>>, r: int) -> Def {
+    (basic[r], Seq::new(eqs[r]@.len(), |c: int| (non_basic[c], rbig_view(eqs[r]@[c]))))
+}
+
+/// Is every row of `from_eqs` `def_int`?
+fn eqs_int(basic: &Vec<Var>, non_basic: &Vec<Var>, eqs: &Vec<Vec<RBig>>) -> (r: bool)
+    ensures
+        r ==> forall|k: int| 0 <= k < basic@.len() ==> #[trigger] def_int(eq_def(basic@, non_basic@, eqs@, k)),
+{
+    if basic.len() != eqs.len() {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < basic.len()
+        invariant
+            k <= basic@.len(),
+            basic@.len() == eqs@.len(),
+            forall|j: int| 0 <= j < k ==> #[trigger] def_int(eq_def(basic@, non_basic@, eqs@, j)),
+        decreases basic@.len() - k,
+    {
+        match basic[k].typ {
+            VarType::Real => {},
+            VarType::Int => {
+                let row = &eqs[k];
+                if row.len() > non_basic.len() {
+                    return false;
+                }
+                let ghost d = eq_def(basic@, non_basic@, eqs@, k as int);
+                let mut c: usize = 0;
+                while c < row.len()
+                    invariant
+                        c <= row@.len(),
+                        row@.len() <= non_basic@.len(),
+                        k < eqs@.len(),
+                        row@ == eqs@[k as int]@,
+                        d == eq_def(basic@, non_basic@, eqs@, k as int),
+                        forall|j: int| 0 <= j < c ==> #[trigger] term_int(d.1[j]),
+                    decreases row@.len() - c,
+                {
+                    if !coef_int(&non_basic[c], &row[c]) {
+                        return false;
+                    }
+                    proof {
+                        assert(d.1[c as int] == (non_basic@[c as int], rbig_view(row@[c as int])));
+                    }
+                    c = c + 1;
+                }
+            },
+        }
+        k = k + 1;
+    }
+    true
+}
+
+/// Is `slack = Σ terms` `def_int`? (Checked when a definition is added.)
+fn mons_int(slack: &Var, terms: &Vec<Mon<RBig>>) -> (r: bool)
+    ensures
+        r ==> def_int((*slack, mons_view(terms@))),
+{
+    match slack.typ {
+        VarType::Real => {
+            return true;
+        },
+        VarType::Int => {},
+    }
+    let mut i: usize = 0;
+    while i < terms.len()
+        invariant
+            i <= terms@.len(),
+            forall|j: int| 0 <= j < i ==> #[trigger] term_int(mon_view(terms@[j])),
+        decreases terms@.len() - i,
+    {
+        if !coef_int(&terms[i].var, &terms[i].coeff) {
+            return false;
+        }
+        i = i + 1;
+    }
+    proof {
+        assert forall|j: int| 0 <= j < mons_view(terms@).len() implies #[trigger] term_int(mons_view(terms@)[j]) by {
+            assert(mons_view(terms@)[j] == mon_view(terms@[j]));
+        }
+    }
+    true
+}
+
+/// Is the term `a·x` of an `Int` slack's definition `term_int`?
+fn coef_int(x: &Var, a: &RBig) -> (r: bool)
+    ensures
+        r ==> term_int((*x, rbig_view(*a))),
+{
+    if !rbig_is_int(a) {
+        return false;
+    }
+    proof {
+        let v = rbig_view(*a);
+        assert(v.num % 1 == 0);
+    }
+    match x.typ {
+        VarType::Int => true,
+        VarType::Real => rbig_is_zero(a),
+    }
+}
+
 /// `a` and `b` have the same variables and coefficients of equal value.
 pub open spec fn terms_req(a: Seq<(Var, Rat)>, b: Seq<(Var, Rat)>) -> bool {
     &&& a.len() == b.len()
@@ -663,7 +819,7 @@ fn owner_copy(o: &Owner) -> (r: Owner)
 }
 
 #[verifier::external_body]
-fn solver_error(msg: &str) -> SolverError {
+pub(crate) fn solver_error(msg: &str) -> SolverError {
     SolverError(msg.to_string())
 }
 
@@ -1820,6 +1976,8 @@ impl Refutation {
             0 <= k < self.cites@.len() ==> (#[trigger] self.cites@[k]).0 != 0 && self.cites@[k].0 != i32::MIN && self.clause@.contains(neg(self.cites@[k].0))
         &&& only_cited(self.cites@, self.clause@)
         &&& refutes(self.defs@, self.perms@, self.cites@)
+        &&& defs_ord(self.defs@)
+        &&& defs_int(self.defs@)
     }
 
     pub closed spec fn clause_s(&self) -> Seq<i32> {
@@ -1847,6 +2005,16 @@ impl Refutation {
             forall|k: int| 0 <= k < self.cites_s().len() ==> self.clause_s().contains(neg((#[trigger] self.cites_s()[k]).0)),
             only_cited(self.cites_s(), self.clause_s()),
             refutes(self.defs_s(), self.perms_s(), self.cites_s()),
+    {
+        use_type_invariant(self);
+    }
+
+    /// The definitions can be satisfied by extending any valuation in order (they are
+    /// `defs_ord`), and an integral one stays integral (`defs_int`); see `verified/valuation.rs`.
+    pub proof fn lemma_defs(tracked &self)
+        ensures
+            defs_ord(self.defs_s()),
+            defs_int(self.defs_s()),
     {
         use_type_invariant(self);
     }
@@ -2197,6 +2365,7 @@ impl Basis {
         &&& self.is_sparse()
         &&& shape_ok(self.tab(), self.basic_s(), self.nb_s(), self.vars_s())
         &&& defs_wf(self.defs(), self.vars_s(), self.seen_s())
+        &&& defs_int(self.defs())
         &&& rows_ok(self.tab(), self.basic_s(), self.nb_s(), self.vars_s(), self.defs())
         &&& owners_distinct(self.basic_s(), self.nb_s())
         &&& self.vinfo().len() == self.vars_s().len()
@@ -2776,6 +2945,7 @@ impl Basis {
             }
             proof {
                 self.lemma_crossing(idx as int, side, *v, lit, raw@, clause@, cites);
+                lemma_defs_ord(self.defs(), self.vars_s(), self.seen_s());
             }
             return Ok(Some(Refutation { clause, cites: Ghost(cites), defs: Ghost(self.defs()), perms: Ghost(self.rs.perms@) }));
         }
@@ -3136,6 +3306,7 @@ impl Basis {
         }
         proof {
             self.lemma_explain(c@, hints@, cites@);
+            lemma_defs_ord(self.defs(), self.vars_s(), self.seen_s());
         }
         Ok(Refutation { clause, cites, defs: Ghost(self.defs()), perms: Ghost(p) })
     }
@@ -4327,6 +4498,10 @@ impl Basis {
             non_basic.push(c);
             c = c + 1;
         }
+        // An integer basic variable's row must have integer coefficients over integer variables.
+        if !eqs_int(basic_vars, non_basic_vars, equations) {
+            return Err(solver_error("from_eqs: an integer variable's row is not integral"));
+        }
         // The definitions: row r is `basic_vars[r] = Σ_c equations[r][c]·non_basic_vars[c]`.
         let ghost seed: Seq<Def> = Seq::new(
             nrows as nat,
@@ -4463,6 +4638,11 @@ impl Basis {
                 assert forall|i: int| 0 <= i < seed[k].1.len() implies (#[trigger] seed[k].1[i]).1.wf() by {}
             }
             assert(defs_wf(b.defs(), b.vars_s(), b.seen_s()));
+            assert(defs_int(b.defs())) by {
+                assert forall|k: int| 0 <= k < seed.len() implies #[trigger] def_int(seed[k]) by {
+                    assert(def_int(eq_def(basic_vars@, non_basic_vars@, equations@, k)));
+                }
+            }
             assert forall|val: spec_fn(Var) -> Rat| val_wf(val) && #[trigger] defs_hold(b.defs(), val) implies forall|r: int|
                 0 <= r < m.nr() ==> #[trigger] row_holds(m, b.basic_s(), b.nb_s(), b.vars_s(), val, r) by {
                 assert forall|r: int| 0 <= r < m.nr() implies #[trigger] row_holds(m, b.basic_s(), b.nb_s(), b.vars_s(), val, r) by {
@@ -4648,6 +4828,11 @@ impl Basis {
         }
         if hints.len() != terms.len() {
             return Err(solver_error("add_relation: wrong number of hints"));
+        }
+        // An integer slack's definition must have integer coefficients over integer variables, or
+        // branch-and-bound would wrongly require the slack to be an integer.
+        if !mons_int(&slack, terms) {
+            return Err(solver_error("add_relation: an integer slack's definition is not integral"));
         }
         let ghost b0 = *self;
         let ghost ts = mons_view(terms@);
@@ -4938,6 +5123,7 @@ impl Basis {
                 }
             }
             assert(defs_wf(d, self.vars_s(), self.seen_s()));
+            lemma_defs_int_push(d0, (slack, ts));
             assert forall|val: spec_fn(Var) -> Rat| val_wf(val) && #[trigger] defs_hold(d, val) implies forall|r: int|
                 0 <= r < m.nr() ==> #[trigger] row_holds(m, self.basic_s(), self.nb_s(), self.vars_s(), val, r) by {
                 assert(defs_hold(d0, val)) by {

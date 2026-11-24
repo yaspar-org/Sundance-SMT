@@ -63,6 +63,7 @@ use crate::arithmetic::lia::variables::{Owner, Var, VarInfo};
 use crate::debug_println;
 use crate::utils::{DeterministicHashMap, DeterministicHashSet};
 use crate::verified::basis::{NormRel, Prepared, Refutation, prepare};
+use crate::verified::lira_vars::VarAlloc;
 use dashu::integer::IBig;
 
 /// Min new constraints before `check_partial_trail` actually runs simplex.
@@ -148,8 +149,10 @@ struct PermanentRow {
 pub struct LiraIncrementalState {
     /// The persistent underlying solver
     solver: LIRASolver,
-    /// Next fresh internal [`Var`] id (shared by free vars, quotients and slacks).
-    next_internal_id: usize,
+    /// The allocator of internal [`Var`]s (free vars, quotients, opaque `div`/`mod` vars and
+    /// slacks share its ids), which records what each one stands for (verified,
+    /// `verified/lira_vars.rs`).
+    vars: VarAlloc,
     /// `VarId` → its affine form over internal vars.
     defs: Vec<Affine>,
     /// `VarId`s to include in the model buckets on `check` SAT.
@@ -215,7 +218,7 @@ impl LiraIncrementalState {
 
         Self {
             solver,
-            next_internal_id: 2, // ids 0 and 1 reserved for the dummy seed
+            vars: VarAlloc::new(2), // ids 0 and 1 reserved for the dummy seed
             defs: Vec::new(),
             model_vars: DeterministicHashSet::default(),
             quotients: DeterministicHashMap::new(),
@@ -230,13 +233,6 @@ impl LiraIncrementalState {
             lra_tokens: Vec::new(),
             pending_partial: 0,
         }
-    }
-
-    /// Allocate a fresh internal integer [`Var`].
-    fn fresh_var(&mut self) -> Var {
-        let v = Var::int(self.next_internal_id);
-        self.next_internal_id += 1;
-        v
     }
 
     /// The affine form of a `VarId`, erroring if it was never registered.
@@ -269,7 +265,7 @@ impl LiraIncrementalState {
         if let Some(v) = existing {
             return Ok(*v);
         }
-        let v = self.fresh_var();
+        let v = self.vars.fresh_opaque(is_mod, a, b)?;
         if is_mod {
             self.opaque_mods.insert((a, b), v);
         } else {
@@ -284,7 +280,7 @@ impl LiraIncrementalState {
         if let Some(q) = self.quotients.get(&(a, n.clone())) {
             return Ok(*q);
         }
-        let q = self.fresh_var();
+        let q = self.vars.fresh_quotient(a, n)?;
         // r = a − n·q, as an affine form; the row's slack is r minus its constant part.
         let mut r = self.def(a)?.clone();
         r.add_term(q, &-n);
@@ -355,7 +351,7 @@ impl LiraIncrementalState {
         lower: Rational,
         upper: Rational,
     ) -> SolverResult<()> {
-        let slack = self.fresh_var();
+        let slack = self.vars.fresh_slack()?;
         let lra = self.solver.lra_solver_mut();
         let form = lra.basis().num_forms();
         // `add_relation` only reads the relation's terms; the bounds are asserted separately.
@@ -395,7 +391,7 @@ impl LiraIncrementalState {
         {
             return Ok((slack, Some(k)));
         }
-        let slack = self.fresh_var();
+        let slack = self.vars.fresh_slack()?;
         let lra = self.solver.lra_solver_mut();
         let k = lra.basis().num_forms();
         lra.add_relation(Rel::mk_eq(terms.to_vec(), Rational::ZERO), slack)?;
@@ -418,14 +414,11 @@ impl LiraIncrementalState {
         definition: Option<ArithExpr>,
         report_in_model: bool,
     ) -> SolverResult<VarId> {
+        let var_id = self.defs.len() as VarId;
         let affine = match definition {
             Some(def) => self.expr_to_affine(&def)?,
-            None => {
-                let v = self.fresh_var();
-                Affine::var(v)
-            }
+            None => Affine::var(self.vars.fresh_free(var_id)?),
         };
-        let var_id = self.defs.len() as VarId;
         self.defs.push(affine);
         if report_in_model {
             self.model_vars.insert(var_id);

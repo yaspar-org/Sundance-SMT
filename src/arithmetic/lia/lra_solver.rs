@@ -1803,9 +1803,9 @@ mod tests {
     }
 
     /// Rounding must not return a fractional *basic* integer variable.
-    ///   Tableau: y = (1/2)*x  (y integer basic, x integer non-basic in [0, 10])
-    ///   Set x = 3/2 => y = 3/4. Rounding x to 2 gives y = 1, but rounding to 1 gives y = 1/2,
-    ///   so start at x = 6/5 (rounds to 1) => y = 1/2 is fractional => None.
+    ///   Definition: s = 2*x (s integer basic, x integer non-basic in [0, 10]). Pivoting s and x
+    ///   gives the row x = (1/2)*s, with s non-basic. Set s = 13/5 => x = 13/10. Rounding s to
+    ///   3 gives x = 3/2, which is fractional => None.
     #[test]
     fn try_rounding_heuristic_rejects_fractional_basic_int() {
         let non_basic = vec![
@@ -1813,12 +1813,69 @@ mod tests {
                 .with_bounds(Bounds::new(Some(rbig!(0).into()), Some(rbig!(10).into()))),
         ];
         let basic = vec![VarInfo::new(Var::int(1), Owner::Basic(0))];
-        let equations = vec![vec![rbig!(1 / 2)]];
+        let equations = vec![vec![rbig!(2)]];
         let ctx = ConvContext::default();
         let mut solver =
             LRASolver::from_eqs(basic, non_basic, equations, ctx, TableauKind::Dense).unwrap();
-        solver.update(0, &QDelta::from(rbig!(6 / 5)));
+        solver
+            .pivot_and_update(0, 0, &QDelta::from(rbig!(13 / 5)))
+            .unwrap();
         assert!(solver.try_rounding_heuristic().is_none());
+    }
+
+    /// An integer basic variable's row must have integer coefficients over integer variables:
+    /// `y = (1/2)*x` with `y` an integer would let branch-and-bound require `x` to be even.
+    #[test]
+    fn from_eqs_rejects_fractional_integer_row() {
+        let non_basic = vec![VarInfo::new(Var::int(0), Owner::NonBasic(0))];
+        let basic = vec![VarInfo::new(Var::int(1), Owner::Basic(0))];
+        let equations = vec![vec![rbig!(1 / 2)]];
+        let ctx = ConvContext::default();
+        assert!(
+            LRASolver::from_eqs(basic, non_basic, equations, ctx, TableauKind::Sparse).is_err()
+        );
+        // A real basic variable may have any row, and an integer one integer coefficients over a
+        // real variable only if they are zero.
+        let non_basic = vec![VarInfo::new(Var::int(0), Owner::NonBasic(0))];
+        let basic = vec![VarInfo::new(Var::real(1), Owner::Basic(0))];
+        let equations = vec![vec![rbig!(1 / 2)]];
+        assert!(
+            LRASolver::from_eqs(
+                basic,
+                non_basic,
+                equations,
+                ConvContext::default(),
+                TableauKind::Sparse
+            )
+            .is_ok()
+        );
+        let non_basic = vec![VarInfo::new(Var::real(0), Owner::NonBasic(0))];
+        let basic = vec![VarInfo::new(Var::int(1), Owner::Basic(0))];
+        let equations = vec![vec![rbig!(1)]];
+        assert!(
+            LRASolver::from_eqs(
+                basic,
+                non_basic,
+                equations,
+                ConvContext::default(),
+                TableauKind::Sparse
+            )
+            .is_err()
+        );
+    }
+
+    /// `add_relation` rejects an integer slack whose definition is not integral.
+    #[test]
+    fn add_relation_rejects_fractional_integer_slack() {
+        let mut solver = ex_sum_sparse();
+        let rel = Rel::mk_eq(vec![Mon::new(rbig!(1 / 2), Var::int(20))], rbig!(0));
+        assert!(solver.add_relation(rel, Var::int(7)).is_err());
+        let rel = Rel::mk_eq(vec![Mon::new(rbig!(3), Var::real(10))], rbig!(0));
+        assert!(solver.add_relation(rel, Var::int(7)).is_err());
+        let rel = Rel::mk_eq(vec![Mon::new(rbig!(1 / 2), Var::real(10))], rbig!(0));
+        assert!(solver.add_relation(rel, Var::real(8)).is_ok());
+        let rel = Rel::mk_eq(vec![Mon::new(rbig!(3), Var::int(20))], rbig!(0));
+        assert!(solver.add_relation(rel, Var::int(7)).is_ok());
     }
 
     /// Rounding fails because tight basic bounds make it infeasible.

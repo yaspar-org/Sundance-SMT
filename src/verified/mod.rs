@@ -109,6 +109,12 @@ pub mod basis;
 // The meaning of branch-and-bound conflicts, and the soundness of combining them.
 #[cfg(verus_only)]
 pub mod branch;
+// The valuation of the simplex's variables that satisfies its definitions.
+#[cfg(verus_only)]
+pub mod valuation;
+// The internal variables of the incremental backend, and their values in an interpretation.
+#[allow(dead_code, non_snake_case)]
+pub mod lira_vars;
 // The Nelson–Oppen trichotomy clause.
 pub mod trichotomy;
 // The yaspar-ir trust layer.
