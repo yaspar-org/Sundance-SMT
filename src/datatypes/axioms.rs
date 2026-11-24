@@ -20,7 +20,7 @@ use crate::solver_types::ConstructorType;
 /// 2. (is-f t) => t = f(f^0(t) ... f^m(t)) for each constructor f of the datatype where f^0, ..., f^m are the selectors of f (by default we add this lazily based on the assignment in term_constructors)
 /// 3. /\_i=1^k f_i(f(t1, ... tk)) = t_i for term = f(t1, ..., tk) where f is a constructor with selectors f_1, ..., f_k and subterms t1, ..., tk.
 ///    (done lazily)
-/// 4. We also need to ~isCi(t) \/ ~isCj(t) for each pair of distinct constructors Ci and Cj of the datatype (we do this lazily based on the assignment in term_constructors)
+/// 4. We also need to ~isCi(t) \/ ~isCj(t) for each pair of distinct constructors Ci and Cj of the datatype (we do this lazily based on the assignment in term_constructors, `verified::dt_lazy::tester_exclusion`)
 ///    Note that we also need to include the datatype axioms for the selectors if they are of datatype sort, so we need to recursively call find_datatype_axioms on the selector applications as well.
 pub fn find_datatype_axioms(
     term: &Term, // must be a datatype term
@@ -118,7 +118,7 @@ pub fn find_datatype_axioms(
 /// Note that the axiom `~isCi(t) \/ ~isCj(t)` is added lazily based on the assignment in term_constructors
 /// if the term is of the form C(t1, ..., tm) where C is a constructor, we add it as a Constructor with the tester term (_ is C) t
 /// otherwise, we add it as Uninitialized and we will update it later if we learn that
-fn add_to_term_constructors(solver_state: &mut SolverState, term: &Term) {
+pub(crate) fn add_to_term_constructors(solver_state: &mut SolverState, term: &Term) {
     let num = term.uid();
     // todo: missing Global case?
     if let App(f, children, _) = term.repr()
@@ -220,7 +220,38 @@ pub fn learn_exactly_one_tester_clause(
     }
 
     // Record base-case tester literals for the decision heuristic
-    let base_case_uids: Vec<u64> = if solver_state.datatype_info.has_recursive_datatype() {
+    let base_case_uids = base_case_uids(solver_state, dt_dec, &tester_apps);
+
+    let tester_or = if tester_apps.len() == 1 {
+        tester_apps.pop().unwrap()
+    } else {
+        solver_state.or(tester_apps)
+    };
+    debug_println!(12, 0, "TESTER OR CASE");
+    debug_println!(25, 10, "(assert {})", tester_or);
+    // Register the NNF, not the raw `or`: `cnf_tseitin` assigns the gate
+    // literal to the normalized term.
+    let tester_or_nnf = tester_or.nnf(solver_state);
+    solver_state.insert_predecessor(&tester_or_nnf, None, None, from_quantifier);
+    let tester_cnf = tester_or_nnf
+        .cnf_tseitin(solver_state)
+        .into_iter()
+        .map(|x| x.0);
+    vector.extend(tester_cnf);
+
+    push_base_case_lits(solver_state, base_case_uids);
+
+    vector
+}
+
+/// The uids of the testers (`tester_apps`, one per constructor of `dt_dec`, in order) of the
+/// base-case constructors, if there is a recursive datatype (for the decision heuristic).
+pub(crate) fn base_case_uids(
+    solver_state: &SolverState,
+    dt_dec: &DatatypeDec,
+    tester_apps: &[Term],
+) -> Vec<u64> {
+    if solver_state.datatype_info.has_recursive_datatype() {
         dt_dec
             .constructors
             .iter()
@@ -235,39 +266,23 @@ pub fn learn_exactly_one_tester_clause(
             .collect()
     } else {
         vec![]
-    };
+    }
+}
 
-    let tester_or = if tester_apps.len() == 1 {
-        tester_apps.pop().unwrap()
-    } else {
-        solver_state.or(tester_apps)
-    };
-    debug_println!(12, 0, "TESTER OR CASE");
-    debug_println!(25, 10, "(assert {})", tester_or);
-    // Register the NNF, not the raw `or`: `cnf_tseitin` assigns the gate
-    // literal to the normalized term (see `learn_or_not_term_tester_term`).
-    let tester_or_nnf = tester_or.nnf(solver_state);
-    solver_state.insert_predecessor(&tester_or_nnf, None, None, from_quantifier);
-    let tester_cnf = tester_or_nnf
-        .cnf_tseitin(solver_state)
-        .into_iter()
-        .map(|x| x.0);
-    vector.extend(tester_cnf);
-
-    for uid in base_case_uids {
+/// Records the literals of the base-case testers `uids` for the decision heuristic.
+pub(crate) fn push_base_case_lits(solver_state: &mut SolverState, uids: Vec<u64>) {
+    for uid in uids {
         if let Some(lit) = solver_state.cnf_cache.lookup_uid(uid) {
             solver_state.base_case_tester_lits.push(lit);
         }
     }
-
-    vector
 }
 
 /// For a term of datatype sort, learn the clause (is-f t) => t = f(f^0(t) ... f^m(t)) for each constructor f of the datatype where f^0, ..., f^m are the selectors of f
 ///
 /// Precondition:
 /// - dt_dec should be monomorphized; c.f. [yaspar_ir::ast::Monomorphization]
-fn learn_ctors_selector_clauses(
+pub(crate) fn learn_ctors_selector_clauses(
     solver_state: &mut SolverState,
     term: &Term,
     sort: &Sort,
@@ -286,6 +301,9 @@ fn learn_ctors_selector_clauses(
 }
 
 /// For a term of datatype sort, learn the clause (is-f t) => t = f(f^0(t) ... f^m(t)) for each constructor f of the datatype where f^0, ..., f^m for a specific constructor f are the selectors of f
+///
+/// Only the eager axioms (without `--lazy-dt`, which is always on) use this unverified version;
+/// the lazy one is `verified::dt_lazy::ctor_selector_axiom`.
 ///
 /// Precondition:
 /// - ctor should be monomorphized; c.f. [yaspar_ir::ast::Monomorphization]
@@ -323,18 +341,7 @@ pub fn learn_ctor_selector_clauses(
         selector_apps.push(sel_app);
     }
 
-    // Store recursive children for the occurs check
-    if solver_state.datatype_info.has_recursive_datatype()
-        && let Some(rec_positions) = solver_state.datatype_info.recursive_args.get(ctor_name)
-        && !rec_positions.is_empty()
-        && let Some(ConstructorType::Constructor { children, .. }) =
-            solver_state.term_constructors.get_mut(&term.uid())
-    {
-        *children = rec_positions
-            .iter()
-            .map(|&pos| selector_apps[pos].uid())
-            .collect();
-    }
+    note_rec_children(solver_state, term, ctor_name, &selector_apps);
 
     // A constructor of a parametric datatype must carry its ground sort on the identifier,
     // else it prints bare and fails to re-typecheck: a nullary constructor (e.g. `None`) has
@@ -371,6 +378,28 @@ pub fn learn_ctor_selector_clauses(
     let clauses = imp_cnf.0.iter().map(|c| c.0.clone());
     vector.extend(clauses);
     vector
+}
+
+/// Records the recursive children of `term`, the selector applications `selector_apps` (one per
+/// field of `ctor_name`) at the recursive positions, in its `term_constructors` entry, for the
+/// occurs check.
+pub(crate) fn note_rec_children(
+    solver_state: &mut SolverState,
+    term: &Term,
+    ctor_name: &Str,
+    selector_apps: &[Term],
+) {
+    if solver_state.datatype_info.has_recursive_datatype()
+        && let Some(rec_positions) = solver_state.datatype_info.recursive_args.get(ctor_name)
+        && !rec_positions.is_empty()
+        && let Some(ConstructorType::Constructor { children, .. }) =
+            solver_state.term_constructors.get_mut(&term.uid())
+    {
+        *children = rec_positions
+            .iter()
+            .map(|&pos| selector_apps[pos].uid())
+            .collect();
+    }
 }
 
 /// For a term of the form f(t1, ..., tk) where f is a constructor, assert is-f(term) as a unit clause.
@@ -442,33 +471,4 @@ fn learn_selector_ctor_clause(
         vector.extend(clauses)
     }
     vector
-}
-
-/// Learn the clause ~isCi(t) \/ ~isCj(t) for each pair of distinct constructors Ci and Cj of the datatype based on the assignment in term_constructors
-/// This is called lazily during the congruence_closure algorithm
-pub fn learn_or_not_term_tester_term(
-    solver_state: &mut SolverState,
-    term: Term,
-    tester_term: Term,
-    from_quantifier: bool,
-) -> Vec<Vec<i32>> {
-    let not_tester_term = solver_state.not(tester_term.clone());
-    let not_term = solver_state.not(term);
-    let or_not_tester_not_term = solver_state.or(vec![not_tester_term, not_term]);
-    // Register the NNF of the axiom, not the raw term: `cnf_tseitin` normalizes
-    // internally and assigns the gate literal to the normalized term, so the
-    // registered term must be that one or the literal has no term. Every other
-    // axiom path does nnf -> insert_predecessor -> cnf_tseitin; this one only
-    // worked while the raw `or` happened to hash-cons onto its own NNF, which
-    // term-layer AC canonicalization (child sorting) no longer guarantees.
-    let or_nnf = or_not_tester_not_term.nnf(solver_state);
-    solver_state.insert_predecessor(&or_nnf, None, None, from_quantifier);
-    let tester_cnf = or_nnf
-        .cnf_tseitin(solver_state)
-        .into_iter()
-        .map(|x| x.0)
-        .collect();
-    debug_println!(25, 10, "(assert {})", or_not_tester_not_term,);
-    debug_println!(12, 2, "This gives us {:?}", tester_cnf);
-    tester_cnf
 }

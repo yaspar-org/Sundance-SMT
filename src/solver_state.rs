@@ -13,20 +13,19 @@ use std::collections::{HashMap, HashSet};
 use yaspar_ir::ast::ATerm::*;
 use yaspar_ir::ast::alg::CheckIdentifier;
 use yaspar_ir::ast::{
-    Arena, Attribute, Context, FetchSort, HasArena, IdentifierKind, Local, Monomorphization, Repr,
-    Term,
+    Arena, Attribute, Context, FetchSort, HasArena, IdentifierKind, Local, Repr, Term,
 };
 
 use crate::cnf::{CNFCache, CNFConversion, CNFEnv};
-use crate::datatypes::axioms::{learn_ctor_selector_clauses, learn_or_not_term_tester_term};
 use crate::datatypes::process::DatatypeInfo;
 use crate::debug_println;
 use crate::egraphs::basic::egraph::Egraph;
 use crate::egraphs::traits::{Conflict, EgraphTrait};
-use crate::proof::Theory;
 use crate::solver_types::{
     Assertion, ConstructorType, ConstructorType::*, Polarity, Quantifier, TermOption,
 };
+use crate::verified::dt_lazy::{ctor_selector_axiom, tester_exclusion};
+use crate::verified::glue::Glue;
 
 use crate::utils::DeterministicHashMap;
 use crate::verified::clause_buf::ClauseBuf;
@@ -639,17 +638,22 @@ where
 pub enum AssignmentLemmas {
     /// An e-graph conflict, as a proved clause (`euf::conflict_clause`).
     Conflict(ClauseBuf),
-    /// Datatype lemmas (not proved).
-    Lemmas(Vec<(Vec<i32>, Theory)>),
+    /// Datatype lemmas, as proved clauses (`dt_lazy::tester_exclusion`,
+    /// `dt_lazy::ctor_selector_axiom`).
+    Lemmas(ClauseBuf),
 }
 
 /// Process a SAT literal assignment through the egraph.
 /// This is the solver-level entry point that classifies the literal and
 /// dispatches to the appropriate egraph operation (union, disequality, etc.).
+///
+/// `glue` is the propagator's glue, which tracks `solver_state`'s cache (S3); the datatype
+/// lemmas need it for the well-formedness of the signature.
 pub fn process_assignment(
     lit: i32,
     solver_state: &mut SolverState,
     level: usize,
+    glue: &Glue,
 ) -> Option<AssignmentLemmas> {
     use crate::egraphs::EgraphTrait;
     let lazy_dt = solver_state.lazy_dt;
@@ -707,7 +711,6 @@ pub fn process_assignment(
             inner_term,
             term,
         } => {
-            let dt_sort = inner_term.get_sort(solver_state);
             let _term_lit = solver_state.get_lit_from_term(&term);
             debug_println!(19, 0, "trying to get for the term {}", inner_term);
             match solver_state
@@ -734,18 +737,14 @@ pub fn process_assignment(
                         None
                     } else {
                         debug_println!(11, 2, "name != ctor_name");
-                        let tester_cnf = learn_or_not_term_tester_term(
-                            solver_state,
-                            tester_term.clone(),
-                            term.clone(),
-                            true,
-                        );
-                        Some(AssignmentLemmas::Lemmas(
-                            tester_cnf
-                                .into_iter()
-                                .map(|c| (c, Theory::Datatypes))
-                                .collect(),
-                        ))
+                        // Verified (`dt_lazy::tester_exclusion`): the CNF of
+                        // `(or (not tester_term) (not term))`, proved valid. `term` is the
+                        // term of an assigned literal, a closed term of the fragment (S13).
+                        let prior = tester_term.clone();
+                        let lemmas = tester_exclusion(glue, solver_state, &prior, &term);
+                        debug_println!(25, 10, "(assert (or (not {}) (not {})))", prior, term);
+                        debug_println!(12, 2, "This gives us {:?}", lemmas.clauses());
+                        Some(AssignmentLemmas::Lemmas(lemmas))
                     }
                 }
                 _ => {
@@ -761,38 +760,19 @@ pub fn process_assignment(
                     );
 
                     if lazy_dt {
-                        let dt_name = solver_state
-                            .datatype_info
-                            .constructors
-                            .get(&ctor_name)
-                            .unwrap();
-                        let dt_dec = solver_state.datatype_info.datatypes.get(dt_name).unwrap();
-                        let dt_dec = dt_dec
-                            .monomorphize(&dt_sort, solver_state.context.arena())
-                            .expect("type invariant violation: datatype fails to monomorphize");
-
-                        let ctor = dt_dec
-                            .constructors
-                            .iter()
-                            .find(|ctor| ctor.ctor == ctor_name)
-                            .expect("type checking invariance violation: datatypes")
-                            .clone();
-
-                        let ctor_selector_clauses: Vec<Vec<i32>> = learn_ctor_selector_clauses(
+                        // Verified (`dt_lazy::ctor_selector_axiom`): the side constraints of
+                        // `(= x (C (sel_1 x) ...))` and the CNF of
+                        // `(=> ((_ is C) x) (= x (C (sel_1 x) ...)))`, all proved valid. `term`
+                        // is the term of an assigned literal, a closed term of the fragment
+                        // (S13); `lazy_dt` holds here, and `--ddsmt` is outside the verified
+                        // configuration.
+                        Some(AssignmentLemmas::Lemmas(ctor_selector_axiom(
+                            glue,
                             solver_state,
-                            &inner_term,
-                            &ctor,
-                            &dt_sort,
-                            true,
+                            &term,
                             ddsmt,
                             lazy_dt,
-                        );
-                        Some(AssignmentLemmas::Lemmas(
-                            ctor_selector_clauses
-                                .into_iter()
-                                .map(|c| (c, Theory::Datatypes))
-                                .collect(),
-                        ))
+                        )))
                     } else {
                         None
                     }

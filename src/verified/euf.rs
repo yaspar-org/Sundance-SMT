@@ -38,7 +38,6 @@ use crate::utils::DeterministicHashSet;
 use crate::verified::clause_buf::ClauseBuf;
 #[cfg(verus_only)]
 use crate::verified::clause_queue::clause_of;
-#[cfg(verus_only)]
 use crate::verified::cnf_cache::CNFCache;
 use crate::verified::conflict::{EufConflict, Tail};
 #[cfg(verus_only)]
@@ -798,7 +797,7 @@ fn dedup_lits(c: Vec<i32>) -> (r: Vec<i32>)
 
 /// A valid clause stays valid when its literals are rearranged or repeated: validity depends
 /// only on which literals occur.
-proof fn lemma_valid_same_lits(sig: Sig, lits: LitMap, c: Seq<i32>, d: Seq<i32>)
+pub(crate) proof fn lemma_valid_same_lits(sig: Sig, lits: LitMap, c: Seq<i32>, d: Seq<i32>)
     requires
         valid_clause(sig, lits, clause_of(c)),
         forall|i: int| #![trigger d[i]] 0 <= i < d.len() ==> c.contains(d[i]),
@@ -821,6 +820,41 @@ proof fn lemma_valid_same_lits(sig: Sig, lits: LitMap, c: Seq<i32>, d: Seq<i32>)
         let j = choose|j: int| 0 <= j < d.len() && d[j] == c[i];
         assert(dc[j] == cc[i]);
     }
+}
+
+/// Clause `j` of the buffer `b` of proved clauses without hypotheses, without repeated
+/// literals (the shrinking of `notify_assignment`), as a buffer of one proved clause.
+pub(crate) fn dedup_proved(cache: &CNFCache, b: &ClauseBuf, j: usize) -> (r: ClauseBuf)
+    requires
+        cache.inv(),
+        b.wf(),
+        b.hyps() == Seq::<STerm>::empty(),
+        b.sig() == cache.sig(),
+        lits_extend(b.lits(), cache.lits()),
+        j < b.view().len(),
+        b.proved()[j as int],
+    ensures
+        r.wf(),
+        r.tracks(cache),
+        r.hyps() == Seq::<STerm>::empty(),
+        r.view().len() == 1,
+        r.proved()[0],
+{
+    let c = crate::verified::clause_buf::clone_clause(b.get(j));
+    let ghost cl = clause_of(c@);
+    proof {
+        b.lemma_proved(j as int);
+        sundance_spec::tseitin::lemma_entailed_extend(cache.sig(), Seq::empty(), b.lits(), cache.lits(), cl);
+        reveal(models);
+        assert(valid_clause(cache.sig(), cache.lits(), cl));
+    }
+    let d = dedup_lits(c);
+    proof {
+        lemma_valid_same_lits(cache.sig(), cache.lits(), c@, d@);
+    }
+    let mut buf = ClauseBuf::new(cache);
+    buf.push_valid(cache, d);
+    buf
 }
 
 /// The clause of an e-graph conflict, proved valid: the negated equations of the explanation

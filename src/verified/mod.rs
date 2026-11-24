@@ -23,6 +23,7 @@
     clippy::match_like_matches_macro,
     clippy::new_without_default,
     clippy::ptr_arg,
+    clippy::question_mark,
     clippy::single_match,
     clippy::vec_init_then_push
 )]
@@ -46,6 +47,17 @@ pub mod tseitin;
 // The verified input side constraints, and the `SolverState` trust layer they use.
 #[allow(non_snake_case)]
 pub mod side;
+// The verified eager datatype axioms (tester splits, testers and selectors of constructor
+// applications), part of the side constraints.
+#[allow(non_snake_case)]
+pub mod dt_axioms;
+// The verified lazy datatype lemmas of the search (tester exclusion, the constructor-selector
+// axiom, the deferred tester splits).
+#[allow(non_snake_case)]
+pub mod dt_lazy;
+// The verified occurs-check conflict: a cycle in the constructor graph has no model.
+#[allow(dead_code, non_snake_case)]
+pub mod dt_occurs;
 #[allow(dead_code)]
 pub mod solver_state_spec;
 // Verified quantifier instantiation: substitution, and the instance clauses.

@@ -19,6 +19,7 @@ use crate::solver_state::{AssignmentLemmas, SolverState, process_assignment};
 use crate::stats::SolverStats;
 use crate::utils::{DeterministicHashMap, DeterministicHashSet};
 use crate::verified::clause_buf::ClauseBuf;
+use crate::verified::euf::dedup_proved;
 use crate::verified::glue::Glue;
 use cadical_sys::{CaDiCal, ExternalPropagator};
 use dashu::integer::IBig;
@@ -314,15 +315,21 @@ impl<'a> CustomExternalPropagator<'a> {
         self.glue.push_theory(&self.solver_state.cnf_cache, clause);
     }
 
-    /// Queue the proved clause of an e-graph conflict, with its proof step (no admit:
-    /// `Glue::push_proved`).
+    /// Queue the proved clause of a one-clause buffer (an e-graph conflict, a trichotomy, a
+    /// datatype lemma), with its proof step (no admit: `Glue::push_proved`).
     fn queue_proved_clause(&mut self, clause: &ClauseBuf, theory: Theory) {
+        self.queue_proved_clause_at(clause, 0, theory);
+    }
+
+    /// Queue proved clause `j` of `clauses`, with its proof step (no admit:
+    /// `Glue::push_proved`).
+    fn queue_proved_clause_at(&mut self, clauses: &ClauseBuf, j: usize, theory: Theory) {
         let mut proof_tracer = self.proof_tracer.borrow_mut();
-        proof_tracer.add_theory_clause(clause.get(0), theory);
-        proof_tracer.register_clause_for_cadical_callback(clause.get(0));
+        proof_tracer.add_theory_clause(clauses.get(j), theory);
+        proof_tracer.register_clause_for_cadical_callback(clauses.get(j));
         drop(proof_tracer);
         self.glue
-            .push_proved(&self.solver_state.cnf_cache, clause, 0);
+            .push_proved(&self.solver_state.cnf_cache, clauses, j);
     }
 
     pub fn sync_external_stats(&mut self) {
@@ -348,6 +355,7 @@ impl<'a> CustomExternalPropagator<'a> {
                             .borrow_mut()
                             .register_clause_for_cadical_callback(clauses.get(j));
                         let cache = &self.solver_state.cnf_cache;
+                        // Every clause of an instance buffer is proved (S12).
                         self.glue.push_buffered(cache, clauses, j);
                     }
                 }
@@ -496,7 +504,7 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
             self.add_lit_to_proof_tracer(*lit);
 
             let negated_model_or_datatype_constraints_opt =
-                process_assignment(*lit, self.solver_state, self.decision_level);
+                process_assignment(*lit, self.solver_state, self.decision_level, &self.glue);
 
             // Drain merges triggered by this assignment, then push the lit
             // itself if it's arithmetic.
@@ -528,10 +536,13 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
                 self.sync_new_vars();
                 self.queue_proved_clause(conflict, Theory::QfUf);
             }
-            if let Some(AssignmentLemmas::Lemmas(negated_model_or_datatype_constraints)) =
+            if let Some(AssignmentLemmas::Lemmas(lemmas)) =
                 negated_model_or_datatype_constraints_opt
             {
-                for (constraint, theory) in negated_model_or_datatype_constraints {
+                // Datatype lemmas: proved valid (`dt_lazy`), each queued without repeated
+                // literals (`euf::dedup_proved`).
+                for j in 0..lemmas.len() {
+                    let constraint = lemmas.get(j);
                     // todo: deleting this ordering thing -> just for debugging
                     let mut constraint_ordered = constraint.clone();
                     constraint_ordered.sort();
@@ -546,24 +557,9 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
                             debug_println!(12, 4, "{}", self.solver_state.get_term_from_lit(lit));
                         }
                     }
-                    let mut shrunk_constraint = vec![];
-                    let mut already_considered = DeterministicHashSet::default();
-                    for lit in constraint {
-                        if already_considered.contains(&lit) {
-                            // TODO: we are checking for repeats here, but we should fix this at the conflict clause level so that we never get repeats
-                            // the repeats are coming from (= x y) and true being merged and x and y being merged
-                            debug_println!(
-                                2,
-                                0,
-                                "Skipping literal {lit} from negated model because it is repeated"
-                            );
-                        } else {
-                            shrunk_constraint.push(lit);
-                            already_considered.insert(lit);
-                        }
-                    }
+                    let shrunk = dedup_proved(&self.solver_state.cnf_cache, &lemmas, j);
                     // todo: deleting this ordering thing -> just for debugging
-                    let mut shrunk_constraint_ordered = shrunk_constraint.clone();
+                    let mut shrunk_constraint_ordered = shrunk.get(0).clone();
                     shrunk_constraint_ordered.sort();
                     debug_println!(
                         16,
@@ -572,14 +568,10 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
                         shrunk_constraint_ordered
                     );
                     debug_println!(11, 1, "This corresponds to ");
-                    for lit in shrunk_constraint.iter() {
+                    for lit in shrunk.get(0).iter() {
                         debug_println!(11, 1, "  {}", self.solver_state.get_term_from_lit(*lit));
                     }
                     self.sync_new_vars();
-
-                    // Store the theory lemma with its proof steps
-                    // TODO: I am not doing proof step stuff right now, but I need to add it back in
-                    // let proof_steps = self.solver_state.egraph.get_proof_steps_for_lemma(&shrunk_constraint);
 
                     debug_println!(
                         14 - 3,
@@ -588,8 +580,7 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
                         self.glue
                     );
 
-                    // let theory_reason = format!("congruence_closure_level_{}", self.decision_level);
-                    self.queue_theory_clause(shrunk_constraint, theory);
+                    self.queue_proved_clause(&shrunk, Theory::Datatypes);
                     debug_println!(
                         14 - 3,
                         0,
@@ -928,22 +919,27 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
             return false;
         }
 
-        // Occurs check for recursive datatypes (well-foundedness)
+        // Occurs check for recursive datatypes (well-foundedness). The conflict is proved
+        // valid (`dt_occurs::occurs_clause`), so it is queued without an admit.
         if self.solver_state.datatype_info.has_recursive_datatype() {
             if let Some(conflict_clause) =
-                crate::datatypes::occurs_check::datatype_occurs_check(self.solver_state)
+                crate::datatypes::occurs_check::datatype_occurs_check(self.solver_state, &self.glue)
             {
-                self.queue_theory_clause(conflict_clause, Theory::Datatypes);
+                self.sync_new_vars();
+                self.queue_proved_clause(&conflict_clause, Theory::Datatypes);
                 self.stats.conflicts += 1;
                 return false;
             }
 
-            // Lazy case split: add tester clauses for uninitialized datatype terms
-            let new_clauses =
-                crate::datatypes::occurs_check::generate_deferred_tester_clauses(self.solver_state);
-            if !new_clauses.is_empty() {
-                for clause in new_clauses {
-                    self.queue_theory_clause(clause, Theory::Datatypes);
+            // Lazy case split: add tester clauses for uninitialized datatype terms (proved
+            // valid, `dt_lazy::deferred_split`)
+            let new_clauses = crate::datatypes::occurs_check::generate_deferred_tester_clauses(
+                self.solver_state,
+                &self.glue,
+            );
+            if new_clauses.len() > 0 {
+                for j in 0..new_clauses.len() {
+                    self.queue_proved_clause_at(&new_clauses, j, Theory::Datatypes);
                 }
                 self.sync_new_vars();
                 self.stats.conflicts += 1;

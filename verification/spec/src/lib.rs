@@ -12,6 +12,7 @@ pub mod denote;
 pub mod farkas;
 pub mod instance;
 pub mod lin;
+pub mod occurs;
 pub mod qdelta;
 pub mod rat;
 pub mod rel;

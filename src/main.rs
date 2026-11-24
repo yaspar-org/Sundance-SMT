@@ -177,6 +177,7 @@ fn main() -> Result<(), String> {
     // The side constraints (`ite`/`abs` axioms, Tseitin definitions of Boolean subterms,
     // datatype axioms) of each assertion's NNF, computed by the verified traversal into the
     // glue. This is a separate loop so that the side constraints come after all input clauses.
+    // `args.lazy_dt` is always true (S11).
     for i in 0..glue.num_inputs() {
         glue.side_constraints(&mut solver_state, i, args.ddsmt, args.lazy_dt);
     }

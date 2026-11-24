@@ -8,6 +8,7 @@ use crate::debug_println;
 use crate::egraphs::traits::{Conflict, EgraphResult, EgraphTrait, Lit};
 use crate::utils::{DeterministicHashMap, DeterministicHashSet, FastDeterministicHashMap};
 use crate::verified::conflict::{Check, clash_conflict, diseq_conflict, stored_conflict};
+use crate::verified::dt_occurs::{Link, link_of};
 use crate::verified::explain::{Explanation, explain};
 use crate::verified::proof_forest::{ProofForest, UnionReason};
 use std::default::Default;
@@ -660,6 +661,22 @@ impl Egraph {
                     );
                 }
                 // Keep-old case: zero inserts, no debug output (matches original).
+            }
+        }
+    }
+
+    /// The explanation of `u = v` for the occurs check, as a verified link
+    /// (`dt_occurs::link_of`: its pairs imply `u = v` over the term slots). Panics if `u` and
+    /// `v` are not in one class, or if the explanation fails (as `leastcommonancestor` does).
+    pub(crate) fn explain_link(&self, u: u32, v: u32) -> Link {
+        match link_of(&self.forest, u, v) {
+            Some(link) => link,
+            None => {
+                // Panics with the reason, unless the two are unrelated.
+                self.leastcommonancestor(u, v);
+                panic!(
+                    "occurs check: a cycle edge's child and the next parent are not in one class"
+                )
             }
         }
     }

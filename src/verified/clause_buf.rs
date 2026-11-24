@@ -7,7 +7,8 @@
 //! before CaDiCaL exists. A [`ClauseBuf`] collects them, together with a ghost flag per clause:
 //! a *proved* clause is entailed by the hypotheses `hyps()` under the ghost snapshot
 //! `(sig(), lits())` of the CNF cache. With no hypotheses, entailed means valid. Unproved
-//! clauses (datatype axioms, until they are proved) carry no claim; the glue admits them (A2).
+//! clauses carry no claim; only the `--ddsmt` paths, outside the verified configuration, add
+//! them, and the glue accepts only proved ones.
 //!
 //! The snapshot only needs to be *older* than the cache: `tracks(cache)` says the cache has only
 //! grown since, and proved clauses stay proved when the literal map grows. The ghost state costs
@@ -215,7 +216,7 @@ impl ClauseBuf {
         self.push_entailed(cache, c);
     }
 
-    /// Append a clause without a proof (the glue admits it, A2).
+    /// Append a clause without a proof (the glue does not accept it).
     pub fn push_unproved(&mut self, c: Vec<i32>)
         requires
             old(self).wf(),

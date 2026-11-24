@@ -9,7 +9,7 @@
 //!   them to CaDiCaL with [`Glue::add_buffered`], which calls `cadical_spec::add_clause`;
 //! * external clauses (the propagator, during `solve()`): [`Glue::push_valid`],
 //!   [`Glue::push_proved`] (e-graph conflicts, including the Nelson–Oppen probe
-//!   conflicts, `euf::conflict_clause`) and
+//!   conflicts, `euf::conflict_clause`; the trichotomies; the lazy datatype lemmas, `dt_lazy`) and
 //!   [`Glue::push_buffered`] (quantifier instances, `instance.rs`), and the admitted choke
 //!   points [`Glue::push_theory`] and [`Glue::push_buffered`], and the Skolemization batch
 //!   [`Glue::push_skolem_batch`]. CaDiCaL pulls them with [`Glue::next_lit`].
@@ -83,8 +83,7 @@ pub struct Glue {
     assertions: Vec<Term>,
     /// The CNF of the assertions (Tseitin definitions and top-level units), in order. All proved.
     input: ClauseBuf,
-    /// The input side constraints (`side_constraints`), in order. The datatype axioms
-    /// among them are not proved yet (A2).
+    /// The input side constraints (`side_constraints`), in order. All proved.
     side: ClauseBuf,
     /// The input signature (`ctx_sig(ctx)`). Never changes.
     sig0: Ghost<Sig>,
@@ -145,6 +144,7 @@ impl Glue {
         &&& self.buf_ok(&self.input)
         &&& self.input.proved_from(0)
         &&& self.buf_ok(&self.side)
+        &&& self.side.proved_from(0)
     }
 
     /// `b` collects clauses entailed by the input, under an older snapshot of the cache. The
@@ -296,6 +296,7 @@ impl Glue {
             old(self).side.hyps() == old(self).inputs(),
             old(self).side.sig() == old(self).sig0(),
             old(self).side.tracks(cache),
+            old(self).side.proved_from(0),
         ensures
             final(self).inv(),
             final(self).same_top(*old(self)),
@@ -428,10 +429,11 @@ impl Glue {
 
     /// The side constraints of assertion `i` (`check_for_function_bool`): the NNF of the
     /// assertion (a cache hit: `main` computed it before), then the verified traversal
-    /// `side::side_constraints` into the side buffer. The `ite`/`abs` axioms and the Tseitin
-    /// definitions of Boolean subterms are proved; the datatype axioms are not (A2).
+    /// `side::side_constraints` into the side buffer. The `ite`/`abs` axioms, the Tseitin
+    /// definitions of Boolean subterms and the datatype axioms are all proved.
     ///
-    /// `ss` must be the solver state whose cache this `Glue` tracks (S3). `--ddsmt` is outside the
+    /// `lazy_dt` is always true (S11). `ss` must be the solver state whose cache this `Glue`
+    /// tracks (S3). `--ddsmt` is outside the
     /// verified configuration.
     pub fn side_constraints(&mut self, ss: &mut SolverState, i: usize, ddsmt: bool, lazy_dt: bool)
         requires
@@ -441,6 +443,7 @@ impl Glue {
             crate::verified::side::ss_ok(*old(ss)),
             i < old(self).num_inputs_spec(),
             !ddsmt,
+            lazy_dt,
         ensures
             final(self).inv(),
             final(self).same_top(*old(self)),
@@ -452,6 +455,7 @@ impl Glue {
         let ghost sig0 = self.sig0@;
         let ghost s0 = *ss;
         proof {
+            self.lemma_wf_sig();
             lemma_view_dt(sig0, self.sig@, self.assertions@[i as int]);
             assert(self.inputs@[i as int] == view(sig0, self.assertions@[i as int]));
             assert(in_fragment(self.assertions@[i as int]));
@@ -488,8 +492,7 @@ impl Glue {
     /// `s` must be the solver this `Glue` was built for, so that `added(s) == base()`: every
     /// `cadical_spec::add_clause` call goes through here.
     ///
-    /// Input clauses are all proved. Side constraints are proved except the
-    /// datatype axioms.
+    /// Input clauses and side constraints are all proved.
     pub fn add_buffered(&mut self, s: &mut CaDiCal, cache: &CNFCache, side: bool, j: usize)
         requires
             old(self).inv(),
@@ -511,14 +514,11 @@ impl Glue {
         let ghost base = self.base@;
         let ghost queued = self.queue.queued();
         proof {
-            if b.proved()[j as int] {
-                b.lemma_proved(j as int);
-                lemma_entailed_extend(self.sig@, self.inputs@, b.lits(), self.lits@, cl);
-            } else {
-                // ADMIT (A2): the unproved side constraints (datatype axioms) are valid.
-                assume(valid_clause(self.sig@, self.lits@, cl));
-                lemma_valid_entailed(self.sig@, self.inputs@, self.lits@, cl);
-            }
+            // Every buffered clause is proved: the input ones by `encode_input`, the side
+            // constraints by `side::side_constraints` (`side_post`).
+            assert(b.proved()[j as int]);
+            b.lemma_proved(j as int);
+            lemma_entailed_extend(self.sig@, self.inputs@, b.lits(), self.lits@, cl);
             lemma_clause_lits_ok(cache, b.view()[j as int]@);
             lemma_add_entailed(self.sig0@, self.inputs@, self.sig@, self.lits@, db, cl);
         }
@@ -593,7 +593,8 @@ impl Glue {
     }
 
     /// The theory-lemma choke point (`CustomExternalPropagator::queue_theory_clause`):
-    /// arithmetic conflicts, Nelson–Oppen trichotomies, and datatype conflicts and lemmas.
+    /// the arithmetic conflicts. (The e-graph conflicts, the Nelson–Oppen trichotomies, the
+    /// datatype lemmas and the occurs-check conflicts are proved: [`Glue::push_proved`].)
     pub fn push_theory(&mut self, cache: &CNFCache, c: Vec<i32>)
         requires
             old(self).inv(),
@@ -612,9 +613,9 @@ impl Glue {
     }
 
     /// Queue clause `j` of a buffer of external clauses without hypotheses (a quantifier
-    /// instance, `instance.rs`). Its proved clauses are valid; the others (datatype axioms
-    /// among the instance's side constraints) are admitted (A2). The buffer was written with an
-    /// older snapshot of `cache` (S3).
+    /// instance, `instance.rs`). The clause is proved, hence valid: the buffer holds the
+    /// instance's clauses (`instance_clauses`) and its side constraints (`instance_side`), all
+    /// proved (S12). The buffer was written with an older snapshot of `cache` (S3).
     pub fn push_buffered(&mut self, cache: &CNFCache, b: &ClauseBuf, j: usize)
         requires
             old(self).inv(),
@@ -624,6 +625,7 @@ impl Glue {
             b.sig() == old(self).sig(),
             lits_extend(b.lits(), cache.lits()),
             j < b.view().len(),
+            b.proved()[j as int],
         ensures
             final(self).inv(),
             final(self).same_top(*old(self)),
@@ -634,14 +636,9 @@ impl Glue {
         let c = b.get(j).clone();
         let ghost cl = clause_of(c@);
         proof {
-            if b.proved()[j as int] {
-                b.lemma_proved(j as int);
-                lemma_entailed_extend(self.sig@, Seq::empty(), b.lits(), cache.lits(), cl);
-                lemma_entailed_empty_valid(self.sig@, cache.lits(), cl);
-            } else {
-                // ADMIT (A2): the unproved side constraints (datatype axioms) are valid.
-                assume(valid_clause(self.sig@, cache.lits(), cl));
-            }
+            b.lemma_proved(j as int);
+            lemma_entailed_extend(self.sig@, Seq::empty(), b.lits(), cache.lits(), cl);
+            lemma_entailed_empty_valid(self.sig@, cache.lits(), cl);
             lemma_add_valid(self.sig0@, self.inputs@, self.sig@, self.lits@, self.db(), cl);
         }
         self.push_sound(cache, c);
@@ -775,12 +772,9 @@ impl Glue {
             ) by {
                 if k == 0 {
                     batch.lemma_top(lits2);
-                } else if batch.rest_proved(k - 1) {
-                    batch.lemma_rest(lits2, k - 1);
                 } else {
-                    // ADMIT (A2): the unproved side constraints (datatype axioms) are valid.
-                    assume(valid_clause(sig2, lits2, cs[k]));
-                    lemma_valid_skolem_cond(sig2, batch.vq(), batch.ks(), lits2, cs[k]);
+                    batch.lemma_rest_proved(k - 1);
+                    batch.lemma_rest(lits2, k - 1);
                 }
             }
             lemma_skolem_batch_ok(sig2, batch.vq(), batch.ks(), lits2, cs);

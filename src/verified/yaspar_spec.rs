@@ -109,6 +109,18 @@ pub struct ExRawSort<Str, So>(alg::Sort<Str, So>);
 #[verifier::reject_recursive_types(T)]
 pub struct ExPatternArm<Str, T>(alg::PatternArm<Str, T>);
 
+/// A constructor declaration (name and selector bindings): transparent.
+#[verifier::external_type_specification]
+#[verifier::reject_recursive_types(Str)]
+#[verifier::reject_recursive_types(So)]
+pub struct ExConstructorDec<Str, So>(alg::ConstructorDec<Str, So>);
+
+/// A datatype declaration (sort parameters and constructors): transparent.
+#[verifier::external_type_specification]
+#[verifier::reject_recursive_types(Str)]
+#[verifier::reject_recursive_types(So)]
+pub struct ExDatatypeDec<Str, So>(alg::DatatypeDec<Str, So>);
+
 #[verifier::external_type_specification]
 #[verifier::external_body]
 #[verifier::reject_recursive_types(Str)]
@@ -390,6 +402,31 @@ pub fn str_clone(s: &Str) -> (r: Str)
         r == *s,
 {
     s.clone()
+}
+
+/// TRUSTED (T-Y4): equal string handles are the same string (`HConsed` equality compares the
+/// uids, and one arena gives equal strings one handle).
+#[verifier::external_body]
+#[inline(always)]
+pub fn str_eq(a: &Str, b: &Str) -> (r: bool)
+    ensures
+        r ==> *a == *b,
+{
+    a == b
+}
+
+/// TRUSTED (T-Y3, T-Y9): the symbol `is` (the head of a tester `(_ is C)`). Interning it may add
+/// the string, so the interned strings only grow.
+#[verifier::external_body]
+#[inline(always)]
+pub fn mk_is_symbol(ctx: &mut Context) -> (r: Str)
+    ensures
+        str_chars(r) == seq!['i', 's'],
+        ctx_sig(*final(ctx)) == ctx_sig(*old(ctx)),
+        interned(*old(ctx)).subset_of(interned(*final(ctx))),
+{
+    use yaspar_ir::ast::StrAllocator;
+    ctx.allocate_symbol("is")
 }
 
 /// The view of a substitution: `LocalId` -> term.

@@ -9,12 +9,11 @@
 //! * for `t = (abs x)`: the CNF of `(and (=> (>= x 0) (= t x)) (=> (not (>= x 0)) (= t (- x))))`;
 //! * for a Boolean `t` without a literal: the Tseitin definitions of `t` (no top-level unit), and
 //!   `t`'s literal is registered;
-//! * for `t` of a datatype sort: its datatype axioms (`find_datatype_axioms`, not proved
-//!   yet).
+//! * for `t` of a datatype sort: its datatype axioms (`dt_axioms::datatype_axioms`).
 //!
-//! The first two are valid formulas, so all their clauses are proved (`cnf_valid`); the third are
-//! Tseitin definitions, proved by `tseitin`. The datatype axioms go into the buffer unproved, and the
-//! glue admits them (A2).
+//! The first two and the datatype axioms are valid formulas, so all their clauses are proved
+//! (`cnf_valid`); the third are Tseitin definitions, proved by `tseitin`. Every clause the
+//! traversal appends is proved (`side_post`).
 //!
 //! The traversal, the order of the clauses and the allocation order are unchanged. The
 //! `--ddsmt` branch (quantifiers) is unverified; `--ddsmt` is outside the verified configuration.
@@ -359,15 +358,17 @@ pub open spec fn ss_ok(ss: SolverState) -> bool {
     &&& sundance_spec::syntax::sig_extends(ctx_sig(ss_ctx(ss)), ss_cache(ss).vsig())
 }
 
+/// The solver state only grew, and `new_out` is `old_out` plus proved clauses.
 pub open spec fn side_post(old_ss: SolverState, new_ss: SolverState, old_out: ClauseBuf, new_out: ClauseBuf) -> bool {
     &&& ss_grows(old_ss, new_ss)
     &&& ss_ok(new_ss)
     &&& new_out.wf()
     &&& new_out.tracks(&ss_cache(new_ss))
     &&& new_out.extends(&old_out)
+    &&& new_out.proved_from(old_out.view().len() as int)
 }
 
-proof fn lemma_side_post_refl(ss: SolverState, out: ClauseBuf)
+pub(crate) proof fn lemma_side_post_refl(ss: SolverState, out: ClauseBuf)
     requires
         ss_ok(ss),
         out.wf(),
@@ -378,7 +379,7 @@ proof fn lemma_side_post_refl(ss: SolverState, out: ClauseBuf)
     ss_cache(ss).lemma_grows_refl();
 }
 
-proof fn lemma_side_post_trans(
+pub(crate) proof fn lemma_side_post_trans(
     s1: SolverState,
     s2: SolverState,
     s3: SolverState,
@@ -394,10 +395,15 @@ proof fn lemma_side_post_trans(
 {
     ss_cache(s1).lemma_grows_trans(&ss_cache(s2), &ss_cache(s3));
     assert(interned(ss_ctx(s1)).subset_of(interned(ss_ctx(s3))));
+    assert forall|j: int| #![trigger o3.proved()[j]] o1.view().len() <= j < o3.proved().len() implies o3.proved()[j] by {
+        if j < o2.view().len() {
+            assert(o2.proved()[j]);
+        }
+    }
 }
 
 /// A buffer that tracks the cache keeps tracking it when the cache grows.
-proof fn lemma_tracks_grow(out: ClauseBuf, c1: crate::verified::cnf_cache::CNFCache, c2: crate::verified::cnf_cache::CNFCache)
+pub(crate) proof fn lemma_tracks_grow(out: ClauseBuf, c1: crate::verified::cnf_cache::CNFCache, c2: crate::verified::cnf_cache::CNFCache)
     requires
         out.tracks(&c1),
         c1.grows_to(&c2),
@@ -409,7 +415,7 @@ proof fn lemma_tracks_grow(out: ClauseBuf, c1: crate::verified::cnf_cache::CNFCa
 
 /// The CNF of a valid axiom `ax` (built by the caller): its NNF is registered in the e-graph
 /// (`insert_predecessor`), then encoded (`cnf_tseitin`).
-fn axiom_cnf(ss: &mut SolverState, ax: &Term, from_quantifier: bool, out: &mut ClauseBuf)
+pub(crate) fn axiom_cnf(ss: &mut SolverState, ax: &Term, from_quantifier: bool, out: &mut ClauseBuf)
     requires
         ss_ok(*old(ss)),
         fwf(ss_cache(*old(ss)).vsig(), *ax),
@@ -585,6 +591,10 @@ fn bool_subterm(ss: &mut SolverState, t: &Term, from_quantifier: bool, out: &mut
         old(out).tracks(&ss_cache(*old(ss))),
     ensures
         side_post(*old(ss), *final(ss), *old(out), *final(out)),
+        ss_cache(*final(ss)).vsig() == ss_cache(*old(ss)).vsig(),
+        sort_of(ss_cache(*old(ss)).vsig(), Map::empty(), view(ss_cache(*old(ss)).vsig(), *t)) == Some(
+            sort_view(ss_cache(*old(ss)).vsig(), r),
+        ),
 {
     let ghost vsig = ss_cache(*ss).vsig();
     let ghost s0 = *ss;
@@ -681,8 +691,10 @@ pub fn side_constraints(
 )
     requires
         ss_ok(*old(ss)),
+        wf_sig(ss_cache(*old(ss)).vsig()),
         closed_term(ss_cache(*old(ss)).vsig(), *t),
         !ddsmt,
+        lazy_dt,
         old(out).wf(),
         old(out).tracks(&ss_cache(*old(ss))),
     ensures
@@ -697,13 +709,10 @@ pub fn side_constraints(
     let sort = bool_subterm(ss, t, from_quantifier, out);
     let ghost (s3, o3) = (*ss, *out);
     // if a term has a datatype type, then create tester applications for each constructor
-    let axioms = ss_datatype_axioms(ss, t, &sort, from_quantifier, lazy_dt, ddsmt);
-    out.extend_unproved(axioms);
+    crate::verified::dt_axioms::datatype_axioms(ss, t, &sort, from_quantifier, lazy_dt, ddsmt, out);
     proof {
         lemma_side_post_trans(s0, s1, s2, o0, o1, o2);
         lemma_side_post_trans(s0, s2, s3, o0, o2, o3);
-        lemma_tracks_grow(*out, ss_cache(s3), ss_cache(*ss));
-        assert(side_post(s3, *ss, o3, *out));
         lemma_side_post_trans(s0, s3, *ss, o0, o3, *out);
     }
     match term_repr(t) {
@@ -775,8 +784,10 @@ fn side_args(
 )
     requires
         ss_ok(*old(ss)),
+        wf_sig(ss_cache(*old(ss)).vsig()),
         forall|i: int| 0 <= i < items@.len() ==> closed_term(ss_cache(*old(ss)).vsig(), #[trigger] items@[i]),
         !ddsmt,
+        lazy_dt,
         old(out).wf(),
         old(out).tracks(&ss_cache(*old(ss))),
     ensures
@@ -794,6 +805,9 @@ fn side_args(
             vsig == ss_cache(*old(ss)).vsig(),
             forall|i: int| 0 <= i < items@.len() ==> closed_term(vsig, #[trigger] items@[i]),
             !ddsmt,
+            lazy_dt,
+            wf_sig(vsig),
+            ss_cache(*ss).vsig() == vsig,
         decreases items.len() - k,
     {
         let ghost (s1, o1) = (*ss, *out);
@@ -806,7 +820,7 @@ fn side_args(
 }
 
 /// The arguments of a closed, well-sorted n-ary term are closed and well-sorted.
-proof fn lemma_args_closed(sig: Sig, t: Term, items: Seq<Term>)
+pub(crate) proof fn lemma_args_closed(sig: Sig, t: Term, items: Seq<Term>)
     requires
         closed_term(sig, t),
         (repr_of(t) matches ATerm::App(_, v, _) && v@ == items) || (repr_of(t) matches ATerm::And(v)

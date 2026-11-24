@@ -228,6 +228,7 @@ pub(crate) fn materialize_next(
     glue: &Glue,
 ) -> Option<Vec<QuantifierInstance>> {
     let ddsmt = solver_state.ddsmt;
+    // Always true (S11), as `skolem_clauses` and `instance_side` require.
     let lazy_dt = solver_state.lazy_dt;
 
     // Skolemizations first

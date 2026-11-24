@@ -6,7 +6,8 @@
 //! Everything here is **trusted**: each item is listed in `VERIFICATION_PLAN.md` (T-S1,
 //! T-S2), reviewed and approved by the user (2026-11-12). The term-table items (`ss_terms`,
 //! `ss_terms_ref`, and the term-table clauses of `ss_parts` and the hooks) are the 2026-11-12
-//! extension of T-S1 / T-S2, pending review.
+//! extension of T-S1 / T-S2, pending review. So are the datatype hooks (the declaration of a
+//! datatype sort, T-S3, and the datatype bookkeeping hooks under T-S2).
 //!
 //! `SolverState` is an opaque type to Verus. Verified code reaches its `Context` and `CNFCache`
 //! through [`ss_parts`] and its `TermTable` through [`ss_terms_ref`] (T-S1), and calls
@@ -23,10 +24,14 @@ use crate::solver_state::SolverState;
 use crate::verified::cnf_cache::CNFCache;
 use crate::verified::term_table::TermTable;
 #[cfg(verus_only)]
+use crate::verified::view::{arith_op, sort_view};
+#[cfg(verus_only)]
 use crate::verified::yaspar_spec::*;
+#[cfg(verus_only)]
+use sundance_spec::syntax::{DtSig, IndexV, Sym};
 use vstd::prelude::*;
 use yaspar_ir::ast::Sort as YSort;
-use yaspar_ir::ast::{Context, Term};
+use yaspar_ir::ast::{Context, DatatypeDec, Str, Term};
 
 verus! {
 
@@ -105,36 +110,183 @@ pub fn ss_insert_predecessor(ss: &mut SolverState, t: &Term, from_quantifier: bo
     ss.insert_predecessor(t, None, None, from_quantifier);
 }
 
-/// TRUSTED (T-S2): the datatype axioms of a term of sort `sort` (`find_datatype_axioms`, if
-/// `sort` is a datatype) only grow the solver state and the term table. The clauses are not proved.
+/// The solver state changed only outside the cache and the term table: the `Context` declares
+/// the same signature, and its interned strings only grew. (Datatype bookkeeping, statistics, and
+/// allocation of terms and strings.)
+pub open spec fn ss_frame(a: SolverState, b: SolverState) -> bool {
+    &&& ss_cache(b) == ss_cache(a)
+    &&& ss_terms(b) == ss_terms(a)
+    &&& ctx_sig(ss_ctx(b)) == ctx_sig(ss_ctx(a))
+    &&& interned(ss_ctx(a)).subset_of(interned(ss_ctx(b)))
+}
+
+/// The tester symbol `(_ is C)` of the constructor named `c`.
+pub open spec fn tester_sym(c: Seq<char>) -> Sym {
+    Sym::Id(seq!['i', 's'], seq![IndexV::Sym(c)])
+}
+
+/// The (possibly monomorphized) declaration `dec` lists the constructors of datatype `d` of `dt`,
+/// in order, with their names, testers and selector names. No constructor or selector is named
+/// like an interpreted `Int` operator.
+pub open spec fn dec_matches(dt: DtSig, d: Sym, dec: DatatypeDec) -> bool {
+    &&& dt.dts.contains_key(d)
+    &&& dec.constructors@.len() == dt.dts[d].len()
+    &&& forall|k: int| #![trigger dec.constructors@[k]]
+        0 <= k < dec.constructors@.len() ==> {
+            let c = dec.constructors@[k];
+            let decl = dt.dts[d][k];
+            &&& decl.name == Sym::Id(str_chars(c.ctor), seq![])
+            &&& decl.tester == tester_sym(str_chars(c.ctor))
+            &&& arith_op(str_chars(c.ctor)) is None
+            &&& decl.selectors.len() == c.args@.len()
+            &&& forall|j: int| #![trigger c.args@[j]]
+                0 <= j < c.args@.len() ==> {
+                    &&& decl.selectors[j] == Sym::Id(str_chars(c.args@[j].0), seq![])
+                    &&& arith_op(str_chars(c.args@[j].0)) is None
+                }
+        }
+}
+
+/// TRUSTED (T-S3): the declaration of the datatype sort `sort` (`datatype_info.datatypes`, keyed
+/// by the sort's name, monomorphized to `sort`), or `None` if `sort` is not a datatype. If it is
+/// one, `sort` is the view of a declared datatype `d`, and the declaration lists `d`'s
+/// constructors as `ctx_sig` does (`dec_matches`). Monomorphization only allocates sorts.
 #[verifier::external_body]
 #[inline(always)]
-pub fn ss_datatype_axioms(
+pub fn ss_datatype_dec(ss: &mut SolverState, sort: &YSort) -> (r: Option<DatatypeDec>)
+    ensures
+        ss_frame(*old(ss), *final(ss)),
+        r matches Some(dec) ==> {
+            let sig = ctx_sig(ss_ctx(*final(ss)));
+            &&& sort_view(sig, *sort) is Datatype
+            &&& dec_matches(sig.dt, sort_view(sig, *sort)->Datatype_0, dec)
+        },
+{
+    use yaspar_ir::ast::Monomorphization;
+    let dec = ss.datatype_info.datatypes.get(sort.sort_name()).cloned()?;
+    Some(
+        dec.monomorphize(sort, ss)
+            .expect("type invariant violation: datatype fails to monomorphize"),
+    )
+}
+
+/// TRUSTED (T-S2): marks `t`'s datatype axioms as applied (`datatype_axioms_applied`); `false`
+/// if they already were.
+#[verifier::external_body]
+#[inline(always)]
+pub fn ss_mark_dt_axioms(ss: &mut SolverState, t: &Term) -> (r: bool)
+    ensures
+        ss_frame(*old(ss), *final(ss)),
+{
+    ss.datatype_axioms_applied.insert(t.uid())
+}
+
+/// TRUSTED (T-S2): records `t`'s constructor in `term_constructors`, if it has no entry yet
+/// (`add_to_term_constructors`; allocates the tester of a constructor application).
+#[verifier::external_body]
+#[inline(always)]
+pub fn ss_note_constructor(ss: &mut SolverState, t: &Term)
+    ensures
+        ss_frame(*old(ss), *final(ss)),
+{
+    if !ss.term_constructors.contains_key(&t.uid()) {
+        crate::datatypes::axioms::add_to_term_constructors(ss, t);
+    }
+}
+
+/// `sort` is a recursive datatype (`datatype_info.recursive_sorts`). Read-only, and only a
+/// heuristic: it decides which axioms are deferred.
+#[verifier::external_body]
+#[inline(always)]
+pub fn ss_is_recursive_sort(ss: &SolverState, sort: &YSort) -> (r: bool) {
+    ss.datatype_info.recursive_sorts.contains(sort.sort_name())
+}
+
+/// `f` names a constructor of some datatype (`datatype_info.constructors`). Read-only.
+#[verifier::external_body]
+#[inline(always)]
+pub fn ss_is_constructor(ss: &SolverState, f: &Str) -> (r: bool) {
+    ss.datatype_info.constructors.contains_key(f)
+}
+
+/// The uids of the testers of `dec`'s base-case constructors, if there is a recursive datatype
+/// (for the decision heuristic). Read-only.
+#[verifier::external_body]
+#[inline(always)]
+pub fn ss_base_case_uids(ss: &SolverState, dec: &DatatypeDec, testers: &Vec<Term>) -> (r: Vec<u64>) {
+    crate::datatypes::axioms::base_case_uids(ss, dec, testers)
+}
+
+/// TRUSTED (T-S2): records the literals of the base-case testers for the decision heuristic
+/// (`base_case_tester_lits`).
+#[verifier::external_body]
+#[inline(always)]
+pub fn ss_push_base_case_lits(ss: &mut SolverState, uids: Vec<u64>)
+    ensures
+        ss_frame(*old(ss), *final(ss)),
+{
+    crate::datatypes::axioms::push_base_case_lits(ss, uids)
+}
+
+/// TRUSTED (T-S2): records the selector applications `sels` of `t` (constructor `c`) at the
+/// recursive positions as `t`'s children in `term_constructors`, for the occurs check
+/// (`axioms::note_rec_children`).
+#[verifier::external_body]
+#[inline(always)]
+pub fn ss_note_rec_children(ss: &mut SolverState, t: &Term, c: &Str, sels: &Vec<Term>)
+    ensures
+        ss_frame(*old(ss), *final(ss)),
+{
+    crate::datatypes::axioms::note_rec_children(ss, t, c, sels)
+}
+
+/// TRUSTED (T-S2): statistics (`stat_dt_splits`).
+#[verifier::external_body]
+#[inline(always)]
+pub fn ss_stat_dt_split(ss: &mut SolverState)
+    ensures
+        ss_frame(*old(ss), *final(ss)),
+{
+    ss.stat_dt_splits += 1;
+}
+
+/// TRUSTED (T-S2): statistics (`stat_dt_constructor_ax`).
+#[verifier::external_body]
+#[inline(always)]
+pub fn ss_stat_dt_constructor(ss: &mut SolverState)
+    ensures
+        ss_frame(*old(ss), *final(ss)),
+{
+    ss.stat_dt_constructor_ax += 1;
+}
+
+/// TRUSTED (T-S2): statistics (`stat_dt_accessor_ax`).
+#[verifier::external_body]
+#[inline(always)]
+pub fn ss_stat_dt_accessor(ss: &mut SolverState)
+    ensures
+        ss_frame(*old(ss), *final(ss)),
+{
+    ss.stat_dt_accessor_ax += 1;
+}
+
+/// The eager `(=> (_ is C) t) (= t (C (sel_1 t) ...)))` axioms of every constructor (without
+/// `--lazy-dt`). Not trusted: `--lazy-dt` is always on (S11), so verified code calls this only
+/// on a path its precondition `lazy_dt` excludes.
+#[verifier::external_body]
+#[inline(always)]
+pub fn ss_eager_ctor_selectors(
     ss: &mut SolverState,
     t: &Term,
     sort: &YSort,
-    from_quantifier: bool,
-    lazy_dt: bool,
+    dec: &DatatypeDec,
     ddsmt: bool,
+    lazy_dt: bool,
 ) -> (r: Vec<Vec<i32>>)
     requires
-        ss_cache(*old(ss)).inv(),
-    ensures
-        ss_grows(*old(ss), *final(ss)),
-        ss_terms_grow(*old(ss), *final(ss)),
+        false,
 {
-    if ss.datatype_info.is_datatype(sort.sort_name()) {
-        crate::datatypes::axioms::find_datatype_axioms(
-            t,
-            sort,
-            ss,
-            from_quantifier,
-            lazy_dt,
-            ddsmt,
-        )
-    } else {
-        vec![]
-    }
+    crate::datatypes::axioms::learn_ctors_selector_clauses(ss, t, sort, dec, ddsmt, lazy_dt)
 }
 
 /// The side constraints as the unverified traversal computes them

@@ -15,8 +15,8 @@
 //! * [`instance_side`] adds the side constraints of `nnf(t)` (`side::side_constraints`).
 //!
 //! Every clause goes into a [`ClauseBuf`] without hypotheses, so a proved clause is valid;
-//! `Glue::push_buffered` queues it. The datatype axioms among the side constraints are not
-//! proved (A2).
+//! `Glue::push_buffered` queues it. Every clause is proved, the datatype axioms among the side
+//! constraints included.
 //!
 //! The precondition of [`Instance::new`], `inst_pre`, is an obligation at its unverified caller
 //! (`instantiate_quantifiers`): the quantifier is a closed, well-sorted formula in the fragment
@@ -302,7 +302,8 @@ pub struct InstanceTerms {
 
 impl InstanceTerms {
     pub closed spec fn wf(&self) -> bool {
-        fwf(self.vsig@, self.nnf)
+        &&& fwf(self.vsig@, self.nnf)
+        &&& wf_sig(self.vsig@)
     }
 
     pub closed spec fn vsig(&self) -> Sig {
@@ -488,6 +489,7 @@ pub fn instance_clauses(glue: &Glue, ss: &mut SolverState, inst: &Instance, out:
 pub fn instance_side(ss: &mut SolverState, terms: &InstanceTerms, lazy_dt: bool, out: &mut ClauseBuf)
     requires
         crate::verified::side::ss_ok(*old(ss)),
+        lazy_dt,
         terms.wf(),
         terms.vsig() == ss_cache(*old(ss)).vsig(),
         old(out).wf(),

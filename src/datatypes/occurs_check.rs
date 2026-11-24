@@ -2,55 +2,51 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashSet;
-use yaspar_ir::ast::{FetchSort, HasArena, Monomorphization};
 
-use crate::datatypes::axioms::learn_exactly_one_tester_clause;
 use crate::egraphs::traits::EgraphTrait;
 use crate::solver_state::SolverState;
 use crate::solver_types::ConstructorType;
-use crate::solver_types::TermOption;
 use crate::utils::DeterministicHashMap;
+use crate::verified::clause_buf::ClauseBuf;
+use crate::verified::dt_lazy::deferred_split;
+use crate::verified::dt_occurs::occurs_clause;
+use crate::verified::glue::Glue;
 
 /// An edge in the constructor graph, from a constructor term to one of its
 /// recursive children.
 #[derive(Clone, Copy)]
 struct Edge {
+    /// UID of the constructor (parent) term: its `term_constructors` key, whose
+    /// `tester_term` makes the parent this constructor. The conflict clause is
+    /// guarded by the negation of that tester's literal, if it has one.
+    parent_uid: u64,
     /// Egraph ID of the constructor (parent) term.
     parent_eid: u32,
-    /// Egraph ID of the recursive child (selector application).
+    /// Egraph ID of the recursive child (selector application or argument).
     child_eid: u32,
-    /// The `(_ is Ctor) parent` literal that makes the parent this constructor.
-    /// The conflict clause must be guarded by its negation. `None` if no tester
-    /// literal exists yet (nothing to guard).
-    parent_tester_lit: Option<i32>,
 }
 
 /// Performs the occurs check for inductive datatypes.
 ///
 /// Detects cycles in the constructor-child graph over e-classes. A cycle means
 /// a term is a subterm of itself, which violates well-foundedness.
-/// Returns a conflict clause if a cycle is found, None otherwise.
-pub fn datatype_occurs_check(solver_state: &mut SolverState) -> Option<Vec<i32>> {
+/// Returns a conflict clause if a cycle is found, None otherwise. The clause is built by
+/// verified code (`dt_occurs::occurs_clause`) and proved valid; `glue` is the propagator's
+/// glue, which tracks `solver_state`'s cache (S3).
+pub fn datatype_occurs_check(solver_state: &mut SolverState, glue: &Glue) -> Option<ClauseBuf> {
     // Build directed graph: canonical parent eid -> [(canonical child eid, edge)]
     let mut graph: DeterministicHashMap<u32, Vec<(u32, Edge)>> = Default::default();
 
     for (&uid, ctor_type) in solver_state.term_constructors.iter() {
-        let (children, tester_term) = match ctor_type {
+        let children = match ctor_type {
             ConstructorType::Constructor {
                 children,
-                tester_term,
                 hash,
                 level,
                 ..
-            } if !children.is_empty() && solver_state.is_valid_hash(*hash, *level) => {
-                (children, tester_term)
-            }
+            } if !children.is_empty() && solver_state.is_valid_hash(*hash, *level) => children,
             _ => continue,
         };
-
-        // The cycle only holds while this tester is true, so the conflict
-        // clause is guarded by its negation.
-        let tester_lit = solver_state.get_lit_from_term_safe(tester_term);
 
         let Some(term_eid) = solver_state.egraph_id(uid) else {
             continue;
@@ -65,9 +61,9 @@ pub fn datatype_occurs_check(solver_state: &mut SolverState) -> Option<Vec<i32>>
             graph.entry(parent_canonical).or_default().push((
                 child_canonical,
                 Edge {
+                    parent_uid: uid,
                     parent_eid: term_eid,
                     child_eid,
-                    parent_tester_lit: tester_lit,
                 },
             ));
         }
@@ -85,9 +81,9 @@ pub fn datatype_occurs_check(solver_state: &mut SolverState) -> Option<Vec<i32>>
         // path[i] = (canonical_node, edge that brought us here)
         // The first entry has a dummy edge since nothing "brought us" to start.
         let dummy_edge = Edge {
+            parent_uid: 0,
             parent_eid: 0,
             child_eid: 0,
-            parent_tester_lit: None,
         };
         let mut path: Vec<(u32, Edge)> = vec![(start, dummy_edge)];
         let mut stack: Vec<(u32, usize)> = vec![(start, 0)];
@@ -119,9 +115,10 @@ pub fn datatype_occurs_check(solver_state: &mut SolverState) -> Option<Vec<i32>>
                 let mut cycle_edges: Vec<Edge> =
                     path[cycle_start + 1..].iter().map(|(_, e)| *e).collect();
                 cycle_edges.push(edge);
-                let conflict_clause = build_conflict_clause(solver_state, &cycle_edges);
+                let conflict_clause = build_conflict_clause(solver_state, glue, &cycle_edges);
                 if crate::log::is_important(25) {
                     let clause_terms: Vec<String> = conflict_clause
+                        .get(0)
                         .iter()
                         .map(|&lit| format!("{}", solver_state.get_term_from_lit(lit)))
                         .collect();
@@ -152,41 +149,52 @@ pub fn datatype_occurs_check(solver_state: &mut SolverState) -> Option<Vec<i32>>
 /// parent's tester holds and the linking equalities (edge_i.child_eid ==
 /// edge_{i+1}.parent_eid) hold. The clause negates that conjunction. Omitting
 /// the testers would wrongly forbid the equalities even for other constructors.
-fn build_conflict_clause(solver_state: &mut SolverState, cycle_edges: &[Edge]) -> Vec<i32> {
-    let mut clause: Vec<i32> = Vec::new();
+///
+/// Built by verified code (`dt_occurs::occurs_clause`), which checks every edge (the child is a
+/// field of the parent) and proves the clause valid. Call-site obligations: the links come from
+/// the e-graph's proof forest (S6), and the parents' terms are stored terms, closed terms of the
+/// fragment (S13).
+fn build_conflict_clause(
+    solver_state: &mut SolverState,
+    glue: &Glue,
+    cycle_edges: &[Edge],
+) -> ClauseBuf {
     let n = cycle_edges.len();
-
+    let mut parents = Vec::with_capacity(n);
+    let mut children = Vec::with_capacity(n);
+    let mut testers = Vec::with_capacity(n);
+    let mut links = Vec::with_capacity(n);
     for i in 0..n {
-        // Guard: the parent is only this constructor while its tester is true.
-        if let Some(tester_lit) = cycle_edges[i].parent_tester_lit {
-            clause.push(-tester_lit);
-        }
-
-        let this_child = cycle_edges[i].child_eid;
-        let next_parent = cycle_edges[(i + 1) % n].parent_eid;
-
+        let edge = &cycle_edges[i];
+        let Some(ConstructorType::Constructor { tester_term, .. }) =
+            solver_state.term_constructors.get(&edge.parent_uid)
+        else {
+            panic!("occurs check: a cycle edge's parent has no constructor entry")
+        };
+        parents.push(edge.parent_eid);
+        children.push(edge.child_eid);
+        testers.push(tester_term.clone());
         // The two are in one class (the graph is built over class roots), so the
         // explanation exists. Dropping it would leave the clause without the
         // equalities the cycle depends on.
-        let equalities = solver_state
-            .egraph
-            .explain_equality(this_child, next_parent)
-            .expect("occurs check: a cycle edge's child and the next parent are not in one class");
-        clause.extend(solver_state.explanation_lits(&equalities));
+        let next_parent = cycle_edges[(i + 1) % n].parent_eid;
+        links.push(
+            solver_state
+                .egraph
+                .explain_link(edge.child_eid, next_parent),
+        );
     }
-
-    // Dedup: the same literal can appear on multiple edges.
-    clause.sort_unstable();
-    clause.dedup();
-
-    clause
+    occurs_clause(glue, solver_state, &parents, &children, &testers, &links)
+        .expect("occurs check: a cycle edge whose child is not a field of its parent")
 }
 
 /// Generate tester clauses for datatype terms that are still Uninitialized.
 /// Called from cb_check_found_model to lazily add case splits (matching Z3's final_check).
-pub fn generate_deferred_tester_clauses(solver_state: &mut SolverState) -> Vec<Vec<i32>> {
-    let mut all_clauses = vec![];
-
+///
+/// The splits are built by verified code (`dt_lazy::deferred_split`) and proved valid. Each uid
+/// is a key of `term_constructors`, whose stored term is a closed term of the fragment (S13).
+/// `glue` is the propagator's glue, which tracks `solver_state`'s cache (S3).
+pub fn generate_deferred_tester_clauses(solver_state: &mut SolverState, glue: &Glue) -> ClauseBuf {
     let uninitialized_uids: Vec<u64> = solver_state
         .term_constructors
         .iter()
@@ -201,33 +209,9 @@ pub fn generate_deferred_tester_clauses(solver_state: &mut SolverState) -> Vec<V
         })
         .collect();
 
+    let mut all_clauses = ClauseBuf::new(&solver_state.cnf_cache);
     for uid in uninitialized_uids {
-        let term = match solver_state.get_term_safe(uid) {
-            TermOption::Some(t) => t,
-            _ => continue,
-        };
-
-        let sort = term.get_sort(solver_state.context.arena());
-        let dt_dec = match solver_state
-            .datatype_info
-            .datatypes
-            .get(sort.sort_name())
-            .cloned()
-        {
-            Some(dt) => dt,
-            None => continue,
-        };
-        let dt_dec = match dt_dec.monomorphize(&sort, solver_state.context.arena()) {
-            Ok(dt) => dt,
-            Err(_) => continue,
-        };
-
-        let clauses = learn_exactly_one_tester_clause(solver_state, &term, &dt_dec, false);
-        if !clauses.is_empty() {
-            solver_state.stat_dt_splits += 1;
-        }
-        all_clauses.extend(clauses);
+        deferred_split(glue, solver_state, uid, &mut all_clauses);
     }
-
     all_clauses
 }

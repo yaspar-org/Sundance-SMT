@@ -598,6 +598,18 @@ impl SkolemBatch {
         &&& self.rest.view().len() == self.rest_clauses().len()
         &&& forall|j: int| #![trigger self.rest.view()[j]]
             0 <= j < self.rest.view().len() ==> self.rest.view()[j]@ == self.rest_clauses()[j]
+        &&& self.rest.proved_from(0)
+    }
+
+    /// Every definitional clause is proved.
+    pub proof fn lemma_rest_proved(&self, j: int)
+        requires
+            self.wf(),
+            0 <= j < self.rest_clauses().len(),
+        ensures
+            self.rest_proved(j),
+    {
+        assert(self.rest.proved()[j]);
     }
 
     /// The guarded clause.
@@ -747,6 +759,7 @@ pub fn skolem_clauses(
 ) -> (r: SkolemBatch)
     requires
         !ddsmt,
+        lazy_dt,
         glue.inv(),
         glue.tracks(&ss_cache(*old(ss))),
         crate::verified::side::ss_ok(*old(ss)),
