@@ -4,10 +4,10 @@
 //! The `SolverState` trust layer.
 //!
 //! Everything here is **trusted**: each item is listed in `VERIFICATION_PLAN.md` (T-S1,
-//! T-S2), reviewed and approved by the user (2026-11-12). The term-table items (`ss_terms`,
-//! `ss_terms_ref`, and the term-table clauses of `ss_parts` and the hooks) are the 2026-11-12
-//! extension of T-S1 / T-S2, pending review. So are the datatype hooks (the declaration of a
-//! datatype sort, T-S3, and the datatype bookkeeping hooks under T-S2).
+//! T-S2, T-S3), reviewed and approved by the user: T-S1 and T-S2 on 2026-11-12; their
+//! extensions (the term-table items `ss_terms`, `ss_terms_ref` and the term-table clauses of
+//! `ss_parts` and the hooks, and the datatype bookkeeping hooks) and the declaration of a
+//! datatype sort (T-S3) on 2026-11-30.
 //!
 //! `SolverState` is an opaque type to Verus. Verified code reaches its `Context` and `CNFCache`
 //! through [`ss_parts`] and its `TermTable` through [`ss_terms_ref`] (T-S1), and calls

@@ -5,7 +5,7 @@
 //! `LRASolver`, which owns the verified [`Basis`]).
 //!
 //! Everything here is **trusted**: each item is listed in `VERIFICATION_PLAN.md` (T-A1, T-A2),
-//! **pending review**. It follows the `SolverState` trust layer (`solver_state_spec.rs`):
+//! reviewed and approved by the user (2026-11-30). It follows the `SolverState` trust layer (`solver_state_spec.rs`):
 //! `LIRASolver` is an opaque type to Verus, verified code reaches its basis through
 //! [`lira_basis_ref`] / [`lira_basis_mut`] (T-A1, field accesses), and calls the unverified
 //! solver through *hooks* (T-A2), one-line `external_body` wrappers whose postconditions say

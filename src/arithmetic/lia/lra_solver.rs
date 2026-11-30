@@ -1216,8 +1216,8 @@ impl LRASolver {
     }
 
     /// The basis, borrowed mutably. Only the verified incremental backend uses it
-    /// (`verified/lira_solver_spec.rs`, `lira_basis_mut`), to assert bounds, relax them and
-    /// add columns.
+    /// (`verified/lira_solver_spec.rs`, `lira_basis_mut`), to assert bounds and relax them
+    /// (columns are added through `ensure_var`, `lra_ensure_var`).
     pub(crate) fn basis_mut(&mut self) -> &mut Basis {
         &mut self.basis
     }

@@ -12,9 +12,10 @@
 //!   term `eterm(e)`;
 //! * `true_uid` / `false_uid` hold the constants `true` / `false`.
 //!
-//! The id map is not append-only: bimap's `insert` drops any pair with the same e-graph id.
-//! So the invariant says nothing about which uids are mapped; readers look the id up and
-//! panic if it is missing, as before.
+//! The id map only grows: `map_id` requires that the uid has no e-graph id and that the
+//! e-graph id is mapped to no uid, so bimap's `insert` (which drops any pair with the same
+//! left or right value) drops nothing, and `grows_to` keeps every mapping. Readers still look
+//! an id up and panic if it is missing.
 //!
 //! The e-graph itself is unverified. The table only records what it returns.
 

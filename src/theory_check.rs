@@ -24,7 +24,89 @@
 use crate::utils::{FastDeterministicHashMap, FastDeterministicHashSet};
 use yaspar_ir::ast::alg::Constant;
 use yaspar_ir::ast::{ATerm, Command, Context, FetchSort, Repr, Term, alg};
+use yaspar_ir::statics::{ABS, ADD, GE, GT, IDIV, INT, LE, LT, MOD, MUL, SUB};
 use yaspar_ir::statics::{ARRAY, BITVEC, REAL, REGLAN, SET, STRING};
+
+/// The `Int` operators that Sundance, and the view of the soundness proof (`verified/view.rs`,
+/// `arith_op`), recognise by name.
+const INT_OPERATORS: [&str; 10] = [ADD, SUB, MUL, IDIV, MOD, ABS, LE, LT, GE, GT];
+
+/// Reject declarations that reuse the name of the sort `Int` or of an `Int` operator.
+///
+/// Sundance recognises integer arithmetic by name: a sort named `Int` is the integers, and an
+/// application of `<` is integer comparison, whatever its arguments. So does the view of the
+/// soundness proof, which relies on these names not being redefined ("Trusted assumptions" in
+/// `VERIFICATION_PLAN.md`, T-Y7). With the `Ints` theory in the logic, yaspar rejects such a
+/// declaration itself ("already defined"). Without it (`QF_UF`, `QF_BV`, `QF_UFLRA`, ...) the
+/// names are free, and `(declare-fun < (U U) Bool)` would be solved as integer `<`, which makes
+/// the satisfiable `(< a b)`, `(< b a)` `unsat`. Runs in every configuration.
+pub fn reject_reserved_names(commands: &[Command]) -> Result<(), String> {
+    fn reserved(name: &str, kind: &str, is_sort: bool) -> Result<(), String> {
+        let taken = if is_sort {
+            name == INT
+        } else {
+            INT_OPERATORS.contains(&name)
+        };
+        if taken {
+            return Err(format!(
+                "the {kind} `{name}` is declared, but Sundance reads `{name}` as integer \
+                 arithmetic; use another name, or a logic with the Ints theory."
+            ));
+        }
+        Ok(())
+    }
+    fn datatype<So>(
+        name: &str,
+        dec: &alg::DatatypeDec<yaspar_ir::ast::Str, So>,
+    ) -> Result<(), String> {
+        reserved(name, "datatype", true)?;
+        for param in &dec.params {
+            reserved(param.as_str(), "sort parameter", true)?;
+        }
+        for ctor in &dec.constructors {
+            reserved(ctor.ctor.as_str(), "constructor", false)?;
+            for sel in &ctor.args {
+                reserved(sel.0.as_str(), "selector", false)?;
+            }
+        }
+        Ok(())
+    }
+    fn function<So, T>(def: &alg::FunctionDef<yaspar_ir::ast::Str, So, T>) -> Result<(), String> {
+        reserved(def.name.as_str(), "function", false)?;
+        for param in &def.sort_params {
+            reserved(param.as_str(), "sort parameter", true)?;
+        }
+        Ok(())
+    }
+    for command in commands {
+        match command.repr() {
+            alg::Command::DeclareSort(name, _) => reserved(name.as_str(), "sort", true)?,
+            alg::Command::DefineSort(name, params, _) => {
+                reserved(name.as_str(), "sort", true)?;
+                for param in params {
+                    reserved(param.as_str(), "sort parameter", true)?;
+                }
+            }
+            alg::Command::DeclareDatatype(name, dec) => datatype(name.as_str(), dec)?,
+            alg::Command::DeclareDatatypes(defs) => {
+                for def in defs {
+                    datatype(def.name.as_str(), &def.dec)?;
+                }
+            }
+            alg::Command::DeclareConst(name, _)
+            | alg::Command::DeclareFun(name, _, _)
+            | alg::Command::DefineConst(name, _, _) => reserved(name.as_str(), "function", false)?,
+            alg::Command::DefineFun(def) | alg::Command::DefineFunRec(def) => function(def)?,
+            alg::Command::DefineFunsRec(defs) => {
+                for def in defs {
+                    function(def)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
 
 /// The theory name for a sort Sundance has no decision procedure for, or `None` if the sort is
 /// supported.
@@ -314,6 +396,51 @@ mod tests {
         assert!(check_verified_fragment(sort1).is_err());
         let sort0 = "(declare-sort S 0)\n(check-sat)\n";
         assert!(check_verified_fragment(sort0).is_ok());
+    }
+
+    /// Parse and typecheck `input`, then run the reserved-name check on its commands.
+    fn check_reserved_names(input: &str) -> Result<(), String> {
+        let commands = UntypedAst.parse_script_str(input).expect("parse failed");
+        let mut context = Context::new();
+        let typed = commands.type_check(&mut context).expect("typecheck failed");
+        reject_reserved_names(&typed)
+    }
+
+    /// Without the Ints theory the arithmetic names are free in yaspar, and must be rejected.
+    #[test]
+    fn rejects_redeclared_int_names() {
+        // `QF_UFLRA` defines `<` and `+` (for `Real`), but not `div`, `mod`, `abs` or `Int`.
+        for (decl, logics) in [
+            ("(declare-fun < (U U) Bool)", &["QF_UF", "QF_BV"][..]),
+            ("(declare-fun |<| (U U) Bool)", &["QF_UF", "QF_BV"]),
+            ("(declare-fun + (U U) U)", &["QF_UF", "QF_BV"]),
+            ("(declare-fun abs (U) U)", &["QF_UF", "QF_BV", "QF_UFLRA"]),
+            ("(declare-const div U)", &["QF_UF", "QF_BV", "QF_UFLRA"]),
+            (
+                "(define-fun mod ((x U)) U x)",
+                &["QF_UF", "QF_BV", "QF_UFLRA"],
+            ),
+            ("(declare-sort Int 0)", &["QF_UF", "QF_BV", "QF_UFLRA"]),
+            ("(define-sort Int () U)", &["QF_UF", "QF_BV", "QF_UFLRA"]),
+        ] {
+            for logic in logics {
+                let input =
+                    format!("(set-logic {logic})\n(declare-sort U 0)\n{decl}\n(check-sat)\n");
+                let err = check_reserved_names(&input)
+                    .expect_err(&format!("`{decl}` should be rejected in {logic}"));
+                assert!(err.contains("integer arithmetic"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn accepts_other_names() {
+        let input = "(set-logic QF_UF)\n(declare-sort U 0)\n(declare-fun lt (U U) Bool)\n\
+                     (declare-const a U)\n(assert (lt a a))\n(check-sat)\n";
+        assert!(check_reserved_names(input).is_ok());
+        let ints = "(declare-datatypes ((L 0)) (((nil) (cons (hd Int) (tl L)))))\n\
+                    (declare-fun f (Int) Int)\n(assert (< (f 0) 1))\n(check-sat)\n";
+        assert!(check_reserved_names(ints).is_ok());
     }
 
     #[test]

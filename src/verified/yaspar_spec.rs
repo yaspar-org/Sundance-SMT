@@ -546,7 +546,11 @@ pub open spec fn is_int_sort_repr(s: YSort) -> bool {
 }
 
 /// TRUSTED (T-Y3): `Context::int_sort` is the sort `Int` (`simple_sort("Int")`). Interning
-/// `"Int"` adds nothing (as for `Bool`).
+/// `"Int"` adds nothing: yaspar interns the `Ints` theory's names when the logic is set
+/// (`extend_theory_ints`, for a logic with `Ints`, including the default `ALL`), and verified
+/// code builds `Int` sorts and operators only once there are `Int` terms (an `abs` application,
+/// or a trichotomy pair of the arithmetic model), so only in such a logic: without `Ints`,
+/// `theory_check::reject_reserved_names` rejects a sort named `Int`.
 #[verifier::external_body]
 #[inline(always)]
 pub fn mk_int_sort(ctx: &mut Context) -> (r: YSort)
@@ -693,7 +697,8 @@ pub fn mk_zero(ctx: &mut Context, s: YSort) -> (r: Term)
 }
 
 /// TRUSTED (T-Y3, T-Y9): the unindexed, unqualified identifier `>=`. Interning `">="` adds
-/// nothing: the `Context` interns the `Ints` theory's names when it is created.
+/// nothing, as for `mk_int_sort`: the logic has the `Ints` theory, whose names yaspar interns
+/// when the logic is set.
 #[verifier::external_body]
 #[inline(always)]
 pub fn mk_qid_ge(ctx: &mut Context) -> (r: QualifiedIdentifier)

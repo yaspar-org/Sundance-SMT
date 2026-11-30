@@ -9,7 +9,8 @@ use sundance_smt::cnf::CNFConversion;
 use sundance_smt::config::Args;
 use sundance_smt::solver_state::SolverState;
 use sundance_smt::theory_check::{
-    NonlinearityCheck, reject_outside_verified_fragment, reject_unsupported_theories,
+    NonlinearityCheck, reject_outside_verified_fragment, reject_reserved_names,
+    reject_unsupported_theories,
 };
 use sundance_smt::verified::glue::Glue;
 use sundance_smt::{debug_println, log};
@@ -64,6 +65,10 @@ fn main() -> Result<(), String> {
         .type_check(&mut context)
         .map_err(|e| format!("Error checking typed commands: {e}"))?;
 
+    // In a logic without the Ints theory, `Int` and its operators' names are free to declare,
+    // but Sundance would still read them as integer arithmetic.
+    reject_reserved_names(&typed_commands)?;
+
     if args.verified_fragment {
         reject_outside_verified_fragment(&typed_commands)?;
     }
@@ -115,6 +120,14 @@ fn main() -> Result<(), String> {
         .map(|a| a.let_elim(&mut solver_state.context))
         .collect();
     let expanded_terms = let_free.gsubst_all(&mut solver_state.context);
+    // Inlining brings in `define-fun` bodies, which neither the `let` elimination nor the theory
+    // check above has seen: eliminate their `let`s (on a let-free term this returns the term
+    // itself) and check them, so that what reaches the solver is in the supported fragment.
+    let expanded_terms: Vec<Term> = expanded_terms
+        .iter()
+        .map(|t| t.let_elim(&mut solver_state.context))
+        .collect();
+    reject_unsupported_theories(&expanded_terms, &mut solver_state.context)?;
     // The verified entry point: it fixes the assertions the soundness theorem is about,
     // and holds the input CNF, the side constraints and the ghost state of the proof.
     let mut glue = Glue::new(
