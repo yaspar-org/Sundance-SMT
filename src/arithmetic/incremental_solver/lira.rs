@@ -62,85 +62,19 @@ use crate::arithmetic::lia::types::Rational;
 use crate::arithmetic::lia::variables::{Owner, Var, VarInfo};
 use crate::debug_println;
 use crate::utils::{DeterministicHashMap, DeterministicHashSet};
-use crate::verified::basis::{NormRel, Prepared, Refutation, prepare};
-use crate::verified::lira_vars::VarAlloc;
+use crate::verified::basis::{Prepared, Refutation, prepare};
+use crate::verified::lira_forms::{Forms, QuotRow};
 use dashu::integer::IBig;
 
 /// Min new constraints before `check_partial_trail` actually runs simplex.
 const PARTIAL_CHECK_ASSERTION_BATCH: usize = 32;
 
-/// Constructor for a [`Rel`] from monomials and a constant (one of `Rel::mk_le`, `mk_lt`,
-/// `mk_eq`), selected per [`ArithConstraint`] variant.
-type RelMk = fn(Vec<Mon<Rational>>, Rational) -> Rel<Rational>;
-
-/// An affine form `Σ cᵢ vᵢ + constant` over internal [`Var`]s, kept combined (no zero
-/// coefficients).
-#[derive(Debug, Clone)]
-struct Affine {
-    terms: DeterministicHashMap<Var, IBig>,
-    constant: IBig,
-}
-
-impl Affine {
-    fn constant(c: IBig) -> Self {
-        Self {
-            terms: DeterministicHashMap::new(),
-            constant: c,
-        }
-    }
-
-    fn var(v: Var) -> Self {
-        let mut a = Self::constant(IBig::ZERO);
-        a.add_term(v, &IBig::ONE);
-        a
-    }
-
-    /// `self += k * v`.
-    fn add_term(&mut self, v: Var, k: &IBig) {
-        let c = self.terms.entry(v).or_insert(IBig::ZERO);
-        *c += k;
-        if *c == IBig::ZERO {
-            self.terms.remove(&v);
-        }
-    }
-
-    /// `self += k * other`.
-    fn add_scaled(&mut self, other: &Affine, k: &IBig) {
-        for (v, c) in &other.terms {
-            self.add_term(*v, &(k * c));
-        }
-        self.constant += k * &other.constant;
-    }
-
-    fn as_constant(&self) -> Option<&IBig> {
-        self.terms.is_empty().then_some(&self.constant)
-    }
-
-    fn monomials(&self) -> Vec<Mon<Rational>> {
-        self.terms
-            .iter()
-            .map(|(v, c)| Mon::new(Rational::from(c.clone()), *v))
-            .collect()
-    }
-
-    fn eval(&self, value: impl Fn(&Var) -> Rational) -> Rational {
-        let mut acc = Rational::from(self.constant.clone());
-        for (v, c) in &self.terms {
-            acc += Rational::from(c.clone()) * value(v);
-        }
-        acc
-    }
-}
-
-/// A permanent (definitional) row `slack = Σ terms`, the `form`-th definition of the basis, with
-/// the bounds `lower ≤ slack ≤ upper`.
-#[derive(Debug, Clone)]
+/// A permanent (definitional) quotient row `slack = Σ terms` (built by [`Forms`]), the `form`-th
+/// definition of the basis, with the bounds `lower ≤ slack ≤ upper`.
+#[derive(Debug)]
 struct PermanentRow {
-    slack: Var,
+    row: QuotRow,
     form: usize,
-    terms: Vec<Mon<Rational>>,
-    lower: Rational,
-    upper: Rational,
 }
 
 /// Incremental LIRA backend: a persistent [`LIRASolver`] driven by push/pop of constraints keyed
@@ -149,21 +83,14 @@ struct PermanentRow {
 pub struct LiraIncrementalState {
     /// The persistent underlying solver
     solver: LIRASolver,
-    /// The allocator of internal [`Var`]s (free vars, quotients, opaque `div`/`mod` vars and
-    /// slacks share its ids), which records what each one stands for (verified,
-    /// `verified/lira_vars.rs`).
-    vars: VarAlloc,
-    /// `VarId` → its affine form over internal vars.
-    defs: Vec<Affine>,
+    /// The affine form of each [`VarId`] over internal [`Var`]s, the allocator of the internal
+    /// vars (free vars, quotients, opaque `div`/`mod` vars and slacks share its ids), and the
+    /// quotient and opaque `div`/`mod` caches (verified, `verified/lira_forms.rs`: each form has
+    /// the value of its `VarId`, and each pushed constraint's relation holds whenever the
+    /// constraint does).
+    forms: Forms,
     /// `VarId`s to include in the model buckets on `check` SAT.
     model_vars: DeterministicHashSet<VarId>,
-    /// `(numerator, divisor)` → quotient var of `div(numerator, divisor)`.
-    quotients: DeterministicHashMap<(VarId, IBig), Var>,
-    /// `(numerator, divisor)` → opaque var for `div` (`opaque_divs`) or `mod` (`opaque_mods`)
-    /// whose divisor is not a nonzero constant.
-    opaque_divs: DeterministicHashMap<(VarId, VarId), Var>,
-    /// See `opaque_divs`.
-    opaque_mods: DeterministicHashMap<(VarId, VarId), Var>,
     /// Normalized multi-variable linear form `Σ aᵢ xᵢ` → the index of its slack's definition in
     /// the basis (`Basis::def_matches`).
     slacks: DeterministicHashMap<Vec<(Var, Rational)>, usize>,
@@ -218,12 +145,8 @@ impl LiraIncrementalState {
 
         Self {
             solver,
-            vars: VarAlloc::new(2), // ids 0 and 1 reserved for the dummy seed
-            defs: Vec::new(),
+            forms: Forms::new(), // internal ids 0 and 1 are the dummy seed's
             model_vars: DeterministicHashSet::default(),
-            quotients: DeterministicHashMap::new(),
-            opaque_divs: DeterministicHashMap::new(),
-            opaque_mods: DeterministicHashMap::new(),
             slacks: DeterministicHashMap::new(),
             pending_conflict: None,
             active_lits: DeterministicHashSet::default(),
@@ -235,136 +158,36 @@ impl LiraIncrementalState {
         }
     }
 
-    /// The affine form of a `VarId`, erroring if it was never registered.
-    fn def(&self, var_id: VarId) -> SolverResult<&Affine> {
-        self.defs
-            .get(var_id as usize)
-            .ok_or_else(|| SolverError(format!("unregistered VarId {var_id}")))
-    }
-
-    /// The value of a `div`/`mod` denominator if it is a nonzero constant, `None` otherwise.
-    fn constant_divisor(&self, denom: VarId) -> SolverResult<Option<IBig>> {
-        Ok(self
-            .def(denom)?
-            .as_constant()
-            .filter(|n| **n != IBig::ZERO)
-            .cloned())
-    }
-
-    /// The opaque var standing for `div(a, b)` (or `mod(a, b)` if `is_mod`) when `b` is not a
-    /// nonzero constant, created on first use.
-    fn opaque_div_mod(&mut self, is_mod: bool, a: VarId, b: VarId) -> SolverResult<Var> {
-        // Both operands must be registered, as for any other term of a definition.
-        self.def(a)?;
-        self.def(b)?;
-        let existing = if is_mod {
-            self.opaque_mods.get(&(a, b))
-        } else {
-            self.opaque_divs.get(&(a, b))
-        };
-        if let Some(v) = existing {
-            return Ok(*v);
-        }
-        let v = self.vars.fresh_opaque(is_mod, a, b)?;
-        if is_mod {
-            self.opaque_mods.insert((a, b), v);
-        } else {
-            self.opaque_divs.insert((a, b), v);
-        }
-        Ok(v)
-    }
-
-    /// The quotient var `q = div(a, n)`, created on first use together with its permanent
-    /// Euclidean row `0 ≤ a − n·q ≤ |n| − 1`.
-    fn quotient(&mut self, a: VarId, n: &IBig) -> SolverResult<Var> {
-        if let Some(q) = self.quotients.get(&(a, n.clone())) {
-            return Ok(*q);
-        }
-        let q = self.vars.fresh_quotient(a, n)?;
-        // r = a − n·q, as an affine form; the row's slack is r minus its constant part.
-        let mut r = self.def(a)?.clone();
-        r.add_term(q, &-n);
-        let abs_n = if *n < IBig::ZERO { -n } else { n.clone() };
-        let lower = Rational::from(-&r.constant);
-        let upper = Rational::from(abs_n - IBig::ONE - &r.constant);
-        self.add_permanent_row(r.monomials(), lower, upper)?;
-        self.quotients.insert((a, n.clone()), q);
-        Ok(q)
-    }
-
-    /// Convert an [`ArithExpr`] to an affine form, substituting variable definitions and
-    /// converting `div`/`mod` terms to quotient vars (constant divisor) or opaque vars (any other
-    /// divisor).
-    fn expr_to_affine(&mut self, expr: &ArithExpr) -> SolverResult<Affine> {
-        let mut out = Affine::constant(expr.constant.clone());
-        for (var_id, coeff) in &expr.terms {
-            let def = self.def(*var_id)?.clone();
-            out.add_scaled(&def, coeff);
-        }
-        for (a, b, coeff) in &expr.divs {
-            let Some(n) = self.constant_divisor(*b)? else {
-                let v = self.opaque_div_mod(false, *a, *b)?;
-                out.add_term(v, coeff);
-                continue;
-            };
-            let q = self.quotient(*a, &n)?;
-            // div(a, n) = q
-            out.add_term(q, coeff);
-        }
-        for (a, b, coeff) in &expr.mods {
-            let Some(n) = self.constant_divisor(*b)? else {
-                let v = self.opaque_div_mod(true, *a, *b)?;
-                out.add_term(v, coeff);
-                continue;
-            };
-            let q = self.quotient(*a, &n)?;
-            // mod(a, n) = a − n·q
-            let def = self.def(*a)?.clone();
-            out.add_scaled(&def, coeff);
-            out.add_term(q, &-(coeff * &n));
-        }
-        Ok(out)
-    }
-
     /// Assert the permanent bounds of `row` at the current decision level, each with a permanent
-    /// reason (its relation, `lower ≤ Σ terms` or `Σ terms ≤ upper`, over the row's own slack).
-    fn assert_permanent_bounds(&mut self, row: &PermanentRow) -> SolverResult<()> {
+    /// reason: its relation, `lower ≤ Σ terms` or `Σ terms ≤ upper`, over the row's own slack,
+    /// built by verified code (`QuotRow::bound_rels`) and recorded by [`Forms`] as a permanent
+    /// relation.
+    fn assert_permanent_bounds(&mut self, perm: &PermanentRow) -> SolverResult<()> {
         let lra = self.solver.lra_solver_mut();
+        let slack = perm.row.slack();
+        let (lower, upper) = perm.row.bound_rels();
         // A crossing (`Some(_)`) cannot happen: a permanent slack is dedicated to its row,
         // carries only these bounds, and they are consistent.
-        for rel in [
-            Rel::mk_ge(row.terms.clone(), row.lower.clone()),
-            Rel::mk_le(row.terms.clone(), row.upper.clone()),
-        ] {
-            let crossed = lra.assert_rel(&row.slack, Some(row.form), &NormRel::exact(rel), None)?;
+        for n in [lower, upper] {
+            let crossed = lra.assert_rel(&slack, Some(perm.form), &n, None)?;
             debug_assert!(crossed.is_none(), "bound crossed on permanent slack");
         }
         Ok(())
     }
 
-    /// Add a fresh, dedicated slack row `slack = Σ terms` with permanent bounds
-    /// `lower ≤ slack ≤ upper`: they cite no literal and are re-asserted after any backtrack that
-    /// relaxes them.
-    fn add_permanent_row(
-        &mut self,
-        terms: Vec<Mon<Rational>>,
-        lower: Rational,
-        upper: Rational,
-    ) -> SolverResult<()> {
-        let slack = self.vars.fresh_slack()?;
-        let lra = self.solver.lra_solver_mut();
-        let form = lra.basis().num_forms();
-        // `add_relation` only reads the relation's terms; the bounds are asserted separately.
-        lra.add_relation(Rel::mk_eq(terms.clone(), Rational::ZERO), slack)?;
-        let row = PermanentRow {
-            slack,
-            form,
-            terms,
-            lower,
-            upper,
-        };
-        self.assert_permanent_bounds(&row)?;
-        self.permanent_by_level[self.sat_level].push(row);
+    /// Add the rows of new quotients (built by [`Forms`]): each a dedicated slack row
+    /// `slack = Σ terms` with permanent bounds `lower ≤ slack ≤ upper`, which cite no literal and
+    /// are re-asserted after any backtrack that relaxes them.
+    fn add_quot_rows(&mut self, rows: Vec<QuotRow>) -> SolverResult<()> {
+        for row in rows {
+            let lra = self.solver.lra_solver_mut();
+            let form = lra.basis().num_forms();
+            // `add_relation` only reads the relation's terms; the bounds are asserted separately.
+            lra.add_relation(Rel::mk_eq(row.terms().clone(), Rational::ZERO), row.slack())?;
+            let perm = PermanentRow { row, form };
+            self.assert_permanent_bounds(&perm)?;
+            self.permanent_by_level[self.sat_level].push(perm);
+        }
         Ok(())
     }
 
@@ -391,7 +214,7 @@ impl LiraIncrementalState {
         {
             return Ok((slack, Some(k)));
         }
-        let slack = self.vars.fresh_slack()?;
+        let slack = self.forms.fresh_slack()?;
         let lra = self.solver.lra_solver_mut();
         let k = lra.basis().num_forms();
         lra.add_relation(Rel::mk_eq(terms.to_vec(), Rational::ZERO), slack)?;
@@ -414,12 +237,11 @@ impl LiraIncrementalState {
         definition: Option<ArithExpr>,
         report_in_model: bool,
     ) -> SolverResult<VarId> {
-        let var_id = self.defs.len() as VarId;
-        let affine = match definition {
-            Some(def) => self.expr_to_affine(&def)?,
-            None => Affine::var(self.vars.fresh_free(var_id)?),
-        };
-        self.defs.push(affine);
+        // Verified (`Forms::register`): the form has the value of the `VarId`. New quotients'
+        // rows are added after it, in order.
+        let mut rows = Vec::new();
+        let var_id = self.forms.register(definition, &mut rows)?;
+        self.add_quot_rows(rows)?;
         if report_in_model {
             self.model_vars.insert(var_id);
         }
@@ -437,16 +259,12 @@ impl LiraIncrementalState {
         if self.active_lits.contains(&lit) {
             return Ok(());
         }
-        // Normalize `lhs ⋈ rhs` to `(lhs − rhs).terms ⋈ −(lhs − rhs).constant`.
-        let (lhs, rhs, mk): (&ArithExpr, &ArithExpr, RelMk) = match &constraint {
-            ArithConstraint::Leq(l, r) => (l, r, Rel::mk_le),
-            ArithConstraint::Lt(l, r) => (l, r, Rel::mk_lt),
-            ArithConstraint::Eq(l, r) => (l, r, Rel::mk_eq),
-        };
-        let mut diff = self.expr_to_affine(lhs)?;
-        let rhs = self.expr_to_affine(rhs)?;
-        diff.add_scaled(&rhs, &-IBig::ONE);
-        let c = Rational::from(-&diff.constant);
+        // Verified (`Forms::relation`): `lhs ⋈ rhs` becomes the relation
+        // `(lhs − rhs).terms ⋈ −(lhs − rhs).constant` over internal vars, which holds whenever the
+        // constraint does. New quotients' rows are added first, in order.
+        let mut rows = Vec::new();
+        let raw = self.forms.relation(&constraint, lit, &mut rows)?;
+        self.add_quot_rows(rows)?;
 
         self.active_lits.insert(lit);
         self.lits_by_level[self.sat_level].push(lit);
@@ -461,7 +279,7 @@ impl LiraIncrementalState {
         // integers), and its QDelta bound(s) derived (with the δ adjustment for anything left
         // strict). A constraint with no integer solution (e.g. `2x + 2y = 1`) is a conflict on its
         // own: the rational relaxation is feasible and branch-and-bound could diverge.
-        let n = match prepare(mk(diff.monomials(), c), lit)? {
+        let n = match prepare(raw, lit)? {
             Prepared::Holds => return Ok(()),
             Prepared::Conflict(conflict) => {
                 self.set_pending_conflict(conflict);
@@ -501,7 +319,7 @@ impl LiraIncrementalState {
         let mut buckets: DeterministicHashMap<IBig, DeterministicHashSet<VarId>> =
             DeterministicHashMap::new();
         for var_id in &self.model_vars {
-            let v = self.defs[*var_id as usize].eval(&value);
+            let v = self.forms.form(*var_id).eval(&value);
             buckets
                 .entry(v.to_int().value().clone())
                 .or_default()
@@ -683,7 +501,7 @@ impl IncrementalArithSolver for LiraIncrementalState {
     }
 
     fn is_exact(&self) -> bool {
-        self.opaque_divs.is_empty() && self.opaque_mods.is_empty()
+        self.forms.is_exact()
     }
 }
 

@@ -41,7 +41,13 @@ use crate::arithmetic::lp::{ArithResult, Coefficient};
 use crate::egraphs::EgraphTrait;
 use crate::solver_state::SolverState;
 use crate::utils::{DeterministicHashMap, DeterministicHashSet};
+#[cfg(verus_only)]
+use crate::verified::basis::{Def, defs_int, defs_ord};
 use crate::verified::dashu_spec::*;
+#[cfg(verus_only)]
+use crate::verified::lira_forms::{Forms, lemma_wdefs_prefix, slacks_ok, wdefs_hold};
+#[cfg(verus_only)]
+use crate::verified::lira_vars::lira_val;
 use crate::verified::solver_state_spec::*;
 use crate::verified::term_lits::*;
 use crate::verified::term_table::TermTable;
@@ -54,6 +60,8 @@ use sundance_spec::clauses::*;
 #[cfg(verus_only)]
 use sundance_spec::denote::*;
 use sundance_spec::lin::*;
+#[cfg(verus_only)]
+use sundance_spec::rel::rel_holds;
 #[cfg(verus_only)]
 use sundance_spec::semantics::*;
 use sundance_spec::syntax::ArithOp;
@@ -1955,6 +1963,63 @@ impl ArithTranslator {
     /// Every definition holds under `val`.
     pub open spec fn defs_hold(&self, I: Interp, val: spec_fn(nat) -> int) -> bool {
         forall|v: int| 0 <= v < self.len() ==> #[trigger] self.def_holds(I, val, v)
+    }
+
+    /// The definitions hold under `val` exactly when the backend's forms say so (`wdefs_hold`,
+    /// `verified/lira_forms.rs`, over the same definitions), and the values of the `VarId`s'
+    /// terms satisfy them.
+    pub proof fn lemma_wdefs(&self, I: Interp, val: spec_fn(nat) -> int)
+        requires
+            self.inv(),
+        ensures
+            self.defs_hold(I, val) == wdefs_hold(I, self.defs(), val),
+            wdefs_hold(I, self.defs(), self.val(I)),
+    {
+        if self.defs_hold(I, val) {
+            assert forall|v: int| 0 <= v < self.defs().len() implies (#[trigger] self.defs()[v] matches Some(d) ==> lin_val(I, d, val) == val(
+                v as nat,
+            )) by {
+                assert(self.def_holds(I, val, v));
+            }
+        }
+        if wdefs_hold(I, self.defs(), val) {
+            assert forall|v: int| 0 <= v < self.len() implies #[trigger] self.def_holds(I, val, v) by {
+                assert(self.defs()[v] == self.defs()[v]);
+            }
+        }
+        assert forall|v: int| 0 <= v < self.defs().len() implies (#[trigger] self.defs()[v] matches Some(d) ==> lin_val(I, d, self.val(I))
+            == self.val(I)(v as nat)) by {
+            assert(self.def_ok(v));
+        }
+    }
+
+    /// **The literal → relation link.** Let the backend's forms `f` have been registered with
+    /// (a prefix of) the translator's definitions, and let the `k`-th relation they built be for
+    /// the translator's `i`-th constraint (the same constraint and literal). Then in every
+    /// well-formed interpretation in which the literal is true, the relation holds under the
+    /// valuation `lira_val` of the backend's variables, with the `VarId`s valued as their terms,
+    /// for any well-founded, integral definitions `defs` whose slacks are the allocator's slacks
+    /// (`slacks_ok`), such as a `Refutation`'s.
+    pub proof fn lemma_lit_rel(&self, f: &Forms, i: int, k: int, I: Interp, defs: Seq<Def>)
+        requires
+            self.inv(),
+            f.inv(),
+            f.vdefs().is_prefix_of(self.defs()),
+            0 <= i < self.cons().len(),
+            0 <= k < f.links().len(),
+            self.cons()[i] == (f.links()[k].1, f.links()[k].0 as int),
+            wf_interp(self.sig(), I),
+            lit_true(induced(self.sig().dt, I, self.lits()), f.links()[k].0 as int),
+            defs_ord(defs),
+            defs_int(defs),
+            slacks_ok(defs, f.origins()),
+        ensures
+            rel_holds(lira_val(I, self.val(I), f.origins(), defs), f.links()[k].2),
+    {
+        assert(self.con_ok(i));
+        self.lemma_wdefs(I, self.val(I));
+        lemma_wdefs_prefix(I, f.vdefs(), self.defs(), self.val(I));
+        f.lemma_link_val(k, I, self.val(I), defs);
     }
 
     /// **What the translator provides.** If the pushed constraints `idx` (indices into `cons()`)

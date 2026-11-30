@@ -865,7 +865,7 @@ fn dense_from_eqs(nrows: usize, ncols: usize, equations: &Vec<Vec<RBig>>) -> Sol
 }
 
 /// A copy of the terms of a relation.
-fn copy_terms(terms: &Vec<Mon<RBig>>) -> (r: Vec<Mon<RBig>>)
+pub fn copy_terms(terms: &Vec<Mon<RBig>>) -> (r: Vec<Mon<RBig>>)
     ensures
         mons_view(r@) == mons_view(terms@),
 {
@@ -1862,7 +1862,10 @@ impl NormRel {
 
     /// The relation itself, bounded as it is: for a definitional row, whose slack is defined by
     /// these very terms.
-    pub fn exact(rel: Rel<RBig>) -> (r: NormRel) {
+    pub fn exact(rel: Rel<RBig>) -> (r: NormRel)
+        ensures
+            r.raw_s() == rel_view(rel),
+    {
         let bounds = rel.to_qdelta_bounds();
         let ghost raw = rel_view(rel);
         proof {

@@ -115,6 +115,10 @@ pub mod valuation;
 // The internal variables of the incremental backend, and their values in an interpretation.
 #[allow(dead_code, non_snake_case)]
 pub mod lira_vars;
+// The affine forms of the incremental backend's `VarId`s, and the relation of each pushed
+// constraint, which holds whenever the constraint does.
+#[allow(dead_code, non_snake_case)]
+pub mod lira_forms;
 // The Nelson–Oppen trichotomy clause.
 pub mod trichotomy;
 // The yaspar-ir trust layer.
