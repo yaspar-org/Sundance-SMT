@@ -12,7 +12,9 @@ use sundance_smt::config::Args;
 use sundance_smt::preprocess::check_for_function_bool;
 use sundance_smt::solver_state::SolverState;
 use sundance_smt::stats::SolverStats;
-use sundance_smt::theory_check::{NonlinearityCheck, reject_unsupported_theories};
+use sundance_smt::theory_check::{
+    NonlinearityCheck, reject_reserved_names, reject_unsupported_theories,
+};
 use sundance_smt::{debug_println, log};
 use yaspar_ir::ast::alg::{self};
 use yaspar_ir::ast::{Context, LetElim, ObjectAllocatorExt, Repr, Term, Typecheck};
@@ -75,6 +77,10 @@ fn main() -> Result<(), String> {
         .iter()
         .position(|c| matches!(c.repr(), alg::Command::CheckSat | alg::Command::Exit))
         .unwrap_or(commands.len());
+
+    // In a logic without the Ints theory, `Int` and its operators' names are free to declare,
+    // but Sundance would still read them as integer arithmetic.
+    reject_reserved_names(&typed_commands[..in_scope])?;
 
     let assertions: Vec<Term> = typed_commands[..in_scope]
         .iter()
@@ -253,6 +259,7 @@ fn solve_scope(script: &[UntypedCommand], args: &Args) -> Result<(Answer, Solver
         .to_vec()
         .type_check(&mut context)
         .map_err(|e| format!("Error checking typed commands: {e}"))?;
+    reject_reserved_names(&typed_commands)?;
     let mut assertions = vec![];
     for c in &typed_commands {
         match c.repr() {
