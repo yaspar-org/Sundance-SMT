@@ -9,10 +9,12 @@
 //!   them to CaDiCaL with [`Glue::add_buffered`], which calls `cadical_spec::add_clause`;
 //! * external clauses (the propagator, during `solve()`): [`Glue::push_valid`],
 //!   [`Glue::push_proved`] (e-graph conflicts, including the Nelson–Oppen probe
-//!   conflicts, `euf::conflict_clause`; the trichotomies; the lazy datatype lemmas, `dt_lazy`) and
-//!   [`Glue::push_buffered`] (quantifier instances, `instance.rs`), and the admitted choke
-//!   points [`Glue::push_theory`] and [`Glue::push_buffered`], and the Skolemization batch
-//!   [`Glue::push_skolem_batch`]. CaDiCaL pulls them with [`Glue::next_lit`].
+//!   conflicts, `euf::conflict_clause`; the trichotomies; the lazy datatype lemmas, `dt_lazy`;
+//!   the occurs-check conflicts; the arithmetic conflicts, `ArithTranslator::check_backend`),
+//!   [`Glue::push_buffered`] (quantifier instances, `instance.rs`) and the Skolemization batch
+//!   [`Glue::push_skolem_batch`]. CaDiCaL pulls them with [`Glue::next_lit`]. The arithmetic
+//!   conflicts of the backends outside the verified configuration go through
+//!   [`Glue::push_unverified`], whose precondition is `false`.
 //!
 //! The `unsat` answer comes from [`Glue::unsat`], whose postcondition is the top-level
 //! theorem: `unsat_sound(sig0, F, Unsat)`, where [`Glue::new`] fixes `sig0 = ctx_sig(ctx)`
@@ -31,9 +33,9 @@
 //! encapsulation (a Verus `type_invariant` would say the same, but it rejects `&mut` calls
 //! that may unwind, such as `Vec::push`).
 //!
-//! **Admits.** Each clause producer is an `assume` at its choke point, tagged `ADMIT (A…)`
-//! (`VERIFICATION_PLAN.md`). Proving a producer means switching its call
-//! sites to [`Glue::push_valid`], which needs no admit.
+//! **Admits.** None: every clause producer of the verified configuration is proved, so no
+//! choke point `assume`s anything (the last admit, `ADMIT (A3)` of the arithmetic conflicts, is
+//! discharged; `VERIFICATION_PLAN.md`).
 
 use crate::solver_state::SolverState;
 use crate::verified::cadical_spec;
@@ -592,23 +594,20 @@ impl Glue {
         self.push_sound(cache, c);
     }
 
-    /// The theory-lemma choke point (`CustomExternalPropagator::queue_theory_clause`):
-    /// the arithmetic conflicts. (The e-graph conflicts, the Nelson–Oppen trichotomies, the
-    /// datatype lemmas and the occurs-check conflicts are proved: [`Glue::push_proved`].)
-    pub fn push_theory(&mut self, cache: &CNFCache, c: Vec<i32>)
+    /// An arithmetic conflict of a backend outside the verified configuration
+    /// (`CustomExternalPropagator::queue_unverified_clause`): the Z3 backends and the
+    /// from-scratch `Internal` backend. Its precondition is `false`: it is never reached in the
+    /// verified configuration, whose arithmetic backend (`--arithmetic internalincremental`)
+    /// reports proved conflicts ([`Glue::push_proved`], `ArithTranslator::check_backend`).
+    pub fn push_unverified(&mut self, cache: &CNFCache, c: Vec<i32>)
         requires
-            old(self).inv(),
-            old(self).tracks(cache),
+            false,
         ensures
             final(self).inv(),
             final(self).same_top(*old(self)),
             final(self).tracks(cache),
             final(self).base() == old(self).base(),
     {
-        proof {
-            // ADMIT (A3): theory lemmas are valid.
-            assume(valid_clause(self.sig@, cache.lits(), clause_of(c@)));
-        }
         self.push_valid(cache, c);
     }
 

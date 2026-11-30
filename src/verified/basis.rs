@@ -1475,9 +1475,16 @@ pub struct Reasons {
     trail: Vec<Undo>,
     /// The relations of every permanent bound asserted so far.
     perms: Ghost<Set<RelV<Var>>>,
+    /// The literal and the relation of every literal reason asserted so far.
+    lits: Ghost<Set<(i32, RelV<Var>)>>,
     /// The conflict of the last infeasible relaxation or branch-and-bound search, while the
     /// bounds are those it was found for.
     last: Option<Vec<BoundRef>>,
+}
+
+/// A literal reason's literal and relation are among the literal reasons asserted, `lits`.
+spec fn lit_known(r: Reason, lits: Set<(i32, RelV<Var>)>) -> bool {
+    r.why matches Why::Lit(l) ==> lits.contains((l, r.rel@))
 }
 
 /// The `Q_δ` value `x` satisfies the `side` bound `b` (an absent bound is satisfied).
@@ -1737,17 +1744,20 @@ proof fn lemma_covered_holds(r: Reason, b: Option<QDelta>, cites: Seq<(i32, RelV
 /// Account for the bound `b` with reason `r` in the conflict clause: insert the negation of a
 /// literal reason and cite it; an error for a bound with no reason.
 #[allow(unused_variables)]  // `p` is used in proofs only
-fn cite(clause: &mut Vec<i32>, cites: Ghost<Cites>, r: &Reason, b: &Option<QDelta>, p: Ghost<Set<RelV<Var>>>) -> (res: SolverResult<
-    Ghost<Cites>,
->)
+fn cite(clause: &mut Vec<i32>, cites: Ghost<Cites>, r: &Reason, b: &Option<QDelta>, p: Ghost<Set<RelV<Var>>>, lits: Ghost<
+    Set<(i32, RelV<Var>)>,
+>) -> (res: SolverResult<Ghost<Cites>>)
     requires
         sorted_strict(old(clause)@),
         cites_in(cites@, old(clause)@),
         only_cited(cites@, old(clause)@),
         reason_wf(*r, p@),
+        lit_known(*r, lits@),
+        forall|k: int| 0 <= k < cites@.len() ==> lits@.contains(#[trigger] cites@[k]),
     ensures
         res matches Ok(c2) ==> sorted_strict(final(clause)@) && cites_in(c2@, final(clause)@) && only_cited(c2@, final(clause)@)
             && covered(*r, *b, c2@) && cites@.is_prefix_of(c2@),
+        res matches Ok(c2) ==> forall|k: int| 0 <= k < c2@.len() ==> lits@.contains(#[trigger] c2@[k]),
 {
     match &r.why {
         Why::Untracked => {
@@ -1769,6 +1779,11 @@ fn cite(clause: &mut Vec<i32>, cites: Ghost<Cites>, r: &Reason, b: &Option<QDelt
                 }
                 assert(c2@[cites@.len() as int] == (*l, r.rel@));
                 assert(cites@.is_prefix_of(c2@));
+                assert forall|k: int| 0 <= k < c2@.len() implies lits@.contains(#[trigger] c2@[k]) by {
+                    if k < cites@.len() {
+                        assert(c2@[k] == cites@[k]);
+                    }
+                }
                 assert forall|j: int| 0 <= j < clause@.len() implies is_cited(c2@, #[trigger] clause@[j]) by {
                     let z = clause@[j];
                     assert(clause@.contains(z));
@@ -1900,7 +1915,8 @@ pub enum Prepared {
 pub fn prepare(raw: Rel<RBig>, lit: i32) -> (r: SolverResult<Prepared>)
     ensures
         r matches Ok(Prepared::Bounds(n)) ==> n.raw_s() == rel_view(raw),
-        r matches Ok(Prepared::Conflict(c)) ==> c.cites_s() == seq![(lit, rel_view(raw))],
+        r matches Ok(Prepared::Conflict(c)) ==> c.cites_s() == seq![(lit, rel_view(raw))] && c.defs_s() == Seq::<Def>::empty()
+            && c.perms_s() == Set::<RelV<Var>>::empty(),
 {
     if lit == 0 || lit == i32::MIN {
         return Err(solver_error("lira-inc: a constraint's literal is 0 or i32::MIN"));
@@ -2030,6 +2046,37 @@ impl Refutation {
         &self.clause
     }
 
+    /// What a refutation guarantees (`Self::lemma_sound` and `Self::lemma_defs`), for exec
+    /// code. Does nothing.
+    #[inline(always)]
+    pub fn facts(&self)
+        ensures
+            forall|k: int| 0 <= k < self.cites_s().len() ==> (#[trigger] self.cites_s()[k]).0 != 0 && self.cites_s()[k].0 != i32::MIN
+                && self.clause_s().contains(neg(self.cites_s()[k].0)),
+            only_cited(self.cites_s(), self.clause_s()),
+            refutes(self.defs_s(), self.perms_s(), self.cites_s()),
+            defs_ord(self.defs_s()),
+            defs_int(self.defs_s()),
+    {
+        proof {
+            use_type_invariant(self);
+        }
+    }
+
+    /// A copy.
+    pub fn copy(&self) -> (r: Refutation)
+        ensures
+            r.clause_s() == self.clause_s(),
+            r.cites_s() == self.cites_s(),
+            r.defs_s() == self.defs_s(),
+            r.perms_s() == self.perms_s(),
+    {
+        proof {
+            use_type_invariant(self);
+        }
+        Refutation { clause: crate::verified::clause_buf::clone_clause(&self.clause), cites: self.cites, defs: self.defs, perms: self.perms }
+    }
+
     /// The conflict of one literal whose relation has no integer solution.
     #[allow(unused_variables)]  // `raw` is used in proofs only
     fn single(lit: i32, raw: Ghost<RelV<Var>>) -> (r: Refutation)
@@ -2038,6 +2085,8 @@ impl Refutation {
             forall|y: spec_fn(Var) -> Rat| val_wf(y) && int_val(y) ==> !#[trigger] rel_holds(y, raw@),
         ensures
             r.cites_s() == seq![(lit, raw@)],
+            r.defs_s() == Seq::<Def>::empty(),
+            r.perms_s() == Set::<RelV<Var>>::empty(),
     {
         let mut clause = Vec::new();
         clause.push(-lit);
@@ -2200,6 +2249,29 @@ impl Basis {
             )
         &&& forall|k: int| 0 <= k < self.rs.trail@.len() ==> undo_ok(#[trigger] self.rs.trail@[k], defs, vars, p, n)
         &&& self.rs.last is Some ==> self.br.nodes@.len() == 0 && self.int_infeasible(self.rs.last->Some_0@)
+        &&& self.lits_known()
+    }
+
+    /// Every literal reason, of a record or of a trail entry, is among those asserted
+    /// ([`Self::lit_rels`]).
+    spec fn lits_known(&self) -> bool {
+        let l = self.rs.lits@;
+        &&& forall|i: int| 0 <= i < self.rs.lower@.len() ==> lit_known(#[trigger] self.rs.lower@[i], l)
+        &&& forall|i: int| 0 <= i < self.rs.upper@.len() ==> lit_known(#[trigger] self.rs.upper@[i], l)
+        &&& forall|k: int| 0 <= k < self.rs.trail@.len() ==> lit_known((#[trigger] self.rs.trail@[k]).reason, l)
+    }
+
+    /// The literal and the relation of every literal reason asserted so far: only
+    /// [`Self::assert_rel`] adds to them. Every literal a conflict clause cites is one of them,
+    /// with its relation.
+    pub closed spec fn lit_rels(&self) -> Set<(i32, RelV<Var>)> {
+        self.rs.lits@
+    }
+
+    /// The permanent relations and the literal reasons asserted are those of `old`.
+    pub open spec fn claims_kept(&self, old: &Basis) -> bool {
+        &&& self.perms() == old.perms()
+        &&& self.lit_rels() == old.lit_rels()
     }
 
     /// The reasons are kept when nothing they depend on changes (the conflict, if kept, is one
@@ -2211,6 +2283,7 @@ impl Basis {
             b1.rs.upper == b0.rs.upper,
             b1.rs.trail == b0.rs.trail,
             b1.rs.perms == b0.rs.perms,
+            b1.rs.lits == b0.rs.lits,
             b0.defs().is_prefix_of(b1.defs()),
             b0.vars_s().is_prefix_of(b1.vars_s()),
             b1.vinfo().len() == b0.vinfo().len(),
@@ -2285,6 +2358,7 @@ impl Basis {
             b1.rs.upper@[b0.vinfo().len() as int].why is Untracked,
             b1.rs.trail == b0.rs.trail,
             b1.rs.perms == b0.rs.perms,
+            b1.rs.lits == b0.rs.lits,
             b1.rs.last is None,
         ensures
             b1.rs_ok(),
@@ -2325,6 +2399,17 @@ impl Basis {
             assert(undo_ok(e, b0.defs(), b0.vars_s(), p, n0));
             assert(b1.vars_s()[e.idx as int] == b0.vars_s()[e.idx as int]);
             lemma_justifies_prefix(b0.defs(), b1.defs(), b0.vars_s()[e.idx as int], e.side, e.bound, e.reason);
+        }
+        let l = b1.rs.lits@;
+        assert forall|i: int| 0 <= i < b1.rs.lower@.len() implies lit_known(#[trigger] b1.rs.lower@[i], l) by {
+            if i < n0 {
+                assert(lit_known(b0.rs.lower@[i], l));
+            }
+        }
+        assert forall|i: int| 0 <= i < b1.rs.upper@.len() implies lit_known(#[trigger] b1.rs.upper@[i], l) by {
+            if i < n0 {
+                assert(lit_known(b0.rs.upper@[i], l));
+            }
         }
     }
 
@@ -2496,6 +2581,7 @@ impl Basis {
             b1.rs.upper == b0.rs.upper,
             b1.rs.trail == b0.rs.trail,
             b1.rs.perms == b0.rs.perms,
+            b1.rs.lits == b0.rs.lits,
             b1.rs.last is Some ==> b1.br.nodes@.len() == 0 && b1.int_infeasible(b1.rs.last->Some_0@),
         ensures
             b1.inv(),
@@ -2517,6 +2603,7 @@ impl Basis {
             old(self).depth() == 0,
             idx < old(self).vinfo().len(),
             reason_wf(reason, old(self).rs.perms@),
+            lit_known(reason, old(self).rs.lits@),
             justifies(old(self).defs(), old(self).vars_s()[idx as int], side, Some(*val), reason),
         ensures
             final(self).inv(),
@@ -2525,6 +2612,7 @@ impl Basis {
             final(self).nforms() == old(self).nforms(),
             final(self).depth() == 0,
             final(self).rs.perms == old(self).rs.perms,
+            final(self).rs.lits == old(self).rs.lits,
     {
         proof {
             reveal(Basis::rs_ok);
@@ -2624,6 +2712,36 @@ impl Basis {
                         assert(self.rs.trail@[k] == e);
                     }
                 }
+                // Every literal reason is still a known one: the new reason is, and the old one
+                // moved to the trail.
+                let l = self.rs.lits@;
+                assert(lit_known(e.reason, l)) by {
+                    if lower {
+                        assert(lit_known(b0.rs.lower@[i], l));
+                    } else {
+                        assert(lit_known(b0.rs.upper@[i], l));
+                    }
+                }
+                assert forall|j: int| 0 <= j < self.rs.lower@.len() implies lit_known(#[trigger] self.rs.lower@[j], l) by {
+                    if j != i || !lower {
+                        assert(self.rs.lower@[j] == b0.rs.lower@[j]);
+                        assert(lit_known(b0.rs.lower@[j], l));
+                    }
+                }
+                assert forall|j: int| 0 <= j < self.rs.upper@.len() implies lit_known(#[trigger] self.rs.upper@[j], l) by {
+                    if j != i || lower {
+                        assert(self.rs.upper@[j] == b0.rs.upper@[j]);
+                        assert(lit_known(b0.rs.upper@[j], l));
+                    }
+                }
+                assert forall|k: int| 0 <= k < self.rs.trail@.len() implies lit_known((#[trigger] self.rs.trail@[k]).reason, l) by {
+                    if k < b0.rs.trail@.len() {
+                        assert(self.rs.trail@[k] == b0.rs.trail@[k]);
+                        assert(lit_known(b0.rs.trail@[k].reason, l));
+                    } else {
+                        assert(self.rs.trail@[k] == e);
+                    }
+                }
                 assert(self.rs_ok());
                 Self::lemma_frame(&b0, self);
             }
@@ -2656,6 +2774,7 @@ impl Basis {
         requires
             old(self).inv(),
         ensures
+            final(self).claims_kept(old(self)),
             final(self).inv(),
             final(self).defs() == old(self).defs(),
             final(self).vars_s() == old(self).vars_s(),
@@ -2692,6 +2811,7 @@ impl Basis {
     /// is skipped. Verified: every bound asserted is justified by `n`'s relation. An error if a
     /// branch-and-bound search is open, if the variable does not stand for the terms, if the
     /// literal is `0` or `i32::MIN`, or if a crossed bound has no reason.
+    #[allow(unused_variables)]  // the literal is recorded in ghost state only
     pub fn assert_rel(&mut self, idx: usize, form: Option<usize>, n: &NormRel, lit: Option<i32>, level: usize) -> (r: SolverResult<
         Option<Refutation>,
     >)
@@ -2705,6 +2825,14 @@ impl Basis {
             old(self).perms().subset_of(final(self).perms()),
             r is Ok && lit is None ==> final(self).perms().contains(n.raw_s()),
             r matches Ok(Some(c)) ==> c.defs_s() == final(self).defs() && c.perms_s() == final(self).perms(),
+            // Only the reason given is added.
+            lit is Some ==> final(self).perms() == old(self).perms(),
+            lit is None ==> final(self).perms().subset_of(old(self).perms().insert(n.raw_s())),
+            old(self).lit_rels().subset_of(final(self).lit_rels()),
+            lit matches Some(l) ==> final(self).lit_rels().subset_of(old(self).lit_rels().insert((l, n.raw_s()))),
+            lit is None ==> final(self).lit_rels() == old(self).lit_rels(),
+            r matches Ok(Some(c)) ==> forall|k: int|
+                0 <= k < c.cites_s().len() ==> final(self).lit_rels().contains(#[trigger] c.cites_s()[k]),
     {
         if self.br.nodes.len() > 0 {
             return Err(solver_error("assert bound: a branch-and-bound search is open"));
@@ -2767,6 +2895,29 @@ impl Basis {
                     self.vinfo().len(),
                 ) by {
                     assert(undo_ok(b0.rs.trail@[k], b0.defs(), b0.vars_s(), p0, b0.vinfo().len()));
+                }
+                assert(self.defs() =~= b0.defs());
+                assert(self.rs_ok());
+                assert(self.inv()) by {
+                    reveal(Basis::br_ok);
+                }
+            }
+        }
+        if let Some(l) = lit {
+            let ghost b0 = *self;
+            self.rs.lits = Ghost(self.rs.lits@.insert((l, raw)));
+            proof {
+                reveal(Basis::rs_ok);
+                let l0 = b0.rs.lits@;
+                let l1 = self.rs.lits@;
+                assert forall|i: int| 0 <= i < self.rs.lower@.len() implies lit_known(#[trigger] self.rs.lower@[i], l1) by {
+                    assert(lit_known(b0.rs.lower@[i], l0));
+                }
+                assert forall|i: int| 0 <= i < self.rs.upper@.len() implies lit_known(#[trigger] self.rs.upper@[i], l1) by {
+                    assert(lit_known(b0.rs.upper@[i], l0));
+                }
+                assert forall|k: int| 0 <= k < self.rs.trail@.len() implies lit_known((#[trigger] self.rs.trail@[k]).reason, l1) by {
+                    assert(lit_known(b0.rs.trail@[k].reason, l0));
                 }
                 assert(self.defs() =~= b0.defs());
                 assert(self.rs_ok());
@@ -2895,6 +3046,7 @@ impl Basis {
             old(self).depth() == 0,
             idx < old(self).vinfo().len(),
             lit matches Some(l) ==> l != 0 && l != i32::MIN,
+            lit matches Some(l) ==> old(self).lit_rels().contains((l, raw@)),
             lit is None ==> old(self).perms().contains(raw@),
             forall|y: spec_fn(Var) -> Rat|
                 val_wf(y) && int_val(y) && defs_hold(old(self).defs(), y) && rel_holds(y, raw@) ==> #[trigger] side_sat(
@@ -2909,7 +3061,10 @@ impl Basis {
             final(self).nforms() == old(self).nforms(),
             final(self).depth() == 0,
             final(self).perms() == old(self).perms(),
+            final(self).lit_rels() == old(self).lit_rels(),
             r matches Ok(Some(c)) ==> c.defs_s() == final(self).defs() && c.perms_s() == final(self).perms(),
+            r matches Ok(Some(c)) ==> forall|k: int|
+                0 <= k < c.cites_s().len() ==> final(self).lit_rels().contains(#[trigger] c.cites_s()[k]),
     {
         proof {
             reveal(Basis::rs_ok);
@@ -2949,6 +3104,12 @@ impl Basis {
             proof {
                 self.lemma_crossing(idx as int, side, *v, lit, raw@, clause@, cites);
                 lemma_defs_ord(self.defs(), self.vars_s(), self.seen_s());
+                // Both cites are known literal reasons.
+                assert(self.lits_known());
+                if opp.why is Lit {
+                    assert(lit_known(*opp, self.rs.lits@));
+                }
+                assert forall|k: int| 0 <= k < cites.len() implies self.lit_rels().contains(#[trigger] cites[k]) by {}
             }
             return Ok(Some(Refutation { clause, cites: Ghost(cites), defs: Ghost(self.defs()), perms: Ghost(self.rs.perms@) }));
         }
@@ -3079,6 +3240,7 @@ impl Basis {
             final(self).defs() == old(self).defs(),
             final(self).vars_s() == old(self).vars_s(),
             final(self).nforms() == old(self).nforms(),
+            final(self).claims_kept(old(self)),
     {
         let ghost b00 = *self;
         loop
@@ -3087,6 +3249,7 @@ impl Basis {
                 self.defs() == b00.defs(),
                 self.vars_s() == b00.vars_s(),
                 self.nforms() == b00.nforms(),
+                self.claims_kept(&b00),
             decreases self.rs.trail@.len(),
         {
             let n = self.rs.trail.len();
@@ -3164,6 +3327,27 @@ impl Basis {
                 assert forall|k: int| 0 <= k < self.rs.trail@.len() implies undo_ok(#[trigger] self.rs.trail@[k], defs, vars, p, nn) by {
                     assert(self.rs.trail@[k] == b0.rs.trail@[k]);
                 }
+                // The restored reason was a known one, on the trail.
+                let l = self.rs.lits@;
+                assert(lit_known(r0, l)) by {
+                    assert(lit_known(b0.rs.trail@[n - 1].reason, l));
+                }
+                assert forall|j: int| 0 <= j < self.rs.lower@.len() implies lit_known(#[trigger] self.rs.lower@[j], l) by {
+                    if j != i || !(side is Lower) {
+                        assert(self.rs.lower@[j] == b0.rs.lower@[j]);
+                        assert(lit_known(b0.rs.lower@[j], l));
+                    }
+                }
+                assert forall|j: int| 0 <= j < self.rs.upper@.len() implies lit_known(#[trigger] self.rs.upper@[j], l) by {
+                    if j != i || !(side is Upper) {
+                        assert(self.rs.upper@[j] == b0.rs.upper@[j]);
+                        assert(lit_known(b0.rs.upper@[j], l));
+                    }
+                }
+                assert forall|k: int| 0 <= k < self.rs.trail@.len() implies lit_known((#[trigger] self.rs.trail@[k]).reason, l) by {
+                    assert(self.rs.trail@[k] == b0.rs.trail@[k]);
+                    assert(lit_known(b0.rs.trail@[k].reason, l));
+                }
                 assert(self.rs_ok());
                 Self::lemma_frame(&b0, self);
             }
@@ -3176,6 +3360,7 @@ impl Basis {
         requires
             old(self).inv(),
         ensures
+            final(self).claims_kept(old(self)),
             final(self).inv(),
             final(self).defs() == old(self).defs(),
             final(self).vars_s() == old(self).vars_s(),
@@ -3238,6 +3423,7 @@ impl Basis {
         ensures
             r matches Ok(c) ==> c.defs_s() == self.defs() && c.perms_s() == self.perms(),
             r is Ok ==> self.last_s() is Some,
+            r matches Ok(c) ==> forall|k: int| 0 <= k < c.cites_s().len() ==> self.lit_rels().contains(#[trigger] c.cites_s()[k]),
     {
         let c = match &self.rs.last {
             Some(c) => c,
@@ -3251,6 +3437,7 @@ impl Basis {
         let mut clause: Vec<i32> = Vec::new();
         let mut cites: Ghost<Seq<(i32, RelV<Var>)>> = Ghost(Seq::empty());
         let ghost p = self.rs.perms@;
+        let ghost ls = self.rs.lits@;
         proof {
             reveal(Basis::rs_ok);
         }
@@ -3262,6 +3449,8 @@ impl Basis {
                 self.rs.last->Some_0@ == c@,
                 self.depth() == 0,
                 p == self.rs.perms@,
+                ls == self.rs.lits@,
+                forall|q: int| 0 <= q < cites@.len() ==> ls.contains(#[trigger] cites@[q]),
                 k <= c@.len(),
                 hints@.len() == c@.len(),
                 sorted_strict(clause@),
@@ -3283,11 +3472,13 @@ impl Basis {
             proof {
                 reveal(Basis::rs_ok);
                 assert(self.vinfo().len() == self.rs.lower@.len());
+                assert(lit_known(self.rs.lower@[i as int], ls));
+                assert(lit_known(self.rs.upper@[i as int], ls));
             }
             let ghost c0 = cites@;
-            cites = cite(&mut clause, cites, &self.rs.lower[i], &self.variables[i].bounds.lower, Ghost(p))?;
+            cites = cite(&mut clause, cites, &self.rs.lower[i], &self.variables[i].bounds.lower, Ghost(p), Ghost(ls))?;
             let ghost c1 = cites@;
-            cites = cite(&mut clause, cites, &self.rs.upper[i], &self.variables[i].bounds.upper, Ghost(p))?;
+            cites = cite(&mut clause, cites, &self.rs.upper[i], &self.variables[i].bounds.upper, Ghost(p), Ghost(ls))?;
             proof {
                 assert(c0.is_prefix_of(cites@));
                 assert forall|q: int|
@@ -3549,6 +3740,7 @@ impl Basis {
         requires
             old(self).inv(),
         ensures
+            final(self).claims_kept(old(self)),
             final(self).inv(),
             final(self).same_but_vals(old(self)),
             final(self).fresh() == old(self).fresh(),
@@ -3607,6 +3799,7 @@ impl Basis {
         requires
             old(self).inv(),
         ensures
+            final(self).claims_kept(old(self)),
             final(self).inv(),
             final(self).defs() == old(self).defs(),
             final(self).vars_s() == old(self).vars_s(),
@@ -3833,6 +4026,7 @@ impl Basis {
         requires
             old(self).inv(),
         ensures
+            final(self).claims_kept(old(self)),
             final(self).inv(),
             final(self).fresh(),
             final(self).same_but_vals(old(self)),
@@ -3929,6 +4123,7 @@ impl Basis {
         requires
             old(self).inv(),
         ensures
+            final(self).claims_kept(old(self)),
             final(self).inv(),
             final(self).fresh(),
             final(self).same_but_vals(old(self)),
@@ -4360,6 +4555,10 @@ impl Basis {
         ensures
             r matches Ok(b) ==> (kind is Sparse ==> b.inv() && b.fresh()) && b.nr() == basic_info@.len() && b.nc()
                 == non_basic_info@.len() && b.nforms() == 0,
+            // Nothing is asserted yet, and the slacks of the definitions are the basic variables.
+            r matches Ok(b) ==> b.perms() == Set::<RelV<Var>>::empty() && b.lit_rels() == Set::<(i32, RelV<Var>)>::empty(),
+            r matches Ok(b) ==> b.defs().len() == basic_info@.len() && forall|k: int|
+                0 <= k < b.defs().len() ==> (#[trigger] b.defs()[k]).0 == basic_info@[k].var,
     {
         let mut basic_vars: Vec<Var> = Vec::new();
         let mut i: usize = 0;
@@ -4421,6 +4620,9 @@ impl Basis {
         ensures
             r matches Ok(b) ==> (kind is Sparse ==> b.inv()) && b.nr() == basic_vars@.len() && b.nc() == non_basic_vars@.len()
                 && b.nforms() == 0 && b.vars_s() == non_basic_vars@ + basic_vars@,
+            r matches Ok(b) ==> b.perms() == Set::<RelV<Var>>::empty() && b.lit_rels() == Set::<(i32, RelV<Var>)>::empty(),
+            r matches Ok(b) ==> b.defs().len() == basic_vars@.len() && forall|k: int|
+                0 <= k < b.defs().len() ==> (#[trigger] b.defs()[k]).0 == basic_vars@[k],
     {
         let nrows = basic_vars.len();
         let ncols = non_basic_vars.len();
@@ -4526,7 +4728,7 @@ impl Basis {
                         variables,
                         vals_fresh: false,
                         br: Branching::empty(),
-                        rs: Reasons { lower: untracked(nv), upper: untracked(nv), trail: Vec::new(), perms: Ghost(Set::empty()), last: None },
+                        rs: Reasons { lower: untracked(nv), upper: untracked(nv), trail: Vec::new(), perms: Ghost(Set::empty()), lits: Ghost(Set::empty()), last: None },
                     },
                 );
             },
@@ -4613,7 +4815,7 @@ impl Basis {
             variables,
             vals_fresh: false,
             br: Branching::empty(),
-            rs: Reasons { lower: untracked(nv), upper: untracked(nv), trail: Vec::new(), perms: Ghost(Set::empty()), last: None },
+            rs: Reasons { lower: untracked(nv), upper: untracked(nv), trail: Vec::new(), perms: Ghost(Set::empty()), lits: Ghost(Set::empty()), last: None },
         };
         proof {
             reveal(Basis::rs_ok);
@@ -4691,6 +4893,7 @@ impl Basis {
         requires
             old(self).inv(),
         ensures
+            final(self).claims_kept(old(self)),
             final(self).inv(),
             final(self).defs() == old(self).defs(),
             final(self).nforms() == old(self).nforms(),
@@ -4814,6 +5017,7 @@ impl Basis {
         requires
             old(self).inv(),
         ensures
+            final(self).claims_kept(old(self)),
             final(self).inv(),
             r is Ok ==> final(self).defs() == old(self).defs().push((slack, mons_view(terms@)))
                 && final(self).nforms() == old(self).nforms() + 1
@@ -5187,6 +5391,7 @@ impl Basis {
         requires
             old(self).inv(),
         ensures
+            final(self).claims_kept(old(self)),
             final(self).inv(),
             final(self).defs() == old(self).defs(),
             final(self).vars_s() == old(self).vars_s(),
@@ -5393,6 +5598,7 @@ impl Basis {
             s.vars_g().is_prefix_of(old(self).vars_s()),
             s.defs_g().is_prefix_of(old(self).defs()),
         ensures
+            final(self).claims_kept(old(self)),
             final(self).inv(),
             final(self).defs() == old(self).defs(),
             final(self).vars_s() == old(self).vars_s(),
@@ -5631,6 +5837,7 @@ impl Basis {
         requires
             old(self).inv(),
         ensures
+            final(self).claims_kept(old(self)),
             final(self).inv(),
             final(self).defs() == old(self).defs(),
             final(self).vars_s() == old(self).vars_s(),
@@ -5716,6 +5923,7 @@ impl Basis {
         requires
             old(self).inv(),
         ensures
+            final(self).claims_kept(old(self)),
             final(self).inv(),
             final(self).defs() == old(self).defs(),
             final(self).vars_s() == old(self).vars_s(),
@@ -5917,6 +6125,7 @@ impl Basis {
         requires
             old(self).inv(),
         ensures
+            final(self).claims_kept(old(self)),
             final(self).inv(),
             final(self).defs() == old(self).defs(),
             final(self).vars_s() == old(self).vars_s(),
@@ -6022,6 +6231,7 @@ impl Basis {
         requires
             old(self).inv(),
         ensures
+            final(self).claims_kept(old(self)),
             final(self).inv(),
             final(self).defs() == old(self).defs(),
             final(self).vars_s() == old(self).vars_s(),
@@ -6053,6 +6263,7 @@ impl Basis {
         requires
             old(self).inv(),
         ensures
+            final(self).claims_kept(old(self)),
             final(self).inv(),
             final(self).defs() == old(self).defs(),
             final(self).vars_s() == old(self).vars_s(),
@@ -6183,6 +6394,7 @@ impl Basis {
         requires
             old(self).inv(),
         ensures
+            final(self).claims_kept(old(self)),
             final(self).inv(),
             final(self).defs() == old(self).defs(),
             final(self).vars_s() == old(self).vars_s(),

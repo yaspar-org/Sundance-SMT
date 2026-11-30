@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::arithmetic::incremental_solver::PartialCheckResult;
-use crate::arithmetic::incremental_solver::translation::ArithTranslator;
+use crate::arithmetic::incremental_solver::translation::{
+    ArithTranslator, CheckOutcome, PartialOutcome,
+};
 use crate::arithmetic::lia::config::SolverConfig;
 use crate::arithmetic::lp::{ArithResult, ArithSolver, check_integer_constraints_satisfiable};
 use crate::arithmetic::nelsonoppen::nelson_oppen_trichotomy;
@@ -130,12 +132,25 @@ impl<'a> CustomExternalPropagator<'a> {
         let Some(arith) = self.arith.as_mut() else {
             return;
         };
-        match arith.check_partial_trail() {
-            PartialCheckResult::Unchanged => {}
-            PartialCheckResult::Sat => {
+        match arith.check_partial_trail(self.solver_state) {
+            PartialOutcome::Result(PartialCheckResult::Unchanged) => {}
+            PartialOutcome::Result(PartialCheckResult::Sat) => {
                 self.stats.arith_checks += 1;
             }
-            PartialCheckResult::Unsat(clause) => {
+            // A conflict of the verified incremental backend, proved valid.
+            PartialOutcome::Proved(clause) => {
+                self.stats.arith_checks += 1;
+                debug_println!(
+                    21,
+                    0,
+                    "PROPAGATOR: Partial arithmetic inconsistency detected: {:?}",
+                    clause.get(0)
+                );
+                self.queue_proved_clause(&clause, Theory::QfLia);
+                self.stats.conflicts += 1;
+            }
+            // Another backend's conflict (outside the verified configuration).
+            PartialOutcome::Result(PartialCheckResult::Unsat(clause)) => {
                 self.stats.arith_checks += 1;
                 debug_println!(
                     21,
@@ -143,7 +158,7 @@ impl<'a> CustomExternalPropagator<'a> {
                     "PROPAGATOR: Partial arithmetic inconsistency detected: {:?}",
                     clause
                 );
-                self.queue_theory_clause(clause, Theory::QfLia);
+                self.queue_unverified_clause(clause, Theory::QfLia);
                 self.stats.conflicts += 1;
             }
         }
@@ -306,13 +321,17 @@ impl<'a> CustomExternalPropagator<'a> {
         }
     }
 
-    /// The theory-lemma choke point: records the lemma's proof step and queues it.
-    fn queue_theory_clause(&mut self, clause: Vec<i32>, theory: Theory) {
+    /// Queue an arithmetic conflict of a backend outside the verified configuration (the Z3
+    /// backends, the from-scratch `Internal` backend), with its proof step. `Glue::push_unverified`
+    /// requires `false`: this is never reached with the default `--arithmetic`, whose conflicts
+    /// are proved (`queue_proved_clause`).
+    fn queue_unverified_clause(&mut self, clause: Vec<i32>, theory: Theory) {
         let mut proof_tracer = self.proof_tracer.borrow_mut();
         proof_tracer.add_theory_clause(&clause, theory);
         proof_tracer.register_clause_for_cadical_callback(&clause);
         drop(proof_tracer);
-        self.glue.push_theory(&self.solver_state.cnf_cache, clause);
+        self.glue
+            .push_unverified(&self.solver_state.cnf_cache, clause);
     }
 
     /// Queue the proved clause of a one-clause buffer (an e-graph conflict, a trichotomy, a
@@ -745,26 +764,42 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
             self.arith = Some(arith);
             result
         } else {
-            check_integer_constraints_satisfiable(
+            CheckOutcome::Result(check_integer_constraints_satisfiable(
                 &self.arithmetic,
                 model,
                 self.solver_state,
                 &self.lia_config,
-            )
+            ))
         };
         self.sync_new_vars();
+        let arith_result = match arith_result {
+            // A conflict of the verified incremental backend, proved valid.
+            CheckOutcome::Proved(clause) => {
+                debug_println!(
+                    21,
+                    0,
+                    "PROPAGATOR: Arithmetic inconsistency detected: {:?}",
+                    clause.get(0)
+                );
+                self.queue_proved_clause(&clause, Theory::QfLia);
+                self.stats.conflicts += 1;
+                return false;
+            }
+            CheckOutcome::Result(result) => result,
+        };
 
         match arith_result {
             ArithResult::Unsat(arithmetic_literals, arith_stats) => {
                 self.stats.arith.accumulate(&arith_stats);
                 {
+                    // Another backend's conflict (outside the verified configuration).
                     debug_println!(
                         21,
                         0,
                         "PROPAGATOR: Arithmetic inconsistency detected: {:?}",
                         arithmetic_literals
                     );
-                    self.queue_theory_clause(arithmetic_literals, Theory::QfLia);
+                    self.queue_unverified_clause(arithmetic_literals, Theory::QfLia);
                     self.stats.conflicts += 1;
                     return false;
                 }

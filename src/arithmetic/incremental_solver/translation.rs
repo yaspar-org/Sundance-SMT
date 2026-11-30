@@ -7,4 +7,4 @@
 //!
 //! The translator is verified: it lives in [`crate::verified::translation`].
 
-pub use crate::verified::translation::ArithTranslator;
+pub use crate::verified::translation::{ArithTranslator, CheckOutcome, PartialOutcome};

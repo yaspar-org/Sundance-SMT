@@ -576,12 +576,28 @@ impl QuotRow {
     }
 
     /// The row's slack.
-    pub fn slack(&self) -> Var {
+    pub closed spec fn slack_s(&self) -> Var {
         self.slack
     }
 
+    /// The row's slack.
+    pub fn slack(&self) -> (r: Var)
+        ensures
+            r == self.slack_s(),
+    {
+        self.slack
+    }
+
+    /// The row's terms (the slack's definition), as relation terms.
+    pub closed spec fn terms_s(&self) -> Seq<(Var, Rat)> {
+        mons_view(self.terms@)
+    }
+
     /// The row's terms (the slack's definition).
-    pub fn terms(&self) -> &Vec<Mon<RBig>> {
+    pub fn terms(&self) -> (r: &Vec<Mon<RBig>>)
+        ensures
+            mons_view(r@) == self.terms_s(),
+    {
         &self.terms
     }
 
@@ -598,9 +614,35 @@ impl QuotRow {
     }
 }
 
-/// Both relations of every row are in `perms`.
-pub open spec fn rows_ok(rows: Seq<QuotRow>, perms: Set<RelV<Var>>) -> bool {
-    forall|i: int| 0 <= i < rows.len() ==> perms.contains((#[trigger] rows[i]).lower_s()) && perms.contains(rows[i].upper_s())
+/// `v` is allocated as a slack.
+pub open spec fn slack_alloc(o: Map<usize, Origin>, v: Var) -> bool {
+    o.contains_key(v.id) && o[v.id] is Slack
+}
+
+/// Both relations of every row are in `perms`, and its slack is allocated as a slack.
+pub open spec fn rows_ok(rows: Seq<QuotRow>, perms: Set<RelV<Var>>, o: Map<usize, Origin>) -> bool {
+    forall|i: int|
+        0 <= i < rows.len() ==> perms.contains((#[trigger] rows[i]).lower_s()) && perms.contains(rows[i].upper_s()) && slack_alloc(
+            o,
+            rows[i].slack_s(),
+        )
+}
+
+/// `rows_ok` survives more permanent relations and more allocated variables.
+pub proof fn lemma_rows_ok_mono(rows: Seq<QuotRow>, p1: Set<RelV<Var>>, p2: Set<RelV<Var>>, o1: Map<usize, Origin>, o2: Map<usize, Origin>)
+    requires
+        rows_ok(rows, p1, o1),
+        p1.subset_of(p2),
+        o_grows(o1, o2),
+    ensures
+        rows_ok(rows, p2, o2),
+{
+    assert forall|i: int| 0 <= i < rows.len() implies p2.contains((#[trigger] rows[i]).lower_s()) && p2.contains(rows[i].upper_s()) && slack_alloc(
+        o2,
+        rows[i].slack_s(),
+    ) by {
+        assert(o1.contains_key(rows[i].slack_s().id));
+    }
 }
 
 /// **A permanent relation holds** for values of the `VarId`s that satisfy their definitions.
@@ -800,12 +842,32 @@ impl Forms {
         }
     }
 
+    /// Each `VarId` has a form and a definition.
+    pub proof fn lemma_lens(&self)
+        requires
+            self.inv(),
+        ensures
+            self.affs().len() == self.vdefs().len(),
+    {
+    }
+
+    /// Ids `0` and `1` are never allocated: they are left to the caller (the seed row).
+    pub proof fn lemma_reserved(&self)
+        requires
+            self.inv(),
+        ensures
+            forall|id: usize| #[trigger] self.origins().contains_key(id) ==> id >= 2,
+    {
+        self.vars.lemma_reserved();
+    }
+
     /// No `VarId`s yet. Internal ids 0 and 1 are left to the caller (the seed row).
     pub fn new() -> (r: Forms)
         ensures
             r.inv(),
             r.affs().len() == 0,
             r.links().len() == 0,
+            r.vdefs().len() == 0,
             r.perms() == Set::<RelV<Var>>::empty(),
             r.origins() == Map::<usize, Origin>::empty(),
     {
@@ -903,11 +965,11 @@ impl Forms {
             old(self).inv(),
             (a as int) < old(self).affs().len(),
             ibig_val(*n) != 0,
-            rows_ok(old(rows)@, old(self).perms()),
+            rows_ok(old(rows)@, old(self).perms(), old(self).origins()),
         ensures
             final(self).inv(),
             final(self).grows(*old(self)),
-            rows_ok(final(rows)@, final(self).perms()),
+            rows_ok(final(rows)@, final(self).perms(), final(self).origins()),
             r matches Ok(q) ==> var_ok(final(self).origins(), q) && (final(self).origins()[q.id] matches Origin::Quot(a2, n2) && a2 == a
                 && ibig_val(n2) == ibig_val(*n)),
     {
@@ -1005,9 +1067,10 @@ impl Forms {
                     assert(s2.perms@.contains(x));
                 }
             }
+            lemma_rows_ok_mono(old(rows)@, s0.perms(), s0.perms(), s0.origins(), o);
             assert forall|i: int| 0 <= i < rows@.len() implies self.perms@.contains((#[trigger] rows@[i]).lower_s()) && self.perms@.contains(
                 rows@[i].upper_s(),
-            ) by {
+            ) && slack_alloc(self.origins(), rows@[i].slack_s()) by {
                 if i < rows@.len() - 1 {
                     assert(rows@[i] == old(rows)@[i]);
                 }
@@ -1022,11 +1085,11 @@ impl Forms {
     fn expr_to_affine(&mut self, e: &ArithExpr, rows: &mut Vec<QuotRow>) -> (r: SolverResult<Affine>)
         requires
             old(self).inv(),
-            rows_ok(old(rows)@, old(self).perms()),
+            rows_ok(old(rows)@, old(self).perms(), old(self).origins()),
         ensures
             final(self).inv(),
             final(self).grows(*old(self)),
-            rows_ok(final(rows)@, final(self).perms()),
+            rows_ok(final(rows)@, final(self).perms(), final(self).origins()),
             r matches Ok(x) ==> {
                 &&& x.vars_ok(final(self).origins())
                 &&& lin_below(expr_view(*e), final(self).affs().len())
@@ -1043,7 +1106,7 @@ impl Forms {
             invariant
                 self.inv(),
                 self.grows(*old(self)),
-                rows_ok(rows@, self.perms()),
+                rows_ok(rows@, self.perms(), self.origins()),
                 vd == self.vdefs@,
                 len == self.defs@.len(),
                 ev == expr_view(*e),
@@ -1079,7 +1142,7 @@ impl Forms {
             invariant
                 self.inv(),
                 self.grows(*old(self)),
-                rows_ok(rows@, self.perms()),
+                rows_ok(rows@, self.perms(), self.origins()),
                 vd == self.vdefs@,
                 len == self.defs@.len(),
                 ev == expr_view(*e),
@@ -1113,7 +1176,7 @@ impl Forms {
             invariant
                 self.inv(),
                 self.grows(*old(self)),
-                rows_ok(rows@, self.perms()),
+                rows_ok(rows@, self.perms(), self.origins()),
                 vd == self.vdefs@,
                 len == self.defs@.len(),
                 ev == expr_view(*e),
@@ -1166,11 +1229,11 @@ impl Forms {
             (a as int) < old(self).affs().len(),
             (b as int) < old(self).affs().len(),
             old(out).vars_ok(old(self).origins()),
-            rows_ok(old(rows)@, old(self).perms()),
+            rows_ok(old(rows)@, old(self).perms(), old(self).origins()),
         ensures
             final(self).inv(),
             final(self).grows(*old(self)),
-            rows_ok(final(rows)@, final(self).perms()),
+            rows_ok(final(rows)@, final(self).perms(), final(self).origins()),
             r is Ok ==> {
                 &&& final(out).vars_ok(final(self).origins())
                 &&& forall|I: Interp, w: spec_fn(nat) -> int| #[trigger] wdefs_hold(I, final(self).vdefs(), w) ==> final(out).aval(
@@ -1251,10 +1314,10 @@ impl Forms {
     pub fn register(&mut self, def: Option<ArithExpr>, rows: &mut Vec<QuotRow>) -> (r: SolverResult<VarId>)
         requires
             old(self).inv(),
-            rows_ok(old(rows)@, old(self).perms()),
+            rows_ok(old(rows)@, old(self).perms(), old(self).origins()),
         ensures
             final(self).inv(),
-            rows_ok(final(rows)@, final(self).perms()),
+            rows_ok(final(rows)@, final(self).perms(), final(self).origins()),
             old(self).perms().subset_of(final(self).perms()),
             o_grows(old(self).origins(), final(self).origins()),
             final(self).links() == old(self).links(),
@@ -1317,10 +1380,10 @@ impl Forms {
     pub fn relation(&mut self, c: &ArithConstraint, lit: i32, rows: &mut Vec<QuotRow>) -> (r: SolverResult<Rel<RBig>>)
         requires
             old(self).inv(),
-            rows_ok(old(rows)@, old(self).perms()),
+            rows_ok(old(rows)@, old(self).perms(), old(self).origins()),
         ensures
             final(self).inv(),
-            rows_ok(final(rows)@, final(self).perms()),
+            rows_ok(final(rows)@, final(self).perms(), final(self).origins()),
             old(self).perms().subset_of(final(self).perms()),
             o_grows(old(self).origins(), final(self).origins()),
             final(self).affs() == old(self).affs(),

@@ -23,7 +23,9 @@ use crate::arithmetic::lia::stats::Stats;
 use crate::arithmetic::lia::tableau::{Tableau, TableauKind};
 use crate::arithmetic::lia::types::Rational;
 use crate::arithmetic::lia::variables::{Owner, Var, VarInfo, VarType};
-use crate::verified::basis::{Basis, BranchNext, NormRel, Refutation, Snapshot};
+use crate::verified::basis::{Basis, BranchNext, Snapshot};
+#[cfg(test)]
+use crate::verified::basis::{NormRel, Refutation};
 use dashu::Integer;
 use dashu::base::Abs;
 
@@ -323,6 +325,9 @@ impl LRASolver {
             .assert_untracked(idx, BoundSide::Upper, u, self.backtrack_level)
     }
 
+    /// (Tests only: the incremental backend asserts relations on the basis directly, from
+    /// verified code, `verified/lira_state.rs`.)
+    ///
     /// Assert the bounds of the prepared relation `n` on `x`, which stands for `n`'s terms: `x`
     /// itself (`form` is `None`) or the slack of the `form`-th definition added by
     /// [`Self::add_relation`]. The reason is the SAT literal `lit`, or, for `None`, a permanent
@@ -330,6 +335,7 @@ impl LRASolver {
     /// (that side is not asserted). Verified ([`Basis::assert_rel`]): each bound is justified by
     /// `n`'s relation, and the bound and its reason are kept, and restored on backtracking,
     /// together.
+    #[cfg(test)]
     pub fn assert_rel(
         &mut self,
         x: &Var,
@@ -355,6 +361,10 @@ impl LRASolver {
     /// The conflict clause of the last infeasible [`Self::solve`] (or branch-and-bound search):
     /// the negated literals of the reasons of the bounds of its variables ([`Basis::explain`],
     /// verified). An error if the bounds changed since, or if a cited bound has no reason.
+    ///
+    /// (Tests only: the incremental backend explains conflicts from verified code,
+    /// `verified/lira_state.rs`.)
+    #[cfg(test)]
     pub fn explain_conflict(&self) -> SolverResult<Refutation> {
         let refs = self
             .basis
@@ -948,7 +958,7 @@ impl LRASolver {
     /// cited bound, and errors otherwise (never seen).
     ///
     /// With no branch-and-bound search open, the basis also keeps the conflict, for
-    /// [`Self::explain_conflict`] ([`Basis::conflict_at_root`]).
+    /// `Basis::explain` ([`Basis::conflict_at_root`]).
     fn compute_conflict(&mut self, row: usize) -> SolverResult<Conflict<BoundRef>> {
         Ok(self.basis.conflict_at_root(row)?.into_iter().collect())
     }
@@ -1203,6 +1213,43 @@ impl LRASolver {
     /// Return the name associated with a given Variable
     pub fn get_name(&self, var: Var) -> Option<String> {
         self.ctx.get_name(var).map(|name| name.to_owned())
+    }
+
+    /// The basis, borrowed mutably. Only the verified incremental backend uses it
+    /// (`verified/lira_solver_spec.rs`, `lira_basis_mut`), to assert bounds, relax them and
+    /// add columns.
+    pub(crate) fn basis_mut(&mut self) -> &mut Basis {
+        &mut self.basis
+    }
+
+    /// The index of `x` in the variable records, if the solver has it.
+    pub(crate) fn index_of(&self, x: &Var) -> Option<usize> {
+        self.var_to_idx.get(x).copied()
+    }
+
+    /// The current backtracking level (bounds asserted at it are relaxed by backtracking below
+    /// it).
+    pub(crate) fn backtrack_level(&self) -> usize {
+        self.backtrack_level
+    }
+
+    /// A solver around an existing basis, with its variable records' indices (as
+    /// [`Self::from_eqs`] builds them: the basis keeps the records in index order).
+    pub(crate) fn from_basis(basis: Basis, ctx: ConvContext) -> Self {
+        let mut var_to_idx = BTreeMap::new();
+        for (i, v) in basis.variables().iter().enumerate() {
+            var_to_idx.insert(v.var, i);
+        }
+        Self {
+            basis,
+            state: LRASolverState::Unknown,
+            backtrack_level: 0,
+            old_assignment: None,
+            pivot_heuristic: PivotHeuristic::Greedy,
+            num_simplex_steps: 0,
+            var_to_idx,
+            ctx,
+        }
     }
 
     /// Read access to the basis (the tableau and its row/column owners).
@@ -2310,6 +2357,39 @@ mod tests {
         let equations = vec![vec![rbig!(1), rbig!(1)]];
         let ctx = ConvContext::default();
         LRASolver::from_eqs(basic, non_basic, equations, ctx, TableauKind::Sparse).unwrap()
+    }
+
+    /// `from_basis` (the incremental backend's constructor) indexes the variable records as
+    /// `from_eqs` does.
+    #[test]
+    fn from_basis_indexes_like_from_eqs() {
+        let infos = || {
+            let basic =
+                vec![VarInfo::new(Var::real(1), Owner::Basic(0)).with_bounds(Bounds::above_of(2))];
+            let non_basic = vec![
+                VarInfo::new(Var::real(10), Owner::NonBasic(0)),
+                VarInfo::new(Var::real(11), Owner::NonBasic(1)),
+            ];
+            (basic, non_basic, vec![vec![rbig!(1), rbig!(1)]])
+        };
+        let (basic, non_basic, equations) = infos();
+        let a = LRASolver::from_eqs(
+            basic,
+            non_basic,
+            equations,
+            ConvContext::default(),
+            TableauKind::Sparse,
+        )
+        .unwrap();
+        let (basic, non_basic, equations) = infos();
+        let basis = Basis::from_eqs(TableauKind::Sparse, basic, non_basic, &equations).unwrap();
+        let b = LRASolver::from_basis(basis, ConvContext::default());
+        for v in [Var::real(1), Var::real(10), Var::real(11), Var::real(12)] {
+            assert_eq!(a.index_of(&v), b.index_of(&v), "{v:?}");
+        }
+        assert_eq!(b.index_of(&Var::real(10)), Some(0));
+        assert_eq!(b.index_of(&Var::real(1)), Some(2));
+        assert_eq!(a.backtrack_level(), b.backtrack_level());
     }
 
     #[test]

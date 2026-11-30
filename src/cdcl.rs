@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Main CDCL decision loop
+#[cfg(feature = "z3-solver")]
 use crate::arithmetic::incremental_solver::IncrementalArithSolver;
-use crate::arithmetic::incremental_solver::lira::LiraIncrementalState;
 use crate::arithmetic::incremental_solver::translation::ArithTranslator;
 use crate::arithmetic::lia::config::SolverConfig;
 use crate::arithmetic::lp::ArithSolver;
@@ -143,21 +143,27 @@ pub fn cdcl_decision_procedure(
         deadline,
         ..SolverConfig::default()
     };
-    let incremental_backend: Option<Box<dyn IncrementalArithSolver>> = match arithmetic {
-        ArithSolver::InternalIncremental => Some(Box::new(LiraIncrementalState::with_config(
-            lia_config.clone(),
-        ))),
+    // The default backend, the incremental LIRA one, is driven by the translator directly
+    // (its conflicts are proved); another one goes behind the trait.
+    let incremental = match arithmetic {
+        ArithSolver::InternalIncremental => true,
         #[cfg(feature = "z3-solver")]
-        ArithSolver::Z3Incremental => Some(Box::new(
-            crate::arithmetic::incremental_solver::z3::Z3IncrementalState::new(),
-        )),
+        ArithSolver::Z3Incremental => true,
+        _ => false,
+    };
+    solver_state.egraph.incremental_arithmetic(incremental);
+    let arith_translator = match arithmetic {
+        ArithSolver::InternalIncremental => {
+            Some(ArithTranslator::with_lira(lia_config.clone(), solver_state))
+        }
+        #[cfg(feature = "z3-solver")]
+        ArithSolver::Z3Incremental => {
+            let backend: Box<dyn IncrementalArithSolver> =
+                Box::new(crate::arithmetic::incremental_solver::z3::Z3IncrementalState::new());
+            Some(ArithTranslator::with_backend(backend, solver_state))
+        }
         _ => None,
     };
-    solver_state
-        .egraph
-        .incremental_arithmetic(incremental_backend.is_some());
-    let arith_translator =
-        incremental_backend.map(|backend| ArithTranslator::with_backend(backend, solver_state));
 
     let mut propagator = CustomExternalPropagator {
         decision_level: 0,

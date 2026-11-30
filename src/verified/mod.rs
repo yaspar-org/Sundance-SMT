@@ -119,6 +119,13 @@ pub mod lira_vars;
 // constraint, which holds whenever the constraint does.
 #[allow(dead_code, non_snake_case)]
 pub mod lira_forms;
+// The trust layer of the incremental backend's simplex solver.
+#[allow(dead_code)]
+pub mod lira_solver_spec;
+// The incremental arithmetic backend: every conflict it reports is one whose claims are those of
+// its forms.
+#[allow(dead_code)]
+pub mod lira_state;
 // The Nelson–Oppen trichotomy clause.
 pub mod trichotomy;
 // The yaspar-ir trust layer.

@@ -139,6 +139,7 @@ impl VarAlloc {
     /// ids from the first one up to the next one. (Not a type invariant: `fresh` pushes to the
     /// list, which may unwind.)
     pub closed spec fn wf(&self) -> bool {
+        &&& 2 <= self.first@
         &&& self.first@ <= self.next
         &&& self.list@.len() == self.next - self.first@
         &&& forall|id: usize| #[trigger] self.origins@.contains_key(id) <==> self.first@ <= id < self.next
@@ -164,8 +165,19 @@ impl VarAlloc {
     {
     }
 
+    /// Ids `0` and `1` are never allocated (they are the seed row's).
+    pub proof fn lemma_reserved(&self)
+        requires
+            self.wf(),
+        ensures
+            forall|id: usize| #[trigger] self.origins().contains_key(id) ==> id >= 2,
+    {
+    }
+
     /// An allocator whose first variable gets the id `first` (the ids below it are the caller's).
     pub fn new(first: usize) -> (r: VarAlloc)
+        requires
+            first >= 2,
         ensures
             r.wf(),
             r.origins() == Map::<usize, Origin>::empty(),

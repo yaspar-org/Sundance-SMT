@@ -21,13 +21,20 @@
 //!   literal of `(= a b)` (`make_eq`, [`ArithTranslator::push_merges`]).
 //!
 //! So a set of pushed literals whose constraints have no common integer solution together with
-//! the definitions is refuted by a valid clause (`ArithTranslator::lemma_refutation`). That is
-//! the claim the backend's conflicts will need; the backend itself is not verified yet.
+//! the definitions is refuted by a valid clause (`ArithTranslator::lemma_refutation`).
 //!
-//! The backend is opaque: the wrappers that call it promise nothing, and the translator checks
-//! that `register_var` returns the next `VarId` (both backends always do). The model path
-//! (`check`'s `Sat` result, outside `verus!` below) carries no claim for `unsat` and is not
-//! verified.
+//! **The backend's conflicts.** In the default configuration the backend is the verified
+//! incremental LIRA backend ([`Backend::Lira`], `verified/lira_state.rs`), which the translator
+//! drives directly, in lockstep (`lira_ok`, part of the invariant): its forms were registered with
+//! exactly the translator's definitions, and every relation they built is for one of the
+//! translator's constraints, with its literal. A conflict it reports is a `Refutation` whose
+//! claims are its forms' (`ref_ok`), and `ArithTranslator::lemma_conflict_valid` proves its clause
+//! valid; the checks return it as a one-clause proved buffer (`check_backend`, `check_partial`),
+//! which the propagator queues with `Glue::push_proved`. Another backend ([`Backend::Other`], the
+//! Z3 incremental one, outside the verified configuration) is opaque: its wrappers promise
+//! nothing, the translator checks that `register_var` returns the next `VarId`, and its conflicts
+//! are not verified. The model path (`check`'s `Sat` result, outside `verus!` below) carries no
+//! claim for `unsat` and is not verified.
 //!
 //! The coefficient maps of [`extract`] are [`CoeffMap`]s, sorted vectors with the order of the
 //! derived `Ord` of [`Coefficient`], so they hold and enumerate the same entries as the
@@ -36,18 +43,32 @@
 use crate::arithmetic::incremental_solver::{
     ArithCheckResult, ArithConstraint, ArithExpr, IncrementalArithSolver, PartialCheckResult, VarId,
 };
+use crate::arithmetic::lia::config::SolverConfig;
+use crate::arithmetic::lia::solver_result::SolverError;
 use crate::arithmetic::lia::stats::Stats as LiaStats;
+#[cfg(verus_only)]
+use crate::arithmetic::lia::variables::Var;
 use crate::arithmetic::lp::{ArithResult, Coefficient};
 use crate::egraphs::EgraphTrait;
 use crate::solver_state::SolverState;
 use crate::utils::{DeterministicHashMap, DeterministicHashSet};
+use crate::verified::basis::Refutation;
 #[cfg(verus_only)]
-use crate::verified::basis::{Def, defs_int, defs_ord};
+use crate::verified::basis::{
+    Def, defs_int, defs_ord, is_cited, neg, only_cited, perms_hold, refutes,
+};
+use crate::verified::clause_buf::{ClauseBuf, clone_clause};
+#[cfg(verus_only)]
+use crate::verified::clause_queue::clause_of;
 use crate::verified::dashu_spec::*;
 #[cfg(verus_only)]
-use crate::verified::lira_forms::{Forms, lemma_wdefs_prefix, slacks_ok, wdefs_hold};
+use crate::verified::lira_forms::{Forms, Link, lemma_wdefs_prefix, slacks_ok, wdefs_hold};
+use crate::verified::lira_solver_spec::Model;
+use crate::verified::lira_state::{LiraCheck, LiraIncrementalState, LiraPartial};
 #[cfg(verus_only)]
-use crate::verified::lira_vars::lira_val;
+use crate::verified::lira_state::{links_has, ref_ok, slacks_fixed};
+#[cfg(verus_only)]
+use crate::verified::lira_vars::{lemma_lira_val, lira_val};
 use crate::verified::solver_state_spec::*;
 use crate::verified::term_lits::*;
 use crate::verified::term_table::TermTable;
@@ -61,7 +82,7 @@ use sundance_spec::clauses::*;
 use sundance_spec::denote::*;
 use sundance_spec::lin::*;
 #[cfg(verus_only)]
-use sundance_spec::rel::rel_holds;
+use sundance_spec::rel::{RelV, rel_holds};
 #[cfg(verus_only)]
 use sundance_spec::semantics::*;
 use sundance_spec::syntax::ArithOp;
@@ -101,10 +122,45 @@ pub struct ExArithConstraint(ArithConstraint);
 #[verifier::external_type_specification]
 pub struct ExCoefficient(Coefficient);
 
-/// The arithmetic backend: opaque. The wrappers that call it promise nothing.
+/// A backend other than the incremental LIRA one (the Z3 incremental backend): opaque. The
+/// wrappers that call it promise nothing. It is outside the verified configuration.
 #[verifier::external_type_specification]
 #[verifier::external_body]
-pub struct ExBackend(Backend);
+pub struct ExOtherBackend(OtherBackend);
+
+/// `ArithCheckResult` (`incremental_solver/mod.rs`): opaque, the model path.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExArithCheckResult(ArithCheckResult);
+
+/// `PartialCheckResult` (`incremental_solver/mod.rs`): opaque.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExPartialCheckResult(PartialCheckResult);
+
+/// The arithmetic backend the translator drives: the verified incremental LIRA backend (the
+/// default configuration), or another one.
+#[allow(clippy::large_enum_variant)]  // one per solve, and the large variant is the default
+pub enum Backend {
+    Lira(LiraIncrementalState),
+    Other(OtherBackend),
+}
+
+/// The outcome of a check of the backend.
+pub enum TheoryCheck {
+    /// A conflict, as a buffer with one clause, proved valid (the LIRA backend).
+    Conflict(ClauseBuf),
+    /// Anything else: a model, a resource limit, or (another backend's) an unverified conflict.
+    Result(ArithCheckResult),
+}
+
+/// The outcome of a partial check of the backend.
+pub enum PartialCheck {
+    /// A conflict, as a buffer with one clause, proved valid (the LIRA backend).
+    Conflict(ClauseBuf),
+    /// Anything else (another backend's conflict is unverified).
+    Result(PartialCheckResult),
+}
 
 // ---------------------------------------------------------------------------
 // Values
@@ -984,30 +1040,292 @@ pub fn extract(tt: &TermTable, u: u64, Ghost(vsig): Ghost<Sig>) -> (r: Option<Co
 // The backend
 // ---------------------------------------------------------------------------
 
-/// Register a variable with the backend. No postcondition: the translator checks that the
-/// backend returned the next `VarId`.
+/// `b` holds one clause, proved valid (no hypotheses), for the solver state `ss`'s cache.
+pub open spec fn conflict_buf_ok(b: ClauseBuf, ss: SolverState) -> bool {
+    &&& b.wf()
+    &&& b.hyps() == Seq::<STerm>::empty()
+    &&& b.sig() == ss_cache(ss).sig()
+    &&& lits_extend(b.lits(), ss_cache(ss).lits())
+    &&& b.view().len() == 1
+    &&& b.proved()[0]
+}
+
+/// `x`, a relation the LIRA backend built (literal, constraint, relation), is one of the
+/// translator's constraints `cons`, with its literal.
+pub open spec fn has_con(cons: Seq<(Con, int)>, x: Link) -> bool {
+    exists|i: int| #![trigger cons[i]] 0 <= i < cons.len() && cons[i] == (x.1, x.0 as int)
+}
+
+/// **The LIRA backend is the translator's.** Its forms were registered with the translator's
+/// definitions, in order, and every relation they built is for one of the translator's
+/// constraints, with its literal.
+pub open spec fn lira_ok(b: Backend, defs: Seq<Option<Lin>>, cons: Seq<(Con, int)>) -> bool {
+    b matches Backend::Lira(l) ==> {
+        &&& l.inv()
+        &&& l.forms_s().vdefs() == defs
+        &&& forall|k: int| 0 <= k < l.forms_s().links().len() ==> has_con(cons, #[trigger] l.forms_s().links()[k])
+    }
+}
+
+/// The backend is the same kind, and a LIRA backend kept its forms (and its invariant).
+pub open spec fn backend_kept(b0: Backend, b1: Backend) -> bool {
+    &&& (b1 is Lira) == (b0 is Lira)
+    &&& b0 matches Backend::Lira(l0) ==> l0.inv() ==> b1->Lira_0.inv() && b1->Lira_0.forms_s() == l0.forms_s()
+}
+
+/// A LIRA backend built at most one relation, for literal `lit` and constraint `cv`.
+pub open spec fn backend_pushed(b0: Backend, b1: Backend, lit: i32, cv: Con) -> bool {
+    &&& (b1 is Lira) == (b0 is Lira)
+    &&& b0 matches Backend::Lira(l0) ==> l0.inv() ==> {
+        let l1 = b1->Lira_0;
+        &&& l1.inv()
+        &&& l1.forms_s().vdefs() == l0.forms_s().vdefs()
+        &&& l0.forms_s().links().is_prefix_of(l1.forms_s().links())
+        &&& l1.forms_s().links().len() <= l0.forms_s().links().len() + 1
+        &&& l1.forms_s().links().len() == l0.forms_s().links().len() + 1 ==> l1.forms_s().links().last().0 == lit
+            && l1.forms_s().links().last().1 == cv
+    }
+}
+
+proof fn lemma_has_con_grow(cons: Seq<(Con, int)>, cons2: Seq<(Con, int)>, x: Link)
+    requires
+        has_con(cons, x),
+        cons.is_prefix_of(cons2),
+    ensures
+        has_con(cons2, x),
+{
+    let i = choose|i: int| #![trigger cons[i]] 0 <= i < cons.len() && cons[i] == (x.1, x.0 as int);
+    assert(cons2[i] == cons[i]);
+}
+
+proof fn lemma_lira_ok_kept(b0: Backend, b1: Backend, defs: Seq<Option<Lin>>, cons: Seq<(Con, int)>)
+    requires
+        lira_ok(b0, defs, cons),
+        backend_kept(b0, b1),
+    ensures
+        lira_ok(b1, defs, cons),
+{
+}
+
+/// A constraint pushed to the backend, then recorded by the translator.
+proof fn lemma_lira_ok_pushed(b0: Backend, b1: Backend, defs: Seq<Option<Lin>>, cons: Seq<(Con, int)>, lit: i32, cv: Con)
+    requires
+        lira_ok(b0, defs, cons),
+        backend_pushed(b0, b1, lit, cv),
+    ensures
+        lira_ok(b1, defs, cons.push((cv, lit as int))),
+{
+    if let Backend::Lira(l0) = b0 {
+        let l1 = b1->Lira_0;
+        let c2 = cons.push((cv, lit as int));
+        let n0 = l0.forms_s().links().len();
+        assert(cons.is_prefix_of(c2));
+        assert forall|k: int| 0 <= k < l1.forms_s().links().len() implies has_con(c2, #[trigger] l1.forms_s().links()[k]) by {
+            if k < n0 {
+                assert(l1.forms_s().links()[k] == l0.forms_s().links()[k]);
+                lemma_has_con_grow(cons, c2, l0.forms_s().links()[k]);
+            } else {
+                assert(c2[cons.len() as int] == (cv, lit as int));
+            }
+        }
+    }
+}
+
+/// TRUSTED (T-P1): `panic!` does not return.
+#[verifier::external_body]
+fn backend_failed<T>(e: SolverError) -> (r: T)
+    ensures
+        false,
+{
+    panic!("lira-inc: {}", e.0)
+}
+
+/// The expression `1·v`.
+fn var_expr(v: VarId) -> (e: ArithExpr)
+    ensures
+        expr_view(e) == lin_var(v as nat),
+{
+    let mut terms: Vec<(VarId, IBig)> = Vec::new();
+    terms.push((v, ibig_one()));
+    let e = ArithExpr { terms, constant: ibig_zero(), divs: Vec::new(), mods: Vec::new() };
+    proof {
+        assert(terms_view(e.terms@) =~= seq![(v as nat, 1int)]);
+        assert(dm_view(e.divs@) =~= Seq::<(nat, nat, int)>::empty());
+        assert(dm_view(e.mods@) =~= Seq::<(nat, nat, int)>::empty());
+    }
+    e
+}
+
+/// Register a variable with the backend. For the LIRA backend, it is registered with the
+/// definition `def`, as the next `VarId`; another backend promises nothing (the translator
+/// checks that it returned the next `VarId`).
+fn backend_register_var(b: &mut Backend, def: Option<ArithExpr>, report_in_model: bool) -> (v: VarId)
+    requires
+        *old(b) matches Backend::Lira(l) ==> l.inv(),
+    ensures
+        (*final(b) is Lira) == (*old(b) is Lira),
+        *old(b) matches Backend::Lira(l0) ==> l0.inv() ==> {
+            let l1 = (*final(b))->Lira_0;
+            &&& l1.inv()
+            &&& l1.forms_s().links() == l0.forms_s().links()
+            &&& v as int == l0.forms_s().vdefs().len()
+            &&& l1.forms_s().vdefs() == l0.forms_s().vdefs().push(opt_view(def))
+        },
+{
+    match b {
+        Backend::Lira(l) => match l.register_var(def, report_in_model) {
+            Ok(v) => v,
+            Err(e) => backend_failed(e),
+        },
+        Backend::Other(o) => other_register_var(o, def, report_in_model),
+    }
+}
+
+fn backend_mark_model_var(b: &mut Backend, v: VarId)
+    requires
+        *old(b) matches Backend::Lira(l) ==> l.inv(),
+    ensures
+        backend_kept(*old(b), *final(b)),
+{
+    match b {
+        Backend::Lira(l) => l.mark_model_var(v),
+        Backend::Other(o) => other_mark_model_var(o, v),
+    }
+}
+
+fn backend_push_constraint(b: &mut Backend, c: ArithConstraint, lit: i32)
+    requires
+        *old(b) matches Backend::Lira(l) ==> l.inv(),
+    ensures
+        backend_pushed(*old(b), *final(b), lit, con_view(c)),
+{
+    match b {
+        Backend::Lira(l) => match l.push_constraint(&c, lit) {
+            Ok(()) => {},
+            Err(e) => backend_failed(e),
+        },
+        Backend::Other(o) => other_push_constraint(o, c, lit),
+    }
+}
+
+fn backend_push_equality(b: &mut Backend, x: VarId, y: VarId, lit: i32)
+    requires
+        *old(b) matches Backend::Lira(l) ==> l.inv(),
+    ensures
+        backend_pushed(*old(b), *final(b), lit, Con::Eq(lin_var(x as nat), lin_var(y as nat))),
+{
+    match b {
+        Backend::Lira(l) => {
+            let c = ArithConstraint::Eq(var_expr(x), var_expr(y));
+            match l.push_constraint(&c, lit) {
+                Ok(()) => {},
+                Err(e) => backend_failed(e),
+            }
+        },
+        Backend::Other(o) => other_push_equality(o, x, y, lit),
+    }
+}
+
+fn backend_new_level(b: &mut Backend)
+    requires
+        *old(b) matches Backend::Lira(l) ==> l.inv(),
+    ensures
+        backend_kept(*old(b), *final(b)),
+{
+    match b {
+        Backend::Lira(l) => l.notify_new_decision_level(),
+        Backend::Other(o) => other_new_level(o),
+    }
+}
+
+fn backend_backtrack(b: &mut Backend, level: usize)
+    requires
+        *old(b) matches Backend::Lira(l) ==> l.inv(),
+    ensures
+        backend_kept(*old(b), *final(b)),
+{
+    match b {
+        Backend::Lira(l) => l.notify_backtrack(level),
+        Backend::Other(o) => other_backtrack(o, level),
+    }
+}
+
 #[verifier::external_body]
 #[inline(always)]
-fn backend_register_var(b: &mut Backend, def: Option<ArithExpr>, report_in_model: bool) -> VarId {
+fn other_register_var(b: &mut OtherBackend, def: Option<ArithExpr>, report_in_model: bool) -> VarId {
     b.0.register_var(def, report_in_model)
 }
 
 #[verifier::external_body]
 #[inline(always)]
-fn backend_mark_model_var(b: &mut Backend, v: VarId) {
+fn other_mark_model_var(b: &mut OtherBackend, v: VarId) {
     b.0.mark_model_var(v)
 }
 
 #[verifier::external_body]
 #[inline(always)]
-fn backend_push_constraint(b: &mut Backend, c: ArithConstraint, lit: i32) {
+fn other_push_constraint(b: &mut OtherBackend, c: ArithConstraint, lit: i32) {
     b.0.push_constraint(c, lit)
 }
 
 #[verifier::external_body]
 #[inline(always)]
-fn backend_push_equality(b: &mut Backend, x: VarId, y: VarId, lit: i32) {
+fn other_push_equality(b: &mut OtherBackend, x: VarId, y: VarId, lit: i32) {
     b.0.push_equality(x, y, lit)
+}
+
+#[verifier::external_body]
+#[inline(always)]
+fn other_new_level(b: &mut OtherBackend) {
+    b.0.notify_new_decision_level()
+}
+
+#[verifier::external_body]
+#[inline(always)]
+fn other_backtrack(b: &mut OtherBackend, level: usize) {
+    b.0.notify_backtrack(level)
+}
+
+#[verifier::external_body]
+#[inline(always)]
+fn other_check(b: &mut OtherBackend) -> ArithCheckResult {
+    b.0.check()
+}
+
+#[verifier::external_body]
+#[inline(always)]
+fn other_check_partial(b: &mut OtherBackend) -> PartialCheckResult {
+    b.0.check_partial_trail()
+}
+
+/// The LIRA backend's model, as buckets of `VarId`s by value (the model path).
+#[verifier::external_body]
+#[inline(always)]
+fn lira_sat(l: &LiraIncrementalState, m: &Model) -> ArithCheckResult {
+    ArithCheckResult::Sat(l.model_buckets(m))
+}
+
+#[verifier::external_body]
+#[inline(always)]
+fn arith_unknown() -> ArithCheckResult {
+    ArithCheckResult::Unknown
+}
+
+#[verifier::external_body]
+#[inline(always)]
+fn partial_unchanged() -> PartialCheckResult {
+    PartialCheckResult::Unchanged
+}
+
+#[verifier::external_body]
+#[inline(always)]
+fn partial_sat() -> PartialCheckResult {
+    PartialCheckResult::Sat
+}
+
+#[verifier::external_body]
+fn log_conflict(c: &Refutation) {
+    crate::debug_println!(21, 0, "[lira-inc] UNSAT core={:?}", c.clause());
 }
 
 /// TRUSTED (T-P1): `panic!` does not return.
@@ -1172,6 +1490,12 @@ impl ArithTranslator {
         &&& forall|i: int| 0 <= i < self.cons@.len() ==> #[trigger] self.con_ok(i)
         &&& self.tt@.inv()
         &&& self.vsig@.dt == self.sig@.dt
+        &&& lira_ok(self.backend, self.defs@, self.cons@)
+    }
+
+    /// The backend.
+    pub closed spec fn backend_s(&self) -> Backend {
+        self.backend
     }
 
     /// The solver state has only grown since the last call: the cache and the term table are
@@ -1238,6 +1562,7 @@ impl ArithTranslator {
     {
         assert(a.defs()[v] == b.defs()[v]);
         if let Some(d) = a.defs()[v] {
+            lemma_lin_below_mono(d, v as nat, a.len());
             assert forall|I: Interp| #[trigger] lin_val(I, d, b.val(I)) == b.val(I)(v as nat) by {
                 Self::lemma_val_prefix(a, b, I);
                 lemma_lin_val_agree(I, d, a.val(I), b.val(I), a.len());
@@ -1287,6 +1612,7 @@ impl ArithTranslator {
             },
             forall|v: int| a.len() <= v < b.len() ==> #[trigger] b.def_ok(v),
             forall|i: int| a.cons().len() <= i < b.cons().len() ==> #[trigger] b.con_ok(i),
+            lira_ok(b.backend, b.defs@, b.cons@),
         ensures
             b.inv(),
     {
@@ -1317,9 +1643,11 @@ impl ArithTranslator {
             b.tt == a.tt,
             b.egraph_to_var == a.egraph_to_var,
             b.var_to_solver_uid == a.var_to_solver_uid,
+            backend_kept(a.backend, b.backend),
         ensures
             b.inv(),
     {
+        lemma_lira_ok_kept(a.backend, b.backend, a.defs@, a.cons@);
         Self::lemma_inv_grow(a, b);
     }
 
@@ -1328,13 +1656,18 @@ impl ArithTranslator {
         requires
             ss_cache(*ss).inv(),
             ss_terms(*ss).inv(),
+            backend matches Backend::Lira(l) ==> l.inv() && l.forms_s().vdefs().len() == 0 && l.forms_s().links().len() == 0,
         ensures
             r.inv(),
             r.current(*ss),
+            r.backend_s() == backend,
     {
         let _ = ss;
         proof {
             ss_cache(*ss).lemma_vsig_extends();
+            if backend is Lira {
+                assert(backend->Lira_0.forms_s().vdefs() =~= Seq::<Option<Lin>>::empty());
+            }
         }
         ArithTranslator {
             backend,
@@ -1350,6 +1683,24 @@ impl ArithTranslator {
             lits: Ghost(ss_cache(*ss).lits()),
             tt: Ghost(ss_terms(*ss)),
         }
+    }
+
+    /// A translator driving a new incremental LIRA backend with `config` (the default
+    /// configuration).
+    pub fn with_lira(config: SolverConfig, ss: &SolverState) -> (r: Self)
+        requires
+            ss_cache(*ss).inv(),
+            ss_terms(*ss).inv(),
+        ensures
+            r.inv(),
+            r.current(*ss),
+            r.backend_s() is Lira,
+    {
+        let l = LiraIncrementalState::with_config(config);
+        proof {
+            assert(l.forms_s().vdefs() =~= Seq::<Option<Lin>>::empty());
+        }
+        Self::new(Backend::Lira(l), ss)
     }
 
     /// Move the snapshot to the current solver state (ghost only).
@@ -1795,17 +2146,16 @@ impl ArithTranslator {
                 }
             },
             Some(c) => {
+                // The backend records its relation for `c` with `lit`, and the translator records
+                // `c` with `lit`: the relation is for one of the translator's constraints.
                 let ghost a = *self;
                 let ghost cv = con_view(c);
                 backend_push_constraint(&mut self.backend, c, lit);
-                proof {
-                    Self::lemma_inv_frame(a, *self);
-                }
-                let ghost a = *self;
                 self.cons = Ghost(self.cons@.push((cv, lit as int)));
                 proof {
                     let b = *self;
                     assert(b.con_ok(a.cons().len() as int));
+                    lemma_lira_ok_pushed(a.backend, b.backend, a.defs@, a.cons@, lit, cv);
                     Self::lemma_inv_grow(a, b);
                 }
             },
@@ -1916,12 +2266,8 @@ impl ArithTranslator {
                 Self::lemma_inv_frame(s3, *self);
             }
             let ghost st = *self;
-            backend_push_equality(&mut self.backend, va, vb, lit);
-            proof {
-                Self::lemma_inv_frame(st, *self);
-            }
-            let ghost st = *self;
             let ghost cv = Con::Eq(lin_var(va as nat), lin_var(vb as nat));
+            backend_push_equality(&mut self.backend, va, vb, lit);
             self.cons = Ghost(self.cons@.push((cv, lit as int)));
             proof {
                 let bt = *self;
@@ -1948,11 +2294,133 @@ impl ArithTranslator {
                     assert(bt.vterms()[vb as int] == tb);
                 }
                 assert(bt.con_ok(st.cons().len() as int));
+                lemma_lira_ok_pushed(st.backend, bt.backend, st.defs@, st.cons@, lit, cv);
                 Self::lemma_inv_grow(st, bt);
             }
             i = i + 1;
         }
         new_lits
+    }
+
+    /// The SAT solver advanced a decision level.
+    pub fn notify_new_decision_level(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).same_snap(*old(self)),
+    {
+        let ghost a = *self;
+        backend_new_level(&mut self.backend);
+        proof {
+            Self::lemma_inv_frame(a, *self);
+        }
+    }
+
+    /// The SAT solver backtracked to `level`. `VarId` bindings are permanent (never recycled), so
+    /// the egraph_id -> VarId map is *not* evicted here: a term keeps the same VarId for the whole
+    /// solve. Evicting it would force re-registration under a new VarId on every backtrack —
+    /// either recycling an index (colliding two contradictory `var_N` definitions in Z3, a
+    /// spurious empty-core unsat) or growing the VarId space without bound.
+    pub fn notify_backtrack(&mut self, level: usize)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).same_snap(*old(self)),
+    {
+        let ghost a = *self;
+        backend_backtrack(&mut self.backend, level);
+        proof {
+            Self::lemma_inv_frame(a, *self);
+        }
+    }
+
+    /// The clause of a conflict of the LIRA backend, in a buffer of proved clauses.
+    fn conflict_buf(&self, c: &Refutation, ss: &SolverState) -> (r: ClauseBuf)
+        requires
+            self.inv(),
+            self.current(*ss),
+            self.backend is Lira,
+            ref_ok(self.backend->Lira_0.forms_s(), *c),
+        ensures
+            conflict_buf_ok(r, *ss),
+    {
+        c.facts();
+        let ghost l = self.backend->Lira_0;
+        proof {
+            l.lemma_forms_inv();
+            self.lemma_conflict_valid(l.forms_s(), *c);
+        }
+        let cache = ss_cache_ref(ss);
+        let mut b = ClauseBuf::new(cache);
+        b.push_valid(cache, clone_clause(c.clause()));
+        b
+    }
+
+    /// Check the backend: all the constraints pushed (the full check).
+    pub fn check_backend(&mut self, ss: &SolverState) -> (r: TheoryCheck)
+        requires
+            old(self).inv(),
+            old(self).tracks(*ss),
+        ensures
+            final(self).inv(),
+            final(self).current(*ss),
+            r matches TheoryCheck::Conflict(b) ==> conflict_buf_ok(b, *ss),
+            r matches TheoryCheck::Result(_) ==> true,
+    {
+        self.refresh(ss);
+        let ghost a = *self;
+        let out = match &mut self.backend {
+            Backend::Lira(l) => match l.check() {
+                Ok(LiraCheck::Unsat(c)) => Ok(c),
+                Ok(LiraCheck::Sat(m)) => Err(lira_sat(l, &m)),
+                Ok(LiraCheck::Unknown) => Err(arith_unknown()),
+                Err(e) => backend_failed(e),
+            },
+            Backend::Other(o) => Err(other_check(o)),
+        };
+        proof {
+            Self::lemma_inv_frame(a, *self);
+        }
+        match out {
+            Ok(c) => {
+                log_conflict(&c);
+                TheoryCheck::Conflict(self.conflict_buf(&c, ss))
+            },
+            Err(res) => TheoryCheck::Result(res),
+        }
+    }
+
+    /// Check the backend cheaply on the current trail (the partial check: no model, no
+    /// Nelson–Oppen probe).
+    pub fn check_partial(&mut self, ss: &SolverState) -> (r: PartialCheck)
+        requires
+            old(self).inv(),
+            old(self).tracks(*ss),
+        ensures
+            final(self).inv(),
+            final(self).current(*ss),
+            r matches PartialCheck::Conflict(b) ==> conflict_buf_ok(b, *ss),
+    {
+        self.refresh(ss);
+        let ghost a = *self;
+        let out = match &mut self.backend {
+            Backend::Lira(l) => match l.check_partial() {
+                Ok(LiraPartial::Unsat(c)) => Ok(c),
+                Ok(LiraPartial::Sat) => Err(partial_sat()),
+                Ok(LiraPartial::Unchanged) => Err(partial_unchanged()),
+                Err(e) => backend_failed(e),
+            },
+            Backend::Other(o) => Err(other_check_partial(o)),
+        };
+        proof {
+            Self::lemma_inv_frame(a, *self);
+        }
+        match out {
+            Ok(c) => PartialCheck::Conflict(self.conflict_buf(&c, ss)),
+            Err(res) => PartialCheck::Result(res),
+        }
     }
 
     /// The definition of `VarId` `v`, if any, holds under the valuation `val`.
@@ -2022,6 +2490,98 @@ impl ArithTranslator {
         f.lemma_link_val(k, I, self.val(I), defs);
     }
 
+    /// A literal a conflict of the LIRA backend cites is the literal of one of the translator's
+    /// constraints, `cons()[i]`, and its relation is the `j`-th relation the forms built, for
+    /// that constraint.
+    proof fn lemma_cite_con(&self, f: Forms, x: (i32, RelV<Var>)) -> (r: (int, int))
+        requires
+            forall|k: int| 0 <= k < f.links().len() ==> has_con(self.cons(), #[trigger] f.links()[k]),
+            links_has(f, x),
+        ensures
+            0 <= r.0 < self.cons().len(),
+            0 <= r.1 < f.links().len(),
+            self.cons()[r.0] == (f.links()[r.1].1, f.links()[r.1].0 as int),
+            f.links()[r.1].0 == x.0,
+            f.links()[r.1].2 == x.1,
+    {
+        let j = choose|j: int| #![trigger f.links()[j]] 0 <= j < f.links().len() && f.links()[j].0 == x.0 && f.links()[j].2 == x.1;
+        assert(has_con(self.cons(), f.links()[j]));
+        let i = choose|i: int| #![trigger self.cons()[i]] 0 <= i < self.cons().len() && self.cons()[i] == (f.links()[j].1, f.links()[j].0 as int);
+        (i, j)
+    }
+
+    /// **The conflicts of the LIRA backend are valid clauses.** Let `c` be a conflict of the
+    /// translator's LIRA backend, with forms `f`, whose claims are the forms' (`ref_ok`). In any
+    /// well-formed interpretation `I`, value the `VarId`s by their terms (`val(I)`, which
+    /// satisfies their definitions) and the backend's variables by `lira_val`: an integral
+    /// valuation that satisfies `c`'s definitions (they are well founded and integral, and no
+    /// slack of them is a free, quotient or opaque variable) and every permanent relation `c`
+    /// relies on (they are quotient rows of `f`). So `c` refutes it: some cited relation fails
+    /// under it. That relation is the one `f` built for a translator constraint with the same
+    /// literal, which holds under `lira_val` whenever the literal is true (`lemma_lit_rel`). So
+    /// the literal is false in `I`, and its negation, which the clause holds, is true. Every
+    /// literal of the clause is such a negation (`only_cited`), of a mapped literal (`con_ok`).
+    proof fn lemma_conflict_valid(&self, f: Forms, c: Refutation)
+        requires
+            self.inv(),
+            f.inv(),
+            f.vdefs() == self.defs(),
+            forall|k: int| 0 <= k < f.links().len() ==> has_con(self.cons(), #[trigger] f.links()[k]),
+            ref_ok(f, c),
+            forall|k: int|
+                0 <= k < c.cites_s().len() ==> (#[trigger] c.cites_s()[k]).0 != 0 && c.cites_s()[k].0 != i32::MIN
+                    && c.clause_s().contains(neg(c.cites_s()[k].0)),
+            only_cited(c.cites_s(), c.clause_s()),
+            refutes(c.defs_s(), c.perms_s(), c.cites_s()),
+            defs_ord(c.defs_s()),
+            defs_int(c.defs_s()),
+        ensures
+            valid_clause(self.sig(), self.lits(), clause_of(c.clause_s())),
+    {
+        let cl = clause_of(c.clause_s());
+        let cites = c.cites_s();
+        let defs = c.defs_s();
+        let o = f.origins();
+        assert(slacks_ok(defs, o)) by {
+            assert forall|k: int| 0 <= k < defs.len() && o.contains_key((#[trigger] defs[k]).0.id) implies o[defs[k].0.id] is Slack by {
+                assert(slacks_fixed(defs, o));
+            }
+        }
+        // Every literal of the clause is the negation of a cited literal, which is mapped.
+        assert forall|q: int| #![trigger cl[q]] 0 <= q < cl.len() implies cl[q] != 0 && self.lits().contains_key(var_of(cl[q])) by {
+            let z = c.clause_s()[q];
+            assert(is_cited(cites, z));
+            let k = choose|k: int| #![trigger cites[k]] 0 <= k < cites.len() && z == neg(cites[k].0);
+            let (i, j) = self.lemma_cite_con(f, cites[k]);
+            assert(self.con_ok(i));
+            assert(cl[q] == -(cites[k].0 as int));
+        }
+        assert forall|I: Interp| #![trigger induced(self.sig().dt, I, self.lits())] wf_interp(self.sig(), I) implies clause_sat(
+            induced(self.sig().dt, I, self.lits()),
+            cl,
+        ) by {
+            let a = induced(self.sig().dt, I, self.lits());
+            let w = self.val(I);
+            let y = lira_val(I, w, o, defs);
+            self.lemma_wdefs(I, w);
+            lemma_lira_val(I, w, o, defs);
+            f.lemma_perms_val(c.perms_s(), I, w, defs);
+            assert(perms_hold(c.perms_s(), y));
+            // Some cited relation fails under `y`.
+            let k = choose|k: int| 0 <= k < cites.len() && !rel_holds(y, #[trigger] cites[k].1);
+            let (i, j) = self.lemma_cite_con(f, cites[k]);
+            let l = cites[k].0;
+            if lit_true(a, l as int) {
+                self.lemma_lit_rel(&f, i, j, I, defs);
+                assert(false);
+            }
+            assert(c.clause_s().contains(neg(l)));
+            let q = choose|q: int| 0 <= q < c.clause_s().len() && c.clause_s()[q] == neg(l);
+            assert(cl[q] == -(l as int));
+            assert(lit_true(a, cl[q]));
+        }
+    }
+
     /// **What the translator provides.** If the pushed constraints `idx` (indices into `cons()`)
     /// have no common integer solution that also satisfies the definitions, then the clause of
     /// their negated literals is valid.
@@ -2055,19 +2615,37 @@ impl ArithTranslator {
 
 } // verus!
 
-/// The incremental arithmetic backend the translator drives.
-pub struct Backend(Box<dyn IncrementalArithSolver>);
+/// A backend other than the incremental LIRA one, behind the trait (the Z3 incremental backend,
+/// outside the verified configuration).
+pub struct OtherBackend(pub Box<dyn IncrementalArithSolver>);
+
+/// The outcome of [`ArithTranslator::check`].
+pub enum CheckOutcome {
+    /// A conflict clause, proved valid (the LIRA backend): queue it with `Glue::push_proved`.
+    Proved(ClauseBuf),
+    /// Anything else. An `Unsat` here is another backend's, unverified.
+    Result(ArithResult),
+}
+
+/// The outcome of [`ArithTranslator::check_partial_trail`].
+pub enum PartialOutcome {
+    /// A conflict clause, proved valid (the LIRA backend): queue it with `Glue::push_proved`.
+    Proved(ClauseBuf),
+    /// Anything else. An `Unsat` here is another backend's, unverified.
+    Result(PartialCheckResult),
+}
 
 // Unverified: the model (`sat`) path, which carries no soundness claim for `unsat`, and the
-// calls that only drive the backend. None of them touches the ghost records or the maps the
-// invariant reads, except through the verified methods.
+// calls that only drive the backend. None of them touches the ghost records, the maps the
+// invariant reads or the backend, except through the verified methods.
 impl ArithTranslator {
-    /// A translator for `backend` (`ArithTranslator::new`).
+    /// A translator for another backend, behind the trait (`ArithTranslator::new`). Outside the
+    /// verified configuration: its conflicts are not verified.
     pub fn with_backend(
         backend: Box<dyn IncrementalArithSolver>,
         solver_state: &SolverState,
     ) -> Self {
-        Self::new(Backend(backend), solver_state)
+        Self::new(Backend::Other(OtherBackend(backend)), solver_state)
     }
 
     /// Drain egraph merge queue and push equalities (verified `push_merges`). Returns new SAT
@@ -2080,30 +2658,40 @@ impl ArithTranslator {
         self.push_merges(merges, solver_state)
     }
 
-    /// Cheap feasibility check on the current trail (no model, no NO probe).
-    pub fn check_partial_trail(&mut self) -> PartialCheckResult {
-        self.backend.0.check_partial_trail()
+    /// Cheap feasibility check on the current trail (no model, no NO probe; verified
+    /// `check_partial`).
+    pub fn check_partial_trail(&mut self, solver_state: &SolverState) -> PartialOutcome {
+        match self.check_partial(solver_state) {
+            PartialCheck::Conflict(clause) => PartialOutcome::Proved(clause),
+            PartialCheck::Result(result) => PartialOutcome::Result(result),
+        }
     }
 
     /// See [`IncrementalArithSolver::is_exact`].
     pub fn is_exact(&self) -> bool {
-        self.backend.0.is_exact()
+        match &self.backend {
+            Backend::Lira(l) => l.is_exact(),
+            Backend::Other(o) => o.0.is_exact(),
+        }
     }
 
-    /// Register all arithmetic terms (with report_in_model=true), call check,
-    /// and translate the result back.
-    pub fn check(&mut self, solver_state: &mut SolverState) -> ArithResult {
+    /// Register all arithmetic terms (with report_in_model=true), call check (verified
+    /// `check_backend`), and translate the result back.
+    pub fn check(&mut self, solver_state: &mut SolverState) -> CheckOutcome {
         let arith_terms = solver_state.arithmetic_terms.clone();
         for term_id in &arith_terms {
             let egraph_id = solver_state.to_egraph_id(*term_id);
             let _ = self.register_model_var(egraph_id, solver_state);
         }
-        let result = self.backend.0.check();
+        let result = match self.check_backend(solver_state) {
+            TheoryCheck::Conflict(clause) => return CheckOutcome::Proved(clause),
+            TheoryCheck::Result(result) => result,
+        };
         #[cfg(debug_assertions)]
         if let ArithCheckResult::Sat(buckets) = &result {
             self.debug_assert_one_value_per_class(buckets, solver_state);
         }
-        self.translate_result(result, solver_state)
+        CheckOutcome::Result(self.translate_result(result, solver_state))
     }
 
     /// Debug-build check of what `drain_merges` maintains: terms in one egraph class
@@ -2166,27 +2754,84 @@ impl ArithTranslator {
             ArithCheckResult::Unknown => ArithResult::Unknown,
         }
     }
-
-    /// Notify the solver of a new decision level.
-    pub fn notify_new_decision_level(&mut self) {
-        self.backend.0.notify_new_decision_level();
-    }
-
-    /// Notify backtrack. VarId bindings are permanent (never recycled), so the
-    /// egraph_id -> VarId map is *not* evicted here: a term keeps the same VarId
-    /// for the whole solve. Evicting it would force re-registration under a new
-    /// VarId on every backtrack — either recycling an index (colliding two
-    /// contradictory `var_N` definitions in Z3, a spurious empty-core unsat) or
-    /// growing the VarId space without bound.
-    pub fn notify_backtrack(&mut self, level: usize) {
-        self.backend.0.notify_backtrack(level);
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use yaspar_ir::ast::{Context, Repr, Typecheck, alg};
+    use yaspar_ir::untyped::UntypedAst;
+
+    /// A solver state with the (registered) assertions of `input`, and a literal for each.
+    fn state_of(input: &str) -> (SolverState, Vec<i32>) {
+        let commands = UntypedAst.parse_script_str(input).expect("parse failed");
+        let mut context = Context::new();
+        let typed = commands.type_check(&mut context).expect("typecheck failed");
+        let assertions: Vec<_> = typed
+            .iter()
+            .filter_map(|c| match c.repr() {
+                alg::Command::Assert(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut ss = SolverState::new(context, true, false, false, false);
+        for a in &assertions {
+            ss.insert_predecessor(a, None, None, false);
+        }
+        let lits = assertions
+            .iter()
+            .map(|a| ss.get_or_allocate_lit_for_term(a))
+            .collect();
+        (ss, lits)
+    }
+
+    fn sorted(mut v: Vec<i32>) -> Vec<i32> {
+        v.sort();
+        v
+    }
+
+    /// The LIRA backend's conflict reaches the propagator as a proved clause, from the full
+    /// check and from the partial one, and it is the negation of the conflicting literals.
+    #[test]
+    fn lira_conflict_is_a_proved_clause() {
+        let (mut ss, lits) = state_of(
+            "(declare-const x Int) (declare-const y Int) (assert (<= (+ x y) 1)) (assert (>= (+ x y) 2))",
+        );
+        let mut t = ArithTranslator::with_lira(SolverConfig::default(), &ss);
+        for lit in &lits {
+            t.on_literal(*lit, &ss);
+        }
+        let expected = sorted(lits.iter().map(|l| -l).collect());
+        match t.check_partial_trail(&ss) {
+            PartialOutcome::Proved(b) => {
+                assert_eq!(b.len(), 1);
+                assert_eq!(sorted(b.get(0).clone()), expected);
+            }
+            PartialOutcome::Result(r) => panic!("expected a proved conflict, got {r:?}"),
+        }
+        match t.check(&mut ss) {
+            CheckOutcome::Proved(b) => {
+                assert_eq!(b.len(), 1);
+                assert_eq!(sorted(b.get(0).clone()), expected);
+            }
+            CheckOutcome::Result(_) => panic!("expected a proved conflict"),
+        }
+    }
+
+    /// Without a conflict, the LIRA backend's model reaches the propagator as before.
+    #[test]
+    fn lira_model_is_a_result() {
+        let (mut ss, lits) = state_of("(declare-const x Int) (assert (<= x 1)) (assert (>= x 0))");
+        let mut t = ArithTranslator::with_lira(SolverConfig::default(), &ss);
+        for lit in &lits {
+            t.on_literal(*lit, &ss);
+        }
+        assert!(matches!(
+            t.check(&mut ss),
+            CheckOutcome::Result(ArithResult::Sat(_, _))
+        ));
+    }
 
     fn keys() -> Vec<Coefficient> {
         let mut ks = vec![Coefficient::Constant];
