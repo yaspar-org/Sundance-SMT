@@ -41,8 +41,9 @@ fn unsupported_theory(sort_name: &str) -> Option<&'static str> {
 ///
 /// Call this as early as possible: it wants the raw typechecked assertions, before let-elimination,
 /// NNF, or any egraph registration, so detecting an unsupported input costs little beyond parsing.
-/// `sub_terms` descends into let bindings and quantifier bodies, so nothing has to be expanded
-/// first for the walk to be complete.
+/// `sub_terms` descends into let bindings and quantifier bodies, but not into the bodies of
+/// `define-fun`s, which only inlining brings in: so `main` runs the check again on the expanded
+/// assertions.
 pub fn reject_unsupported_theories(
     assertions: &[Term],
     context: &mut Context,
