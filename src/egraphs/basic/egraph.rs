@@ -320,6 +320,10 @@ impl Egraph {
     /// existing congruent term (needed for quantifier instantiation and datatype axioms).
     /// Returns true if the term was already registered.
     fn register_term_internal(&mut self, id: u32, op: Op, children: &[u32], dynamic: bool) -> bool {
+        // After the first merge, a new term's children may already be in merged classes, so it
+        // must be merged with any congruent term and re-registered after a backtrack, even when
+        // the caller registers it as static.
+        let dynamic = dynamic || self.stats.merges > 0;
         self.ensure_capacity(id);
 
         // Check if already inserted
@@ -1752,5 +1756,23 @@ impl EgraphTrait for Egraph {
         t2: Self::TermId,
     ) -> Option<Vec<(Self::TermId, Self::TermId)>> {
         self.leastcommonancestor(t1, t2)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A term registered as static after a merge must still join the class of a congruent term:
+    /// after `a = b`, a new `(f b)` is congruent to the existing `(f a)`.
+    #[test]
+    fn term_registered_after_merge_joins_congruent_class() {
+        let mut egraph = Egraph::new();
+        let a = egraph.register_term(Op::App("a".into()), &[], false);
+        let b = egraph.register_term(Op::App("b".into()), &[], false);
+        let fa = egraph.register_term(Op::App("f".into()), &[a], false);
+        assert!(egraph.assert_equal(a, b).conflict.is_none());
+        let fb = egraph.register_term(Op::App("f".into()), &[b], false);
+        assert!(egraph.are_equal(fa, fb));
     }
 }
