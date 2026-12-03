@@ -181,6 +181,9 @@ pub fn cdcl_decision_procedure(
                 }
             }),
         trail_atoms: std::collections::HashMap::new(),
+        implied: Vec::new(),
+        implied_by: Default::default(),
+        reason_clause: None,
     }));
 
     match &mut solver {
@@ -199,6 +202,12 @@ pub fn cdcl_decision_procedure(
     // notifies a variable that is already fixed when it is observed from inside
     // `add_observed_var`, which would re-enter the propagator while `sync_new_vars` holds it.
     propagator.borrow_mut().sync_new_vars();
+    {
+        let mut propagator = propagator.borrow_mut();
+        let ss = &mut propagator.solver_state;
+        let (t, f) = (ss.to_egraph_id(ss.true_uid), ss.to_egraph_id(ss.false_uid));
+        ss.egraph.record_bool_merges(t, f);
+    }
 
     debug_println!(1, 1, "Adding {} clauses to solver", clauses.len());
 
