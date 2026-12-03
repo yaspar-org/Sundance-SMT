@@ -247,6 +247,13 @@ pub struct Egraph {
     /// to the arithmetic solver. A term's sort never changes, so a per-term mark
     /// cannot go stale.
     int_terms: Vec<bool>,
+    /// Union-find over the same classes as the proof forest, for a constant-time `find`:
+    /// the class root of each id, the members of each class as a circular list, and class sizes.
+    uf_root: Vec<u32>,
+    uf_next: Vec<u32>,
+    uf_size: Vec<u32>,
+    /// `(x_root, y_root)` of each union in `proof_forest_backtrack_stack`, in the same order.
+    uf_trail: Vec<(u32, u32)>,
     /// Accumulated egraph statistics.
     pub(crate) stats: EgraphStats,
 }
@@ -298,6 +305,10 @@ impl Egraph {
             incremental_arithmetic: false,
             arithmetic_merge_queue: Vec::new(),
             int_terms: Vec::new(),
+            uf_root: vec![0],
+            uf_next: vec![0],
+            uf_size: vec![1],
+            uf_trail: Vec::new(),
             stats: EgraphStats::default(),
         }
     }
@@ -444,6 +455,12 @@ impl Egraph {
                 FastDeterministicHashMap::default(),
             );
         }
+        while self.uf_root.len() < self.proof_forest.len() {
+            let i = self.uf_root.len() as u32;
+            self.uf_root.push(i);
+            self.uf_next.push(i);
+            self.uf_size.push(1);
+        }
     }
 
     /// Register an opaque term — allocates a full slot with a proof_forest Root
@@ -501,12 +518,48 @@ impl Egraph {
     }
 
     fn find(&self, x: u32) -> u32 {
-        let p: &ProofForestEdge = &self.proof_forest[x as usize];
-        match p {
-            ProofForestEdge::Root { .. } => x,
-            ProofForestEdge::Congruence { parent: p, .. }
-            | ProofForestEdge::Equality { parent: p, .. } => self.find(*p),
+        let root = self.uf_root[x as usize];
+        debug_assert_eq!(root, self.proof_forest_root(x));
+        root
+    }
+
+    /// The root of `x`'s proof-forest tree, which `uf_root` mirrors.
+    fn proof_forest_root(&self, mut x: u32) -> u32 {
+        loop {
+            match &self.proof_forest[x as usize] {
+                ProofForestEdge::Root { .. } => return x,
+                ProofForestEdge::Congruence { parent, .. }
+                | ProofForestEdge::Equality { parent, .. } => x = *parent,
+            }
         }
+    }
+
+    /// Move the members of class `y_root` into class `x_root`.
+    fn uf_merge(&mut self, x_root: u32, y_root: u32) {
+        let mut n = y_root;
+        loop {
+            self.uf_root[n as usize] = x_root;
+            n = self.uf_next[n as usize];
+            if n == y_root {
+                break;
+            }
+        }
+        self.uf_next.swap(x_root as usize, y_root as usize);
+        self.uf_size[x_root as usize] += self.uf_size[y_root as usize];
+    }
+
+    /// Undo `uf_merge(x_root, y_root)`. Merges are undone in reverse order.
+    fn uf_split(&mut self, x_root: u32, y_root: u32) {
+        self.uf_next.swap(x_root as usize, y_root as usize);
+        let mut n = y_root;
+        loop {
+            self.uf_root[n as usize] = y_root;
+            n = self.uf_next[n as usize];
+            if n == y_root {
+                break;
+            }
+        }
+        self.uf_size[x_root as usize] -= self.uf_size[y_root as usize];
     }
 
     // FIND operation for union-find
@@ -1025,6 +1078,8 @@ impl Egraph {
             let (_, backtrack_equality, y, y_root) =
                 self.proof_forest_backtrack_stack.pop().unwrap();
             self.proof_forest_backtrack(backtrack_equality, y, y_root);
+            let (x_root, y_root) = self.uf_trail.pop().unwrap();
+            self.uf_split(x_root, y_root);
         }
 
         // Replay sig_trail in reverse AFTER UF is restored.
@@ -1092,6 +1147,7 @@ impl Egraph {
             self.predecessors_created_by_quantifiers.clear();
             self.union_to_eclass.clear();
             self.proof_forest_backtrack_stack = vec![];
+            self.uf_trail.clear();
             self.sig_trail.clear();
         }
     }
@@ -1327,6 +1383,7 @@ impl Egraph {
                 y_root,
                 y_root_parent.clone(),
             ));
+            self.uf_trail.push((x_root, y_root));
         }
 
         // Perform the union first so we can check for disequality violations early.
@@ -1338,6 +1395,7 @@ impl Egraph {
             self.display_term(y_root)
         );
         self.make_root(y, proof_parent);
+        self.uf_merge(x_root, y_root);
 
         // Early conflict check: x_root's existing disequalities may already be
         // violated now that y's class has been merged in.
