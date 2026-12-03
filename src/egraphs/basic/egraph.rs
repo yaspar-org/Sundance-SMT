@@ -974,6 +974,13 @@ impl Egraph {
             }
         }
 
+        // The replayed terms are now reconciled at `level`, so move them to `level`: a later
+        // backtrack to `level` or above need not replay them again.
+        if level > 0 && self.union_to_eclass.len() > level + 1 {
+            let replayed: Vec<u32> = self.union_to_eclass.drain(level + 1..).flatten().collect();
+            self.union_to_eclass[level].extend(replayed);
+        }
+
         // Clear at level 0
         if level == 0 {
             self.union_to_eclass.clear();
