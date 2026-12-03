@@ -239,6 +239,11 @@ pub struct Egraph {
     uf_trail: Vec<(u32, u32)>,
     /// Accumulated egraph statistics.
     pub(crate) stats: EgraphStats,
+    /// The ids of `true` and `false`, once merges into their classes are recorded.
+    bool_constants: Option<(u32, u32)>,
+    /// Terms that joined the class of `true` or `false` (term, value), not yet taken by
+    /// `take_bool_merges`.
+    bool_merges: Vec<(u32, bool)>,
 }
 
 /// Statistics accumulated by the egraph.
@@ -294,6 +299,8 @@ impl Egraph {
             uf_size: vec![1],
             uf_trail: Vec::new(),
             stats: EgraphStats::default(),
+            bool_constants: None,
+            bool_merges: Vec::new(),
         }
     }
 
@@ -504,6 +511,16 @@ impl Egraph {
                 | ProofForestEdge::Equality { parent, .. } => x = *parent,
             }
         }
+    }
+
+    /// From now on, record the terms that join the class of `t` (true) or `f` (false).
+    pub(crate) fn record_bool_merges(&mut self, t: u32, f: u32) {
+        self.bool_constants = Some((t, f));
+    }
+
+    /// The terms that joined the class of true or false since the last call, with their value.
+    pub(crate) fn take_bool_merges(&mut self) -> Vec<(u32, bool)> {
+        std::mem::take(&mut self.bool_merges)
     }
 
     /// Move the members of class `y_root` into class `x_root`; returns the moved members.
@@ -1238,6 +1255,19 @@ impl Egraph {
         );
         self.make_root(y, proof_parent);
         let y_members = self.uf_merge(x_root, y_root);
+        if let Some((t, f)) = self.bool_constants {
+            let value = if x_root == self.uf_root[t as usize] {
+                Some(true)
+            } else if x_root == self.uf_root[f as usize] {
+                Some(false)
+            } else {
+                None
+            };
+            if let Some(value) = value {
+                self.bool_merges
+                    .extend(y_members.iter().map(|&m| (m, value)));
+            }
+        }
 
         // Early conflict check: x_root's existing disequalities may already be
         // violated now that y's class has been merged in.

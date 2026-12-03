@@ -17,7 +17,7 @@ use crate::quantifiers::quantifier::{
 };
 use crate::solver_state::{SolverState, process_assignment};
 use crate::stats::SolverStats;
-use crate::utils::{DeterministicHashMap, DeterministicHashSet};
+use crate::utils::{DeterministicHashMap, DeterministicHashSet, FastDeterministicHashMap};
 use cadical_sys::{CaDiCal, ExternalPropagator};
 use dashu::integer::IBig;
 use std::cell::RefCell;
@@ -118,6 +118,13 @@ pub struct CustomExternalPropagator {
     // at the end (only complete then, as new literals appear during the search).
     pub trail_writer: Option<std::io::BufWriter<std::fs::File>>,
     pub trail_atoms: std::collections::HashMap<i32, String>,
+    /// Literals implied by the e-graph, not yet propagated.
+    pub implied: Vec<i32>,
+    /// For each propagated literal, the e-graph terms whose equality implies it: the atom and
+    /// the `true` or `false` constant. The reason clause is built when CaDiCaL asks for it.
+    pub implied_by: FastDeterministicHashMap<i32, (u32, u32)>,
+    /// The reason clause being handed to CaDiCaL, one literal per call.
+    pub reason_clause: Option<Vec<i32>>,
 }
 
 impl CustomExternalPropagator {
@@ -410,6 +417,63 @@ impl CustomExternalPropagator {
         self.stats.instantiation_rounds += 1;
         self.pending = Some(pending);
         true
+    }
+
+    /// An unassigned literal whose atom the e-graph has merged with `true` or `false`, or 0.
+    fn next_implied_literal(&mut self) -> i32 {
+        for (term, value) in self.solver_state.egraph.take_bool_merges() {
+            let uid = self.solver_state.to_solver_uid(term);
+            if let Some(&var) = self.solver_state.cnf_cache.var_map.get(&uid) {
+                self.implied.push(if value { var } else { -var });
+            }
+        }
+        while let Some(lit) = self.implied.pop() {
+            let var = lit.abs();
+            if var >= self.last_observed_var
+                || self.assignments.get(var as usize).is_some_and(|&a| a != 0)
+            {
+                continue;
+            }
+            let ss = &mut self.solver_state;
+            let Some(atom) = ss
+                .cnf_cache
+                .var_map_reverse
+                .get(&var)
+                .and_then(|uid| ss.id_map.get_by_left(uid).copied())
+            else {
+                continue;
+            };
+            let constant = ss.to_egraph_id(if lit > 0 { ss.true_uid } else { ss.false_uid });
+            // skip merges undone by a backtrack
+            if ss.egraph.are_equal(atom, constant) {
+                self.implied_by.insert(lit, (atom, constant));
+                return lit;
+            }
+        }
+        0
+    }
+
+    /// The reason clause `lit | -e1 | ... | -en` of an implied literal, where e1..en are the
+    /// equality literals that explain `atom = constant`; None if one of them is not true.
+    fn implied_reason(&mut self, lit: i32, atom: u32, constant: u32) -> Option<Vec<i32>> {
+        let equalities = self.solver_state.egraph.explain_equality(atom, constant)?;
+        let mut clause = vec![lit];
+        for (a, b) in equalities {
+            let eq = self.solver_state.make_eq(a, b);
+            let value = self
+                .assignments
+                .get(eq.unsigned_abs() as usize)
+                .copied()
+                .unwrap_or(0);
+            if value == 0 || (value > 0) != (eq > 0) {
+                return None;
+            }
+            if eq != lit {
+                clause.push(-eq);
+            }
+        }
+        clause.reverse();
+        Some(clause)
     }
 
     fn reset_eager_qi_for_level(&mut self) {
@@ -962,21 +1026,38 @@ impl ExternalPropagator for CustomExternalPropagator {
 
     fn cb_propagate(&mut self) -> i32 {
         debug_println!(7, 0, "PROPAGATOR: Propagation callback invoked");
-        // For now, no propagation
-        // This could deduce new assignments
-        0
+        self.next_implied_literal()
     }
 
-    fn cb_add_reason_clause_lit(&mut self, _propagated_lit: i32) -> i32 {
+    fn cb_add_reason_clause_lit(&mut self, propagated_lit: i32) -> i32 {
         debug_println!(
             7,
             0,
             "PROPAGATOR: Adding reason clause for literal {}",
-            _propagated_lit
+            propagated_lit
         );
-        // For now, no reason clauses
-        // This could explain propagations
-        0
+        // The first call for a literal builds its reason clause and records it in the proof as a
+        // QF_UF lemma; the clause is then handed out one literal per call, followed by 0.
+        if self.reason_clause.is_none() {
+            let (atom, constant) = self.implied_by[&propagated_lit];
+            let clause = self
+                .implied_reason(propagated_lit, atom, constant)
+                .unwrap_or_else(|| panic!("reason of {propagated_lit} is not true"));
+            {
+                let mut tracer = self.proof_tracer.borrow_mut();
+                tracer.add_theory_clause(&clause, Theory::QfUf);
+                tracer.register_clause_for_cadical_callback(&clause);
+            }
+            for &l in &clause {
+                self.add_lit_to_proof_tracer(l);
+            }
+            self.reason_clause = Some(clause);
+        }
+        let lit = self.reason_clause.as_mut().unwrap().pop();
+        if lit.is_none() {
+            self.reason_clause = None;
+        }
+        lit.unwrap_or(0)
     }
 
     fn cb_has_external_clause(&mut self, is_forgettable: &mut bool) -> bool {
