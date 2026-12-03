@@ -24,6 +24,7 @@ use crate::debug_println;
 use crate::egraphs::basic::egraph::Egraph;
 use crate::egraphs::traits::EgraphTrait;
 use crate::proof::Theory;
+use crate::relevancy::Relevancy;
 use crate::solver_types::{
     Assertion, ConstructorType, ConstructorType::*, Polarity, Quantifier, TermOption,
 };
@@ -174,6 +175,9 @@ pub struct SolverState {
     pub stat_dt_splits: u64,
     /// `distinct` atoms whose negation lemma has been emitted.
     pub negated_distinct_lemmas: HashSet<u64>,
+
+    /// Z3-style relevancy (`--relevancy`).
+    pub relevancy: Relevancy,
 }
 
 impl SolverState {
@@ -216,6 +220,7 @@ impl SolverState {
             stat_dt_constructor_ax: 0,
             stat_dt_splits: 0,
             negated_distinct_lemmas: HashSet::new(),
+            relevancy: Relevancy::default(),
         }
     }
 
