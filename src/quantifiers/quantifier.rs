@@ -35,6 +35,7 @@ struct DeferredInstantiation {
 }
 
 struct DeferredSkolemization {
+    quantifier_id: u64,
     skolem: Term,
     skolem_vars: Vec<(Str, Sort)>,
     is_exists: bool,
@@ -106,6 +107,8 @@ pub(crate) fn instantiate_quantifiers(
         })
         .collect();
 
+    // With relevancy, only relevant terms are matched: bring the marks up to date.
+    solver_state.egraph.propagate_relevancy();
     // Match the multi-patterns of all quantifiers to instantiate in one batched pass; the loop
     // below takes the matches in the same order.
     let multipatterns: Vec<&[PatternId]> = assigned
@@ -142,6 +145,7 @@ pub(crate) fn instantiate_quantifiers(
                 skolemize(&term, &mut solver_state.context, quantifier_is_exists);
 
             deferred_skolemizations.push_back(DeferredSkolemization {
+                quantifier_id: quantifier.id,
                 skolem,
                 skolem_vars,
                 is_exists: quantifier_is_exists,
@@ -264,6 +268,7 @@ fn process_deferred_skolemizations(
 ) -> Vec<QuantifierInstance> {
     let mut results = vec![];
     for DeferredSkolemization {
+        quantifier_id,
         skolem,
         skolem_vars,
         is_exists,
@@ -274,6 +279,7 @@ fn process_deferred_skolemizations(
         let reduced_skolem = reduced_skolem.nnf(solver_state);
         let additional_constraints =
             check_for_function_bool(&reduced_skolem, solver_state, true, ddsmt, lazy_dt);
+        solver_state.relevancy.add_axioms(&additional_constraints);
 
         solver_state.insert_predecessor(&reduced_skolem, None, None, true);
 
@@ -305,6 +311,12 @@ fn process_deferred_skolemizations(
                 },
             );
 
+        add_relevancy_body(
+            solver_state,
+            quantifier_id,
+            quantifier_dimacs_literal,
+            &reduced_skolem,
+        );
         let skolem_imp = vec![-quantifier_dimacs_literal, reduced_skolem_literal];
         let mut skolem_clauses = vec![skolem_imp];
 
@@ -380,6 +392,12 @@ fn process_deferred_instantiations(
             .collect();
 
         let quantifier_dimacs_literal = if is_exists { -literal } else { literal };
+        add_relevancy_body(
+            solver_state,
+            quantifier_id,
+            quantifier_dimacs_literal,
+            &nnf_term,
+        );
         let nnf_term_literal = solver_state.get_lit_from_term(&nnf_term);
         // Must happen *after* `cnf_tseitin` so Tseitin literals are registered first
         let subst_literal = if t.uid() != nnf_term.uid() {
@@ -420,6 +438,7 @@ fn process_deferred_instantiations(
 
         let additional_constraints =
             check_for_function_bool(&nnf_term, solver_state, true, ddsmt, lazy_dt);
+        solver_state.relevancy.add_axioms(&additional_constraints);
         proof_tracer.borrow_mut().push_steps(
             &additional_constraints,
             ProofStepType::TheoryClause(Theory::Background),
@@ -431,4 +450,16 @@ fn process_deferred_instantiations(
         results.push(QuantifierInstance::Instantiation { clauses });
     }
     results
+}
+
+/// Record `body`, the body of an instance or skolemization of `quantifier` that holds when `gate`
+/// is true, for relevancy.
+fn add_relevancy_body(solver_state: &mut SolverState, quantifier: u64, gate: i32, body: &Term) {
+    if !solver_state.relevancy.enabled {
+        return;
+    }
+    solver_state.relevancy.add_body(quantifier, gate, body);
+    if let Some(&id) = solver_state.id_map.get_by_left(&body.uid()) {
+        solver_state.egraph.add_relevant_when_true(id);
+    }
 }

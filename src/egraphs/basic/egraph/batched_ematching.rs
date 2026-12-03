@@ -8,7 +8,7 @@
 //!
 //! 1. The applications of the symbols that occur in the patterns are copied into flat tables,
 //!    together with their classes and an index from (symbol, argument position, argument class)
-//!    to applications.
+//!    to applications. With relevancy on, only the relevant applications are copied.
 //! 2. The patterns are flattened into nodes, children before parents; identical nodes are shared.
 //! 3. Each node gets a match table: the distinct (class, variable classes) rows of the
 //!    applications it matches. A node takes its candidate applications from the most selective
@@ -181,9 +181,13 @@ impl<'a> Flattener<'a> {
             return Some(symbol);
         }
         let terms = self.egraph.function_maps.get(&name)?;
+        let candidates = self.egraph.match_candidates();
         let symbol = apps.symbol_range.len() as u32;
         let first = apps.class.len() as u32;
         for (term, args) in terms {
+            if candidates.is_some_and(|c| !c.get(*term as usize).copied().unwrap_or(false)) {
+                continue;
+            }
             let app = apps.class.len() as u32;
             apps.class.push(self.egraph.find(*term));
             for (position, &arg) in args.iter().enumerate() {

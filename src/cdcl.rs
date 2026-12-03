@@ -207,6 +207,16 @@ pub fn cdcl_decision_procedure(
         let ss = &mut propagator.solver_state;
         let (t, f) = (ss.to_egraph_id(ss.true_uid), ss.to_egraph_id(ss.false_uid));
         ss.egraph.record_bool_merges(t, f);
+        // the input assertions are the relevant roots of e-graph relevancy
+        if ss.relevancy.enabled {
+            let roots: Vec<u32> = ss
+                .relevancy
+                .input_roots
+                .iter()
+                .filter_map(|uid| ss.id_map.get_by_left(uid).copied())
+                .collect();
+            ss.egraph.enable_relevancy(&roots);
+        }
     }
 
     debug_println!(1, 1, "Adding {} clauses to solver", clauses.len());

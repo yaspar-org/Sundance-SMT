@@ -48,6 +48,10 @@ pub struct Args {
     /// A negative value exhausts one fresh matching round per level; 0 disables eager QI.
     #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
     pub eager_qi: i32,
+    /// Z3-style relevancy for problems with quantifiers: decide only relevant atoms, accept
+    /// partial models whose relevant part checks, and match triggers only against relevant terms
+    #[arg(long, default_value_t = false)]
+    pub relevancy: bool,
     /// Infer triggers for `forall` quantifiers that lack a `:pattern` annotation
     /// (Simplify/Z3-style auto-trigger inference). A `forall` without a trigger
     /// (when this is off, or when no trigger can be inferred) is never

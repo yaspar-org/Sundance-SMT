@@ -327,7 +327,8 @@ impl CustomExternalPropagator {
         self.disequalities.borrow_mut().push(clause);
     }
 
-    fn queue_theory_clause(&self, clause: Vec<i32>, theory: Theory) {
+    fn queue_theory_clause(&mut self, clause: Vec<i32>, theory: Theory) {
+        self.solver_state.relevancy.add_theory_lemma(&clause);
         self.proof_tracer
             .borrow_mut()
             .add_theory_clause(&clause, theory);
@@ -367,11 +368,12 @@ impl CustomExternalPropagator {
             arith.drain_merges(&mut self.solver_state);
         }
         self.sync_new_vars();
+        self.relevancy_on_new_instances();
     }
 
     /// Materialize up to `cap` items from the current matching round.
     /// A zero cap is unbounded.
-    fn materialize_pending(&mut self, cap: usize) -> usize {
+    pub(crate) fn materialize_pending(&mut self, cap: usize) -> usize {
         let Some(mut pending) = self.pending.take() else {
             return 0;
         };
@@ -401,7 +403,10 @@ impl CustomExternalPropagator {
 
     /// Refresh trigger matches only after every item from the previous matching
     /// round has been materialized.
-    fn start_quantifier_instantiation_round(&mut self, allow_skolemization: bool) -> bool {
+    pub(crate) fn start_quantifier_instantiation_round(
+        &mut self,
+        allow_skolemization: bool,
+    ) -> bool {
         debug_assert!(self.pending.is_none());
         let pending = instantiate_quantifiers(
             &mut self.solver_state,
@@ -476,6 +481,99 @@ impl CustomExternalPropagator {
         Some(clause)
     }
 
+    /// Give an assigned literal to the e-graph and datatypes (`process_assignment`) and, if
+    /// `with_arith`, to the incremental arithmetic solver. Conflicts and lemmas are queued as
+    /// external clauses.
+    pub(crate) fn theory_process(&mut self, lit: i32, with_arith: bool) {
+        let negated_model_or_datatype_constraints_opt =
+            process_assignment(lit, &mut self.solver_state, self.decision_level);
+
+        // Drain merges triggered by this assignment, then push the lit
+        // itself if it's arithmetic.
+        if let Some(arith) = self.arith.as_mut() {
+            let new_merge_lits = arith.drain_merges(&mut self.solver_state);
+            if with_arith {
+                arith.on_literal(lit, &mut self.solver_state);
+            }
+            for new_lit in new_merge_lits {
+                self.add_observed_variable(new_lit);
+                self.add_lit_to_proof_tracer(new_lit);
+            }
+        }
+        self.sync_new_vars();
+
+        if let Some(negated_model_or_datatype_constraints) =
+            negated_model_or_datatype_constraints_opt
+        {
+            for (constraint, theory) in negated_model_or_datatype_constraints {
+                // todo: deleting this ordering thing -> just for debugging
+                let mut constraint_ordered = constraint.clone();
+                constraint_ordered.sort();
+                debug_println!(
+                    16,
+                    0,
+                    "[in notify_assignment] We have the following constraint: {:?}",
+                    constraint_ordered
+                );
+                if is_important(12) {
+                    for lit in constraint.clone() {
+                        debug_println!(12, 4, "{}", self.solver_state.get_term_from_lit(lit));
+                    }
+                }
+                let mut shrunk_constraint = vec![];
+                let mut already_considered = DeterministicHashSet::default();
+                for lit in constraint {
+                    if already_considered.contains(&lit) {
+                        // TODO: we are checking for repeats here, but we should fix this at the conflict clause level so that we never get repeats
+                        // the repeats are coming from (= x y) and true being merged and x and y being merged
+                        debug_println!(
+                            2,
+                            0,
+                            "Skipping literal {lit} from negated model because it is repeated"
+                        );
+                    } else {
+                        shrunk_constraint.push(lit);
+                        already_considered.insert(lit);
+                    }
+                }
+                // todo: deleting this ordering thing -> just for debugging
+                let mut shrunk_constraint_ordered = shrunk_constraint.clone();
+                shrunk_constraint_ordered.sort();
+                debug_println!(
+                    16,
+                    1,
+                    "After shrinking [ in notify_assignment]: {:?}",
+                    shrunk_constraint_ordered
+                );
+                debug_println!(11, 1, "This corresponds to ");
+                for lit in shrunk_constraint.iter() {
+                    debug_println!(11, 1, "  {}", self.solver_state.get_term_from_lit(*lit));
+                }
+                self.sync_new_vars();
+
+                // Store the theory lemma with its proof steps
+                // TODO: I am not doing proof step stuff right now, but I need to add it back in
+                // let proof_steps = self.solver_state.egraph.get_proof_steps_for_lemma(&shrunk_constraint);
+
+                debug_println!(
+                    14 - 3,
+                    0,
+                    "In case 1 currently disequalities: {:?}",
+                    self.disequalities.borrow()
+                );
+
+                // let theory_reason = format!("congruence_closure_level_{}", self.decision_level);
+                self.queue_theory_clause(shrunk_constraint, theory);
+                debug_println!(
+                    14 - 3,
+                    0,
+                    "We have the following disequalities: {:?}",
+                    self.disequalities.borrow()
+                );
+            }
+        }
+    }
+
     fn reset_eager_qi_for_level(&mut self) {
         self.eager_qi.reset();
     }
@@ -543,98 +641,21 @@ impl ExternalPropagator for CustomExternalPropagator {
                 continue;
             }
 
-            self.add_lit_to_proof_tracer(*lit);
-
-            let negated_model_or_datatype_constraints_opt =
-                process_assignment(*lit, &mut self.solver_state, self.decision_level);
-
-            // Drain merges triggered by this assignment, then push the lit
-            // itself if it's arithmetic.
-            if let Some(arith) = self.arith.as_mut() {
-                let new_merge_lits = arith.drain_merges(&mut self.solver_state);
-                arith.on_literal(*lit, &mut self.solver_state);
-                for new_lit in new_merge_lits {
-                    self.add_observed_variable(new_lit);
-                    self.add_lit_to_proof_tracer(new_lit);
-                }
+            if self.relevancy_skip_assignment(*lit) {
+                continue;
             }
-            self.sync_new_vars();
-
-            if let Some(negated_model_or_datatype_constraints) =
-                negated_model_or_datatype_constraints_opt
-            {
-                for (constraint, theory) in negated_model_or_datatype_constraints {
-                    // todo: deleting this ordering thing -> just for debugging
-                    let mut constraint_ordered = constraint.clone();
-                    constraint_ordered.sort();
-                    debug_println!(
-                        16,
-                        0,
-                        "[in notify_assignment] We have the following constraint: {:?}",
-                        constraint_ordered
-                    );
-                    if is_important(12) {
-                        for lit in constraint.clone() {
-                            debug_println!(12, 4, "{}", self.solver_state.get_term_from_lit(lit));
-                        }
-                    }
-                    let mut shrunk_constraint = vec![];
-                    let mut already_considered = DeterministicHashSet::default();
-                    for lit in constraint {
-                        if already_considered.contains(&lit) {
-                            // TODO: we are checking for repeats here, but we should fix this at the conflict clause level so that we never get repeats
-                            // the repeats are coming from (= x y) and true being merged and x and y being merged
-                            debug_println!(
-                                2,
-                                0,
-                                "Skipping literal {lit} from negated model because it is repeated"
-                            );
-                        } else {
-                            shrunk_constraint.push(lit);
-                            already_considered.insert(lit);
-                        }
-                    }
-                    // todo: deleting this ordering thing -> just for debugging
-                    let mut shrunk_constraint_ordered = shrunk_constraint.clone();
-                    shrunk_constraint_ordered.sort();
-                    debug_println!(
-                        16,
-                        1,
-                        "After shrinking [ in notify_assignment]: {:?}",
-                        shrunk_constraint_ordered
-                    );
-                    debug_println!(11, 1, "This corresponds to ");
-                    for lit in shrunk_constraint.iter() {
-                        debug_println!(11, 1, "  {}", self.solver_state.get_term_from_lit(*lit));
-                    }
-                    self.sync_new_vars();
-
-                    // Store the theory lemma with its proof steps
-                    // TODO: I am not doing proof step stuff right now, but I need to add it back in
-                    // let proof_steps = self.solver_state.egraph.get_proof_steps_for_lemma(&shrunk_constraint);
-
-                    debug_println!(
-                        14 - 3,
-                        0,
-                        "In case 1 currently disequalities: {:?}",
-                        self.disequalities.borrow()
-                    );
-
-                    // let theory_reason = format!("congruence_closure_level_{}", self.decision_level);
-                    self.queue_theory_clause(shrunk_constraint, theory);
-                    debug_println!(
-                        14 - 3,
-                        0,
-                        "We have the following disequalities: {:?}",
-                        self.disequalities.borrow()
-                    );
-                }
+            self.add_lit_to_proof_tracer(*lit);
+            if self.solver_state.relevancy.enabled {
+                self.relevancy_on_assignment(*lit);
+            } else {
+                self.theory_process(*lit, true);
             }
         }
 
         // Trigger matching, like incremental arithmetic above, can use a
         // partial assignment. Existing pending work is always consumed before
         // another matching round is created.
+        self.solver_state.egraph.propagate_relevancy();
         self.eagerly_instantiate_quantifiers();
         self.check_partial_arithmetic_trail();
     }
@@ -650,6 +671,7 @@ impl ExternalPropagator for CustomExternalPropagator {
         );
         self.decision_level += 1;
         self.reset_eager_qi_for_level();
+        self.relevancy_on_new_decision_level();
         // Record solver hash at new level
         while self.decision_level >= self.solver_state.hash_at_level.len() {
             self.solver_state
@@ -707,12 +729,14 @@ impl ExternalPropagator for CustomExternalPropagator {
             }
         }
         self.sync_new_vars();
+        self.relevancy_on_backtrack(level);
 
         debug_println!(16, 0, "Ending backtracking at level {}", level);
         debug_println!(11, 0, "{}", self.solver_state.egraph);
     }
 
     fn cb_check_found_model(&mut self, model: &[i32]) -> bool {
+        self.relevancy_before_model_check();
         // --trail-out: every model seen here in a non-SAT run is refuted;
         // note any new literals in the atom map and stream the trail line.
         if self.trail_writer.is_some() {
@@ -989,7 +1013,9 @@ impl ExternalPropagator for CustomExternalPropagator {
         }
 
         debug_println!(11, 0, "Starting quantifier instantiations");
-        if !self.start_quantifier_instantiation_round(true) {
+        if !self.start_quantifier_instantiation_round(true)
+            && !self.instantiation_round_over_all_terms()
+        {
             debug_println!(10, 0, "{}", self.solver_state.egraph);
             assert!(self.disequalities.borrow().is_empty());
             return true;
@@ -1007,6 +1033,10 @@ impl ExternalPropagator for CustomExternalPropagator {
 
     fn cb_decide(&mut self) -> i32 {
         debug_println!(7, 0, "PROPAGATOR: Decision callback invoked");
+        let decision = self.relevancy_decide();
+        if decision != 0 {
+            return decision;
+        }
 
         // For recursive datatypes, prefer base-case constructors to avoid infinite expansion
         if self.solver_state.datatype_info.has_recursive_datatype() {
