@@ -14,6 +14,8 @@ use std::default::Default;
 use std::fmt;
 use yaspar_ir::ast::Local;
 
+pub(crate) mod batched_ematching;
+
 /// Key for the signature table: (operator, canonical children). The operator is `SIG_EQ`,
 /// `SIG_ITE`, or `SIG_APP` plus the interned function symbol.
 type SigKey = (u32, Children);

@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use crate::cnf::{CNFConversion, push_literal_if_not_tautology};
-use crate::egraphs::EgraphTrait;
+use crate::egraphs::PatternId;
 use crate::preprocess::check_for_function_bool;
 use crate::proof::{ProofStepType, SMTProofTracer, Theory};
 use crate::quantifiers::skolem::skolemize;
@@ -85,38 +85,53 @@ pub(crate) fn instantiate_quantifiers(
 ) -> PendingInstantiations {
     let eager_skolem = solver_state.eager_skolem;
     debug_println!(24, 0, "Starting a matching round");
-    let quantifiers = &solver_state.quantifiers.clone();
+    // Nothing below adds quantifiers: take the list for the round instead of cloning it.
+    let quantifiers = std::mem::take(&mut solver_state.quantifiers);
+
+    // The assigned quantifiers: (index, literal, polarity).
+    // If an odd number of these is true (i.e., XOR true) -> skolemize;
+    // if an even number of these is true (i.e., XOR false) -> instantiate.
+    let assigned: Vec<(usize, i32, bool)> = quantifiers
+        .iter()
+        .enumerate()
+        .filter_map(|(i, quantifier)| {
+            let literal = solver_state.get_lit_from_u64(quantifier.id);
+            assert!(literal != 0); // todo: note I think this should actually always be positive but not sure
+            let assignment = assignments
+                .get(literal.unsigned_abs() as usize)
+                .copied()
+                .unwrap_or(0);
+            let is_exists = quantifier.polarity == Polarity::Existential;
+            (assignment != 0).then_some((i, literal, (assignment > 0) ^ (literal > 0) ^ is_exists))
+        })
+        .collect();
+
+    // Match the multi-patterns of all quantifiers to instantiate in one batched pass; the loop
+    // below takes the matches in the same order.
+    let multipatterns: Vec<&[PatternId]> = assigned
+        .iter()
+        .filter(|&&(_, _, polarity)| !polarity)
+        .flat_map(|&(i, _, _)| quantifiers[i].triggers.iter().map(Vec::as_slice))
+        .collect();
+    let mut round_matches = solver_state
+        .egraph
+        .match_multipatterns(&multipatterns)
+        .into_iter();
+
     let mut skolemized_quantifier_idxs = vec![];
     let mut deferred_skolemizations: VecDeque<DeferredSkolemization> = VecDeque::new();
     let mut deferred_instantiations: VecDeque<DeferredInstantiation> = VecDeque::new();
 
-    // We `enumerate()` so we can update quantifiers[i].skolemized after the loop
-    for (i, quantifier) in quantifiers.iter().enumerate() {
+    // `i` indexes `quantifiers`, so we can update quantifiers[i].skolemized after the loop
+    for &(i, quantifier_literal, quantifier_polarity) in &assigned {
+        let quantifier = &quantifiers[i];
         debug_println!(
             19,
             0,
             "We have the quantifier {}",
             solver_state.get_term(quantifier.id)
         );
-
-        // check if the quantifier is assigned
-        let quantifier_literal = solver_state.get_lit_from_u64(quantifier.id);
-        assert!(quantifier_literal != 0); // todo: note I think this should actually always be positive but not sure
-        let quantifier_assignment = assignments
-            .get(quantifier_literal.unsigned_abs() as usize)
-            .copied()
-            .unwrap_or(0);
-
-        // if the quantifier is unassigned, we can skip it
-        if quantifier_assignment == 0 {
-            continue;
-        }
-
-        // if an odd number of these is true (i.e., XOR true) -> skolemize
-        // if an even number of these is true (i.e., XOR false) -> instantiate
         let quantifier_is_exists = quantifier.polarity == Polarity::Existential;
-        let quantifier_polarity =
-            (quantifier_assignment > 0) ^ (quantifier_literal > 0) ^ quantifier_is_exists;
 
         // if the quantifier has positive polarity or we are doing ddsmt optimizations, and we haven't skolemized it yet, then we skolemize it
         if allow_skolemization && (quantifier_polarity || eager_skolem) && !quantifier.skolemized {
@@ -148,28 +163,24 @@ pub(crate) fn instantiate_quantifiers(
             continue;
         }
         // note we consider patterns in a multipattern conjunctively and multipatterns in a trigger disjunctively
-        for multipattern in triggers {
-            let body = quantifier.body;
-            let trigger_term_pairs: Vec<(usize, Option<u32>)> =
-                multipattern.iter().map(|t| (*t, None)).collect();
-
-            let list_assignments = solver_state.egraph.match_triggers(trigger_term_pairs);
-
-            if list_assignments.is_empty() {
-                continue;
-            }
-
-            for subs_ids in list_assignments.iter() {
-                // Convert the (Local -> egraph id) map into a (Local -> Term) map for substitution.
-                // Bound variables that do not occur in the body are dropped, so matches that
-                // differ only in them (e.g. every match of a ground body) share one instance.
-                let subs: DeterministicHashMap<Local, Term> = subs_ids
+        for matches in round_matches.by_ref().take(triggers.len()) {
+            // The positions of the body variables in the match rows. Bound variables that do not
+            // occur in the body are dropped, so matches that differ only in them (e.g. every
+            // match of a ground body) share one instance.
+            let body_vars: Vec<(usize, &Local)> = matches
+                .variables
+                .iter()
+                .enumerate()
+                .filter(|(_, var)| quantifier.body_locals.contains(*var))
+                .collect();
+            for row in matches.rows() {
+                // Convert the match into a (Local -> Term) map for substitution.
+                let subs: DeterministicHashMap<Local, Term> = body_vars
                     .iter()
-                    .filter(|(k, _)| quantifier.body_locals.contains(*k))
-                    .map(|(k, v)| {
+                    .map(|&(position, var)| {
                         (
-                            k.clone(),
-                            solver_state.get_term(solver_state.to_solver_uid(*v)),
+                            var.clone(),
+                            solver_state.get_term(solver_state.to_solver_uid(row[position])),
                         )
                     })
                     .collect();
@@ -185,7 +196,7 @@ pub(crate) fn instantiate_quantifiers(
                     .or_default()
                     .insert(subs.clone());
 
-                let term = solver_state.get_term(body);
+                let term = solver_state.get_term(quantifier.body);
                 let substitution = Substitution::new(subs);
                 let substituted_term = term.subst(&substitution, &mut solver_state.context);
                 deferred_instantiations.push_back(DeferredInstantiation {
@@ -198,6 +209,7 @@ pub(crate) fn instantiate_quantifiers(
         }
     }
 
+    solver_state.quantifiers = quantifiers;
     PendingInstantiations {
         deferred_instantiations,
         deferred_skolemizations,
