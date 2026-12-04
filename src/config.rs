@@ -7,6 +7,15 @@ use crate::arithmetic::lp::ArithSolver;
 use clap::{Parser, ValueEnum};
 use std::path::PathBuf;
 
+/// Default of `--eager-qi` (eager quantifier instantiation off).
+pub const DEFAULT_EAGER_QI: i32 = 0;
+/// Default of `--elevate`.
+pub const DEFAULT_ELEVATE: i32 = 3;
+/// Default of `--max-arith-conflicts-per-round` (uncapped).
+pub const DEFAULT_MAX_ARITH_CONFLICTS_PER_ROUND: usize = usize::MAX;
+/// Default of `--batch-cap`.
+pub const DEFAULT_BATCH_CAP: usize = 85;
+
 /// Sundance is an SMT solver for program verification
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
@@ -35,8 +44,11 @@ pub struct Args {
     #[cfg_attr(feature = "z3-solver", arg(long, default_value_t = ArithSolver::Z3Incremental, value_enum))]
     #[cfg_attr(not(feature = "z3-solver"), arg(long, default_value_t = ArithSolver::InternalIncremental, value_enum))]
     pub arithmetic: ArithSolver,
-    /// Reject inputs outside the fragment covered by the Verus soundness proof
-    /// (currently: parametric datatypes and sorts). See VERIFICATION_PLAN.md.
+    /// Run only what the Verus soundness proof covers: reject inputs outside its fragment
+    /// (parametric datatypes and sorts) and any search option other than its default
+    /// (`--arithmetic internalincremental`, `--sat-backend cadical`, and no `--ddsmt`,
+    /// `--eager-qi`, `--eager-skolem`, `--infer-triggers`, `--elevate`, `--batch-cap` or
+    /// `--max-arith-conflicts-per-round`). See VERIFICATION_PLAN.md.
     #[arg(long, default_value_t = false)]
     pub verified_fragment: bool,
     /// Turns on lazy datatype instantiation for certain axioms
@@ -50,7 +62,7 @@ pub struct Args {
     pub eager_skolem: bool,
     /// Max quantifier instantiations to add eagerly at each decision level.
     /// A negative value exhausts one fresh matching round per level; 0 disables eager QI.
-    #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+    #[arg(long, default_value_t = DEFAULT_EAGER_QI, allow_negative_numbers = true)]
     pub eager_qi: i32,
     /// Infer triggers for `forall` quantifiers that lack a `:pattern` annotation
     /// (Simplify/Z3-style auto-trigger inference). When off (default), an
@@ -61,7 +73,7 @@ pub struct Args {
     #[arg(long, default_value_t = SatBackend::Cadical, value_enum)]
     pub sat_backend: SatBackend,
     /// CaDiCaL elevate setting for lazy quantifier instantiation (0 to disable)
-    #[arg(long, default_value_t = 3)]
+    #[arg(long, default_value_t = DEFAULT_ELEVATE)]
     pub elevate: i32,
     /// Set timeout in seconds (0 means no timeout)
     #[arg(long, default_value_t = 0)]
@@ -70,12 +82,118 @@ pub struct Args {
     #[arg(long, default_value_t = false)]
     pub stats: bool,
     /// Max arithmetic-model conflicts collected per model-check (usize::MAX = uncapped).
-    #[arg(long, default_value_t = usize::MAX)]
+    #[arg(long, default_value_t = DEFAULT_MAX_ARITH_CONFLICTS_PER_ROUND)]
     pub max_arith_conflicts_per_round: usize,
     /// Max pending quantifier materialization steps per complete-model check (instantiations + skolemizations).
     /// 0 = unbounded (materialize all pending).
-    #[arg(long, default_value_t = 85)]
+    #[arg(long, default_value_t = DEFAULT_BATCH_CAP)]
     pub batch_cap: usize,
+}
+
+impl Args {
+    /// The options that steer the search, each with whether this run has the value of the
+    /// verified configuration and, if it does not, the option as given and what is required.
+    ///
+    /// The soundness proof covers only the default configuration (VERIFICATION_PLAN.md):
+    /// - `--arithmetic`: only the incremental LIRA backend's conflicts are proved; the other
+    ///   backends' go through `Glue::push_unverified`, which requires `false` (S16). This is
+    ///   also required in a build with Z3, whose default is `z3incremental`.
+    /// - `--sat-backend`: MiniSat's `unsat` does not go through the verified exit `Glue::unsat`.
+    /// - `--lazy-dt`: when false, the unverified eager constructor-selector axioms would be added
+    ///   (S11). Clap cannot set it to false today; it is checked anyway.
+    /// - `--ddsmt`: `Glue::side_constraints` and the lazy datatype lemmas require it off, and its
+    ///   quantifier constraints are unproved (S12).
+    /// - `--eager-qi`, `--eager-skolem`, `--infer-triggers`, `--elevate`, `--batch-cap`,
+    ///   `--max-arith-conflicts-per-round`: search heuristics. Their clauses go through the same
+    ///   verified choke points, but the call-site obligations were reviewed, and the solver
+    ///   benchmarked, with their defaults only.
+    ///
+    /// Every other option is free (`UNCONSTRAINED` in the tests lists them): `--debug`,
+    /// `--stats`, `--proof`, `--partial-proof` and `--trail-out` only write output (the proof
+    /// tracer is connected in every run, and the debug and trail code only reads the solver
+    /// state, or calls the verified `get_term_from_lit`, which keeps the cache and the term
+    /// table); `--timeout` stops CaDiCaL (`unknown`) and branch-and-bound (`unknown`, the exit it
+    /// also takes at its depth limit).
+    fn search_options(&self) -> [(&'static str, bool, String); 10] {
+        [
+            (
+                "arithmetic",
+                matches!(self.arithmetic, ArithSolver::InternalIncremental),
+                format!(
+                    "--arithmetic {} (only internalincremental)",
+                    self.arithmetic
+                ),
+            ),
+            (
+                "sat_backend",
+                self.sat_backend == SatBackend::Cadical,
+                format!("--sat-backend {} (only cadical)", self.sat_backend),
+            ),
+            (
+                "lazy_dt",
+                self.lazy_dt,
+                "--lazy-dt false (only true)".to_string(),
+            ),
+            ("ddsmt", !self.ddsmt, "--ddsmt".to_string()),
+            (
+                "eager_qi",
+                self.eager_qi == DEFAULT_EAGER_QI,
+                format!("--eager-qi {} (only {DEFAULT_EAGER_QI})", self.eager_qi),
+            ),
+            (
+                "eager_skolem",
+                !self.eager_skolem,
+                "--eager-skolem".to_string(),
+            ),
+            (
+                "infer_triggers",
+                !self.infer_triggers,
+                "--infer-triggers".to_string(),
+            ),
+            (
+                "elevate",
+                self.elevate == DEFAULT_ELEVATE,
+                format!("--elevate {} (only {DEFAULT_ELEVATE})", self.elevate),
+            ),
+            (
+                "max_arith_conflicts_per_round",
+                self.max_arith_conflicts_per_round == DEFAULT_MAX_ARITH_CONFLICTS_PER_ROUND,
+                format!(
+                    "--max-arith-conflicts-per-round {} (only the default, uncapped)",
+                    self.max_arith_conflicts_per_round
+                ),
+            ),
+            (
+                "batch_cap",
+                self.batch_cap == DEFAULT_BATCH_CAP,
+                format!("--batch-cap {} (only {DEFAULT_BATCH_CAP})", self.batch_cap),
+            ),
+        ]
+    }
+
+    /// Under `--verified-fragment`, rejects every search option whose value is not the verified
+    /// configuration's (see `search_options`), so that an answer given with `--verified-fragment`
+    /// is always one the soundness proof covers. Without `--verified-fragment`, accepts anything.
+    pub fn reject_outside_verified_configuration(&self) -> Result<(), String> {
+        if !self.verified_fragment {
+            return Ok(());
+        }
+        let outside: Vec<String> = self
+            .search_options()
+            .into_iter()
+            .filter(|(_, verified, _)| !verified)
+            .map(|(_, _, given)| given)
+            .collect();
+        if outside.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "--verified-fragment: the soundness proof does not cover {}. Drop these options, \
+                 or drop --verified-fragment (see VERIFICATION_PLAN.md).",
+                outside.join(", ")
+            ))
+        }
+    }
 }
 
 /// Propositional search engine behind the IPASIR-UP propagator
@@ -92,6 +210,167 @@ impl std::fmt::Display for SatBackend {
         match self {
             SatBackend::Cadical => write!(f, "cadical"),
             SatBackend::Minisat => write!(f, "minisat"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    /// The options `--verified-fragment` leaves free: the input file, the flag itself, output
+    /// and the timeout (see `Args::search_options`).
+    const UNCONSTRAINED: [&str; 8] = [
+        "smt_file",
+        "verified_fragment",
+        "debug",
+        "stats",
+        "proof",
+        "partial_proof",
+        "trail_out",
+        "timeout",
+    ];
+
+    fn parse(args: &[&str]) -> Args {
+        let mut argv = vec!["sundance-smt", "input.smt2"];
+        argv.extend_from_slice(args);
+        Args::try_parse_from(argv).expect("arguments should parse")
+    }
+
+    fn check(args: &[&str]) -> Result<(), String> {
+        parse(args).reject_outside_verified_configuration()
+    }
+
+    /// Every option is either checked by `search_options` or deliberately left free, so a new
+    /// option cannot slip past `--verified-fragment` unclassified.
+    #[test]
+    fn every_option_is_classified() {
+        let args = parse(&[]);
+        let mut classified: Vec<&str> = args.search_options().iter().map(|o| o.0).collect();
+        classified.extend(UNCONSTRAINED);
+        classified.sort_unstable();
+        let mut declared: Vec<String> = Args::command()
+            .get_arguments()
+            .map(|a| a.get_id().to_string())
+            .filter(|id| id != "help" && id != "version")
+            .collect();
+        declared.sort_unstable();
+        assert_eq!(declared, classified);
+    }
+
+    /// The defaults are the verified configuration (in the build without Z3, whose default
+    /// backend is `internalincremental`).
+    #[cfg(not(feature = "z3-solver"))]
+    #[test]
+    fn defaults_are_verified() {
+        assert!(parse(&[]).search_options().iter().all(|o| o.1));
+        assert_eq!(check(&["--verified-fragment"]), Ok(()));
+    }
+
+    #[test]
+    fn accepts_defaults_given_explicitly() {
+        let explicit = [
+            "--verified-fragment",
+            "--arithmetic",
+            "internalincremental",
+            "--sat-backend",
+            "cadical",
+            "--lazy-dt",
+            "--eager-qi",
+            "0",
+            "--elevate",
+            "3",
+            "--batch-cap",
+            "85",
+            "--max-arith-conflicts-per-round",
+            "18446744073709551615",
+        ];
+        assert_eq!(check(&explicit), Ok(()));
+    }
+
+    #[test]
+    fn unconstrained_options_are_observational() {
+        let observational = [
+            "--verified-fragment",
+            "--arithmetic",
+            "internalincremental",
+            "--debug",
+            "5",
+            "--stats",
+            "--timeout",
+            "10",
+            "--proof",
+            "out.edrat",
+            "--trail-out",
+            "trail.txt",
+        ];
+        assert_eq!(check(&observational), Ok(()));
+        let partial = [
+            "--verified-fragment",
+            "--arithmetic",
+            "internalincremental",
+            "--partial-proof",
+            "out.edrat",
+        ];
+        assert_eq!(check(&partial), Ok(()));
+    }
+
+    #[test]
+    fn rejects_each_search_option() {
+        let cases: [(&[&str], &str); 11] = [
+            (&["--arithmetic", "internal"], "--arithmetic internal"),
+            (&["--arithmetic", "none"], "--arithmetic none"),
+            (&["--sat-backend", "minisat"], "--sat-backend minisat"),
+            (&["--ddsmt"], "--ddsmt"),
+            (&["--eager-qi", "5"], "--eager-qi 5"),
+            (&["--eager-qi", "-1"], "--eager-qi -1"),
+            (&["--eager-skolem"], "--eager-skolem"),
+            (&["--infer-triggers"], "--infer-triggers"),
+            (&["--elevate", "0"], "--elevate 0"),
+            (&["--batch-cap", "0"], "--batch-cap 0"),
+            (
+                &["--max-arith-conflicts-per-round", "1"],
+                "--max-arith-conflicts-per-round 1",
+            ),
+        ];
+        for (extra, shown) in cases {
+            let mut argv = vec!["--verified-fragment"];
+            if !extra.contains(&"--arithmetic") {
+                // The verified backend, also in a build with Z3, whose default differs.
+                argv.extend(["--arithmetic", "internalincremental"]);
+            }
+            argv.extend_from_slice(extra);
+            let err = check(&argv).expect_err("a non-default search option must be rejected");
+            assert!(err.contains(shown), "{err:?} should mention {shown:?}");
+            // Without --verified-fragment, the same options are accepted.
+            assert_eq!(check(&argv[1..]), Ok(()));
+        }
+    }
+
+    #[test]
+    fn rejects_lazy_dt_false() {
+        // Clap gives `--lazy-dt` no value and no negated form (S11) ...
+        assert!(Args::try_parse_from(["sundance-smt", "input.smt2", "--lazy-dt=false"]).is_err());
+        // ... and the check would catch it if it could be set.
+        let mut args = parse(&["--verified-fragment", "--arithmetic", "internalincremental"]);
+        args.lazy_dt = false;
+        let err = args.reject_outside_verified_configuration().unwrap_err();
+        assert!(err.contains("--lazy-dt false"), "{err:?}");
+    }
+
+    #[test]
+    fn lists_every_violation() {
+        let err = check(&[
+            "--verified-fragment",
+            "--arithmetic",
+            "none",
+            "--ddsmt",
+            "--eager-skolem",
+        ])
+        .unwrap_err();
+        for shown in ["--arithmetic none", "--ddsmt", "--eager-skolem"] {
+            assert!(err.contains(shown), "{err:?} should mention {shown:?}");
         }
     }
 }

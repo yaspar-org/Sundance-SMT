@@ -9,8 +9,8 @@ use sundance_smt::cnf::CNFConversion;
 use sundance_smt::config::Args;
 use sundance_smt::solver_state::SolverState;
 use sundance_smt::theory_check::{
-    NonlinearityCheck, reject_outside_verified_fragment, reject_reserved_names,
-    reject_unsupported_theories,
+    NonlinearityCheck, reject_incremental_commands, reject_outside_verified_fragment,
+    reject_recursive_definitions, reject_reserved_names, reject_unsupported_theories,
 };
 use sundance_smt::verified::glue::Glue;
 use sundance_smt::{debug_println, log};
@@ -21,6 +21,10 @@ use yaspar_ir::untyped::UntypedAst;
 
 fn main() -> Result<(), String> {
     let args = Args::parse();
+
+    // `--verified-fragment` runs only the configuration the soundness proof covers: any search
+    // option other than its default is an error, before the input is read.
+    args.reject_outside_verified_configuration()?;
 
     // --proof and --partial-proof both write an eDRAT dump; using them together
     // is ambiguous (and with the same path the second write silently truncates
@@ -68,6 +72,15 @@ fn main() -> Result<(), String> {
     // In a logic without the Ints theory, `Int` and its operators' names are free to declare,
     // but Sundance would still read them as integer arithmetic.
     reject_reserved_names(&typed_commands)?;
+
+    // The answer is about every `assert` of the script at once, which is its meaning only if
+    // the script is one non-incremental query (no `push`, `pop`, `reset`, `check-sat-assuming`,
+    // or `assert` after `check-sat`).
+    reject_incremental_commands(&typed_commands)?;
+
+    // `define-fun-rec` bodies cannot be inlined like `define-fun`'s, and the solver has no other
+    // way to use them: their functions would be uninterpreted.
+    reject_recursive_definitions(&typed_commands)?;
 
     if args.verified_fragment {
         reject_outside_verified_fragment(&typed_commands)?;

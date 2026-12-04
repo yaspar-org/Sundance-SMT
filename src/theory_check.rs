@@ -195,6 +195,78 @@ pub fn reject_outside_verified_fragment(commands: &[Command]) -> Result<(), Stri
     Ok(())
 }
 
+/// Reject recursive function definitions (`define-fun-rec`, `define-funs-rec`).
+///
+/// Sundance does not support them. `define-fun` bodies are inlined before solving, but recursive
+/// ones cannot be, so their functions would reach the solver as uninterpreted functions, with
+/// their definitions dropped: `(define-fun-rec f ((x Int)) Int (ite (<= x 0) 0 (f (- x 1))))`
+/// with `(assert (= (f 3) 1))` was `sat`. They would also be symbols that the signature of the
+/// soundness proof does not declare ("Trusted assumptions" in `VERIFICATION_PLAN.md`, T-F1 and
+/// T-Y6). Runs in every configuration.
+pub fn reject_recursive_definitions(commands: &[Command]) -> Result<(), String> {
+    for command in commands {
+        let recursive = match command.repr() {
+            alg::Command::DefineFunRec(def) => Some(def.name.to_string()),
+            alg::Command::DefineFunsRec(defs) => defs.first().map(|def| def.name.to_string()),
+            _ => None,
+        };
+        if let Some(name) = recursive {
+            return Err(format!(
+                "recursive function definitions are not supported: `{name}` is defined with \
+                 `define-fun-rec` or `define-funs-rec`."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Reject scripts that are not one non-incremental query.
+///
+/// Sundance answers one question: whether all the script's assertions hold together. That is the
+/// script's meaning only if every `assert` is still in scope at the (first) `check-sat`, and that
+/// `check-sat` asks about the assertions alone. So this rejects the commands that change the
+/// assertion stack or add assumptions (`push`, `pop`, `reset`, `reset-assertions`,
+/// `check-sat-assuming`) and any `assert` after a `check-sat` or `exit`. Without it,
+/// `(push 1) (assert p) (assert (not p)) (pop 1) (check-sat)` was `unsat` and
+/// `(assert p) (check-sat-assuming ((not p)))` was `sat`. The soundness proof is about the
+/// conjunction of every `assert` ("Trusted assumptions" in `VERIFICATION_PLAN.md`, T-F2), so it
+/// relies on this check. Runs in every configuration.
+pub fn reject_incremental_commands(commands: &[Command]) -> Result<(), String> {
+    let mut asked: Option<&str> = None;
+    for command in commands {
+        let unsupported = match command.repr() {
+            alg::Command::Push(_) => "push",
+            alg::Command::Pop(_) => "pop",
+            alg::Command::Reset => "reset",
+            alg::Command::ResetAssertions => "reset-assertions",
+            alg::Command::CheckSatAssuming(_) => "check-sat-assuming",
+            alg::Command::CheckSat => {
+                asked.get_or_insert("check-sat");
+                continue;
+            }
+            alg::Command::Exit => {
+                asked.get_or_insert("exit");
+                continue;
+            }
+            alg::Command::Assert(_) => match asked {
+                Some(first) => {
+                    return Err(format!(
+                        "an `assert` after `({first})` is not supported: Sundance answers one \
+                         query, about all the assertions of the script."
+                    ));
+                }
+                None => continue,
+            },
+            _ => continue,
+        };
+        return Err(format!(
+            "`({unsupported})` is not supported: Sundance answers one non-incremental query, \
+             about all the assertions of the script."
+        ));
+    }
+    Ok(())
+}
+
 /// Rejects *ground* non-linear multiplication, one term at a time.
 ///
 /// [`Self::check`] rejects any `*` with two or more factors that do not fold to a constant. That is
@@ -396,6 +468,34 @@ mod tests {
         assert!(check_verified_fragment(sort1).is_err());
         let sort0 = "(declare-sort S 0)\n(check-sat)\n";
         assert!(check_verified_fragment(sort0).is_ok());
+    }
+
+    /// Parse and typecheck `input`, then run the recursive-definition check on its commands.
+    fn check_recursive(input: &str) -> Result<(), String> {
+        let commands = UntypedAst.parse_script_str(input).expect("parse failed");
+        let mut context = Context::new();
+        let typed = commands.type_check(&mut context).expect("typecheck failed");
+        reject_recursive_definitions(&typed)
+    }
+
+    /// `define-fun-rec` is not unfolded, so `f` would be an uninterpreted function: the script
+    /// below is unsat (`(f 3)` is 0), but was answered `sat`.
+    #[test]
+    fn rejects_recursive_definitions() {
+        let rec = "(set-logic ALL)\n\
+                   (define-fun-rec f ((x Int)) Int (ite (<= x 0) 0 (f (- x 1))))\n\
+                   (assert (= (f 3) 1))\n(check-sat)\n";
+        let err = check_recursive(rec).expect_err("define-fun-rec should be rejected");
+        assert!(err.contains("`f`"), "{err}");
+        let mutual = "(set-logic ALL)\n\
+                      (define-funs-rec ((ev ((n Int)) Bool) (od ((n Int)) Bool))\n\
+                      ((ite (<= n 0) true (od (- n 1))) (ite (<= n 0) false (ev (- n 1)))))\n\
+                      (check-sat)\n";
+        let err = check_recursive(mutual).expect_err("define-funs-rec should be rejected");
+        assert!(err.contains("`ev`"), "{err}");
+        let inlined = "(set-logic ALL)\n(define-fun g ((x Int)) Int (+ x 1))\n\
+                       (define-const c Int 3)\n(assert (= (g c) 4))\n(check-sat)\n";
+        assert!(check_recursive(inlined).is_ok());
     }
 
     /// Parse and typecheck `input`, then run the reserved-name check on its commands.
@@ -670,5 +770,64 @@ mod tests {
 "#,
         );
         assert!(result.is_ok(), "unexpected rejection: {result:?}");
+    }
+
+    /// Parse and typecheck `input`, then run the non-incremental check on its commands.
+    fn check_incremental(input: &str) -> Result<(), String> {
+        let commands = UntypedAst.parse_script_str(input).expect("parse failed");
+        let mut context = Context::new();
+        let typed = commands.type_check(&mut context).expect("typecheck failed");
+        reject_incremental_commands(&typed)
+    }
+
+    /// Each of these scripts gave a wrong answer when every `assert` was solved at once. (A `pop`
+    /// always follows a `push`, which yaspar checks, so the `push` is what is reported.)
+    #[test]
+    fn rejects_incremental_scripts() {
+        let decl = "(set-logic QF_UF)\n(declare-const p Bool)\n";
+        for (body, shown) in [
+            (
+                "(push 1)\n(assert (not p))\n(assert p)\n(pop 1)\n(check-sat)\n",
+                "(push)",
+            ),
+            (
+                "(assert (not p))\n(assert p)\n(reset-assertions)\n(check-sat)\n",
+                "(reset-assertions)",
+            ),
+            ("(assert p)\n(reset)\n(check-sat)\n", "(reset)"),
+            (
+                "(assert p)\n(check-sat-assuming ((not p)))\n",
+                "(check-sat-assuming)",
+            ),
+            (
+                "(check-sat)\n(assert (not p))\n(assert p)\n",
+                "after `(check-sat)`",
+            ),
+            (
+                "(assert p)\n(check-sat)\n(assert (not p))\n(check-sat)\n",
+                "after `(check-sat)`",
+            ),
+            ("(exit)\n(assert (not p))\n(assert p)\n", "after `(exit)`"),
+        ] {
+            let input = format!("{decl}{body}");
+            let err = check_incremental(&input).expect_err(&format!("{body:?} should be rejected"));
+            assert!(err.contains(shown), "{err:?} should mention {shown:?}");
+        }
+    }
+
+    /// Declarations, definitions, queries and options around the one `check-sat` are fine, and
+    /// so is a script without `check-sat`.
+    #[test]
+    fn accepts_one_query() {
+        for body in [
+            "(assert p)\n(check-sat)\n",
+            "(assert p)\n(check-sat)\n(get-model)\n(check-sat)\n(exit)\n",
+            "(set-option :produce-models true)\n(assert p)\n(check-sat)\n\
+             (declare-const q Bool)\n(define-fun r () Bool q)\n(echo \"done\")\n",
+            "(assert p)\n",
+        ] {
+            let input = format!("(set-logic QF_UF)\n(declare-const p Bool)\n{body}");
+            assert_eq!(check_incremental(&input), Ok(()), "{body:?}");
+        }
     }
 }
