@@ -322,6 +322,14 @@ fn solve_single(
         .map(|a| a.let_elim(&mut solver_state.context))
         .collect();
     let expanded_terms = let_free.gsubst_all(&mut solver_state.context);
+    // Inlining brings in `define-fun` bodies, which neither the `let` elimination nor the theory
+    // check above has seen: eliminate their `let`s (on a let-free term this returns the term
+    // itself) and check them, so that what reaches the solver is in the supported fragment.
+    let expanded_terms: Vec<Term> = expanded_terms
+        .iter()
+        .map(|t| t.let_elim(&mut solver_state.context))
+        .collect();
+    reject_unsupported_theories(&expanded_terms, &mut solver_state.context)?;
     for (assert, expanded_term) in assertions.iter().zip(expanded_terms) {
         debug_println!(22, 0, "We have the assertion {} [{}]", assert, assert.uid());
         debug_println!(10, 0, "Expanded form: {}", expanded_term);
