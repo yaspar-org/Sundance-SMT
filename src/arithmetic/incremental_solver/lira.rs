@@ -318,7 +318,11 @@ impl LiraIncrementalState {
     fn opaque_div_mod(&mut self, is_mod: bool, a: VarId, b: VarId) -> SolverResult<Var> {
         // Both operands must be registered, as for any other term of a definition.
         self.def(a)?;
-        if self.def(b)?.as_constant().is_some_and(|n| *n == IBig::ZERO) {
+        if self
+            .def(b)?
+            .as_constant()
+            .is_some_and(|n| *n == Rational::ZERO)
+        {
             let existing = if is_mod {
                 self.zero_mods.get(&a)
             } else {
@@ -327,7 +331,7 @@ impl LiraIncrementalState {
             if let Some(v) = existing {
                 return Ok(*v);
             }
-            let v = self.fresh_var();
+            let v = self.fresh_var(VarType::Int);
             if is_mod {
                 self.zero_mods.insert(a, v);
             } else {
@@ -1446,11 +1450,12 @@ mod tests {
         // div(x, 0) is one function of x, whichever term denotes the 0: div(x, 0) <= 0 and
         // div(x, 1 - 1) >= 1 conflict.
         let mut s = LiraIncrementalState::new();
-        let x = s.try_register_var(None, true).unwrap();
+        let x = s.try_register_var(VarType::Int, None, true).unwrap();
         let zero = const_var(&mut s, 0);
         let one = const_var(&mut s, 1);
         let one_minus_one = s
             .try_register_var(
+                VarType::Int,
                 Some(ArithExpr::linear(
                     vec![(one, IBig::from(1))],
                     IBig::from(-1),

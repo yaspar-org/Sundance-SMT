@@ -336,7 +336,11 @@ fn solve_single(
         .iter()
         .map(|t| t.let_elim(&mut solver_state.context))
         .collect();
-    reject_unsupported_theories(&expanded_terms, &mut solver_state.context)?;
+    reject_unsupported_theories(
+        &expanded_terms,
+        &mut solver_state.context,
+        args.arithmetic.supports_reals(),
+    )?;
     for (assert, expanded_term) in assertions.iter().zip(expanded_terms) {
         debug_println!(22, 0, "We have the assertion {} [{}]", assert, assert.uid());
         debug_println!(10, 0, "Expanded form: {}", expanded_term);
