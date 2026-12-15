@@ -52,6 +52,10 @@ pub struct Args {
     /// partial models whose relevant part checks, and match triggers only against relevant terms
     #[arg(long, default_value_t = false)]
     pub relevancy: bool,
+    /// Solve the assertions in a canonical order, sorted by a key that ignores symbol names, so
+    /// reordering the assertions does not change the search
+    #[arg(long, default_value_t = false)]
+    pub canonical_order: bool,
     /// Infer triggers for `forall` quantifiers that lack a `:pattern` annotation
     /// (Simplify/Z3-style auto-trigger inference). A `forall` without a trigger
     /// (when this is off, or when no trigger can be inferred) is never

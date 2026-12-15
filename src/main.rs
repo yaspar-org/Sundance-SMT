@@ -55,6 +55,11 @@ fn main() -> Result<(), String> {
     // Read the SMT file
     let input = fs::read_to_string(&args.smt_file)
         .map_err(|e| format!("Error reading file {}: {}", args.smt_file.display(), e))?;
+    let input = if args.canonical_order {
+        sundance_smt::canonical_assert_order(&input).unwrap_or(input)
+    } else {
+        input
+    };
 
     let commands = UntypedAst
         .parse_script_str(&input)
