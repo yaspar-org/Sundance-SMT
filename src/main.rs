@@ -307,6 +307,8 @@ fn solve_single(
     );
 
     solver_state.register_bool_constants(&true_term, &false_term);
+    solver_state.max_generation = args.max_generation;
+    solver_state.generation_limit = args.max_generation;
 
     let mut nnf_terms = vec![];
     // Non-linear multiplication is the other input the solver cannot handle, and the arithmetic

@@ -52,6 +52,12 @@ pub struct Args {
     /// partial models whose relevant part checks, and match triggers only against relevant terms
     #[arg(long, default_value_t = false)]
     pub relevancy: bool,
+    /// Delay quantifier instances whose generation (one more than the largest generation of the
+    /// terms of their match; input terms have generation 0) exceeds this limit until a model
+    /// check finds nothing else to instantiate, then raise the limit. Instances are always added
+    /// shallowest first when this is set. 0 disables it
+    #[arg(long, default_value_t = 0)]
+    pub max_generation: u32,
     /// Infer triggers for `forall` quantifiers that lack a `:pattern` annotation
     /// (Simplify/Z3-style auto-trigger inference). A `forall` without a trigger
     /// (when this is off, or when no trigger can be inferred) is never
