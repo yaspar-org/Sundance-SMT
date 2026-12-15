@@ -24,12 +24,3 @@ impl fmt::Display for DisequalTerm {
         )
     }
 }
-
-/// Identifies the "operator" of a canonical term form for the purposes of
-/// congruence-closure lookup.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) enum CanonicalOp {
-    App(String),
-    Eq,
-    Ite,
-}
