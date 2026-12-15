@@ -291,7 +291,7 @@ fn solve_single(
     // Bail out before the assertions reach the egraph when operators from theories we do not
     // implement would silently become uninterpreted functions and could yield `sat` on an `unsat`
     // problem.
-    reject_unsupported_theories(&assertions, &mut context)?;
+    reject_unsupported_theories(&assertions, &mut context, args.arithmetic.supports_reals())?;
 
     let mut prop_skeleton: Vec<Vec<i32>> = vec![];
 
@@ -336,7 +336,11 @@ fn solve_single(
         .iter()
         .map(|t| t.let_elim(&mut solver_state.context))
         .collect();
-    reject_unsupported_theories(&expanded_terms, &mut solver_state.context)?;
+    reject_unsupported_theories(
+        &expanded_terms,
+        &mut solver_state.context,
+        args.arithmetic.supports_reals(),
+    )?;
     for (assert, expanded_term) in assertions.iter().zip(expanded_terms) {
         debug_println!(22, 0, "We have the assertion {} [{}]", assert, assert.uid());
         debug_println!(10, 0, "Expanded form: {}", expanded_term);
