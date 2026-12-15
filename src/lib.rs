@@ -4,6 +4,8 @@
 #[macro_use]
 pub mod utils;
 pub mod arithmetic;
+mod canonical_order;
+pub use canonical_order::canonical_assert_order;
 mod cadical_propagator;
 pub mod cdcl;
 pub mod cnf;
