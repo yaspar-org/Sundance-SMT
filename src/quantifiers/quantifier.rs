@@ -18,7 +18,8 @@ use crate::utils::{DeterministicHashMap, DeterministicHashSet};
 
 use crate::debug_println;
 use yaspar_ir::ast::{
-    ATerm, LetElim, Local, Repr, Sort, Str, Substitute, Substitution, Term, TermAllocator,
+    ATerm, FetchSort, LetElim, Local, Repr, Sort, Str, Substitute, Substitution, Term,
+    TermAllocator,
 };
 
 #[derive(Debug, Clone)]
@@ -147,6 +148,18 @@ pub(crate) fn instantiate_quantifiers(
             );
             continue;
         }
+        // The quantifier's own bound variables that occur in its body: a match must give each of
+        // them a term
+        let quant_term = solver_state.get_term(quantifier.id);
+        let bound_in_body: Vec<Local> = match quant_term.repr() {
+            ATerm::Forall(vbs, _) | ATerm::Exists(vbs, _) => vbs
+                .iter()
+                .map(|vb| Local::from(vb.clone()))
+                .filter(|l| quantifier.body_locals.contains(l))
+                .collect(),
+            // Not reached: only `forall` and `exists` terms are registered as quantifiers.
+            _ => continue,
+        };
         // note we consider patterns in a multipattern conjunctively and multipatterns in a trigger disjunctively
         for multipattern in triggers {
             let body = quantifier.body;
@@ -165,7 +178,7 @@ pub(crate) fn instantiate_quantifiers(
                 // differ only in them (e.g. every match of a ground body) share one instance.
                 let subs: DeterministicHashMap<Local, Term> = subs_ids
                     .iter()
-                    .filter(|(k, _)| quantifier.body_locals.contains(*k))
+                    .filter(|(k, _)| bound_in_body.contains(*k))
                     .map(|(k, v)| {
                         (
                             k.clone(),
@@ -173,6 +186,26 @@ pub(crate) fn instantiate_quantifiers(
                         )
                     })
                     .collect();
+
+                // The instance replaces each bound variable of the body by its term, so every one
+                // of them needs a term of its sort. E-matching ensures neither: a pattern need not
+                // mention every variable (which would stay free in the instance), and a pattern
+                // under a polymorphic head (`=`, `distinct`, `ite`) matches terms of any sort
+                // (an ill-sorted instance). Such a match is skipped.
+                let complete = bound_in_body.iter().all(|l| {
+                    subs.get(l)
+                        .is_some_and(|t| t.get_sort(&mut solver_state.context) == l.sort)
+                });
+                if !complete {
+                    debug_println!(
+                        19,
+                        0,
+                        "Skipping a match of quantifier {} that leaves a variable unmatched or \
+                         matches it to a term of another sort",
+                        quant_term
+                    );
+                    continue;
+                }
 
                 if let Some(set) = solver_state.added_instantiations.get(&quantifier.id)
                     && set.contains(&subs)

@@ -12,7 +12,9 @@ use sundance_smt::config::Args;
 use sundance_smt::preprocess::check_for_function_bool;
 use sundance_smt::solver_state::SolverState;
 use sundance_smt::stats::SolverStats;
-use sundance_smt::theory_check::{NonlinearityCheck, reject_unsupported_theories};
+use sundance_smt::theory_check::{
+    NonlinearityCheck, reject_reserved_names, reject_unsupported_theories,
+};
 use sundance_smt::{debug_println, log};
 use yaspar_ir::ast::alg::{self};
 use yaspar_ir::ast::{Context, LetElim, ObjectAllocatorExt, Repr, Term, Typecheck};
@@ -75,6 +77,10 @@ fn main() -> Result<(), String> {
         .iter()
         .position(|c| matches!(c.repr(), alg::Command::CheckSat | alg::Command::Exit))
         .unwrap_or(commands.len());
+
+    // In a logic without the Ints theory, `Int` and its operators' names are free to declare,
+    // but Sundance would still read them as integer arithmetic.
+    reject_reserved_names(&typed_commands[..in_scope])?;
 
     let assertions: Vec<Term> = typed_commands[..in_scope]
         .iter()
@@ -253,6 +259,7 @@ fn solve_scope(script: &[UntypedCommand], args: &Args) -> Result<(Answer, Solver
         .to_vec()
         .type_check(&mut context)
         .map_err(|e| format!("Error checking typed commands: {e}"))?;
+    reject_reserved_names(&typed_commands)?;
     let mut assertions = vec![];
     for c in &typed_commands {
         match c.repr() {
@@ -322,6 +329,14 @@ fn solve_single(
         .map(|a| a.let_elim(&mut solver_state.context))
         .collect();
     let expanded_terms = let_free.gsubst_all(&mut solver_state.context);
+    // Inlining brings in `define-fun` bodies, which neither the `let` elimination nor the theory
+    // check above has seen: eliminate their `let`s (on a let-free term this returns the term
+    // itself) and check them, so that what reaches the solver is in the supported fragment.
+    let expanded_terms: Vec<Term> = expanded_terms
+        .iter()
+        .map(|t| t.let_elim(&mut solver_state.context))
+        .collect();
+    reject_unsupported_theories(&expanded_terms, &mut solver_state.context)?;
     for (assert, expanded_term) in assertions.iter().zip(expanded_terms) {
         debug_println!(22, 0, "We have the assertion {} [{}]", assert, assert.uid());
         debug_println!(10, 0, "Expanded form: {}", expanded_term);
