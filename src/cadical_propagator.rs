@@ -424,6 +424,22 @@ impl CustomExternalPropagator {
         true
     }
 
+    /// Admit the shallowest instances delayed by `--max-generation` as a new round. Returns
+    /// whether there were any.
+    fn release_lazy_instantiations(&mut self) -> bool {
+        debug_assert!(self.pending.is_none());
+        let Some(pending) =
+            crate::quantifiers::quantifier::release_lazy_instantiations(&mut self.solver_state)
+        else {
+            return false;
+        };
+        self.sync_external_stats();
+        self.stats.begin_round();
+        self.stats.instantiation_rounds += 1;
+        self.pending = Some(pending);
+        true
+    }
+
     /// An unassigned literal whose atom the e-graph has merged with `true` or `false`, or 0.
     fn next_implied_literal(&mut self) -> i32 {
         for (term, value) in self.solver_state.egraph.take_bool_merges() {
@@ -1015,6 +1031,7 @@ impl ExternalPropagator for CustomExternalPropagator {
         debug_println!(11, 0, "Starting quantifier instantiations");
         if !self.start_quantifier_instantiation_round(true)
             && !self.instantiation_round_over_all_terms()
+            && !self.release_lazy_instantiations()
         {
             debug_println!(10, 0, "{}", self.solver_state.egraph);
             assert!(self.disequalities.borrow().is_empty());

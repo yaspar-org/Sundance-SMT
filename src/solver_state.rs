@@ -132,6 +132,16 @@ pub struct SolverState {
     /// Tracks quantifier instantiations to avoid duplicates.
     pub added_instantiations: HashMap<u64, HashSet<DeterministicHashMap<Local, Term>>>,
 
+    /// `--max-generation` (0 = off): instances whose generation exceeds the current limit are
+    /// delayed until a model check finds nothing else to instantiate.
+    pub max_generation: u32,
+    /// The current generation limit; it only grows.
+    pub generation_limit: u32,
+    /// Generation of each term created by an instance (terms of the input have generation 0).
+    pub term_generation: HashMap<u64, u32>,
+    /// Instances delayed because their generation exceeds the limit.
+    pub(crate) lazy_instantiations: Vec<crate::quantifiers::quantifier::DeferredInstantiation>,
+
     /// Precomputed datatype constructor/selector info.
     pub datatype_info: DatatypeInfo,
 
@@ -204,6 +214,10 @@ impl SolverState {
             assertions: vec![],
             quantifiers: vec![],
             added_instantiations: HashMap::default(),
+            max_generation: 0,
+            generation_limit: 0,
+            term_generation: HashMap::default(),
+            lazy_instantiations: Vec::new(),
             datatype_info,
             term_constructors: DeterministicHashMap::new(),
             nelson_oppen_ineq_literals: HashSet::new(),
@@ -324,6 +338,11 @@ impl SolverState {
             self.insert_predecessor(&eq_xy, None, None, true);
             self.get_or_allocate_lit_for_term(&eq_xy)
         }
+    }
+
+    /// Whether the term with uid `num` is in the e-graph.
+    pub fn is_registered(&self, num: u64) -> bool {
+        matches!(self.terms_list.get(num as usize), Some(TermOption::Some(_)))
     }
 
     pub fn get_term(&self, num: u64) -> Term {

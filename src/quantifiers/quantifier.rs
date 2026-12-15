@@ -27,11 +27,13 @@ pub(crate) enum QuantifierInstance {
     Skolemization { clauses: Vec<Vec<i32>> },
 }
 
-struct DeferredInstantiation {
+pub(crate) struct DeferredInstantiation {
     substituted_term: Term,
     is_exists: bool,
     literal: i32,
     quantifier_id: u64,
+    /// One more than the largest generation of the terms of the match.
+    generation: u32,
 }
 
 struct DeferredSkolemization {
@@ -200,24 +202,93 @@ pub(crate) fn instantiate_quantifiers(
                     .or_default()
                     .insert(subs.clone());
 
+                let generation = if solver_state.max_generation > 0 {
+                    1 + subs
+                        .values()
+                        .map(|t| {
+                            solver_state
+                                .term_generation
+                                .get(&t.uid())
+                                .copied()
+                                .unwrap_or(0)
+                        })
+                        .max()
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
                 let term = solver_state.get_term(quantifier.body);
                 let substitution = Substitution::new(subs);
                 let substituted_term = term.subst(&substitution, &mut solver_state.context);
-                deferred_instantiations.push_back(DeferredInstantiation {
+                let deferred = DeferredInstantiation {
                     substituted_term,
                     is_exists: quantifier_is_exists,
                     literal: quantifier_literal,
                     quantifier_id: quantifier.id,
-                });
+                    generation,
+                };
+                if solver_state.max_generation > 0 && generation > solver_state.generation_limit {
+                    solver_state.lazy_instantiations.push(deferred);
+                } else {
+                    deferred_instantiations.push_back(deferred);
+                }
             }
         }
     }
 
     solver_state.quantifiers = quantifiers;
+    if solver_state.max_generation > 0 {
+        // shallow instances first (a stable sort keeps the match order otherwise)
+        deferred_instantiations
+            .make_contiguous()
+            .sort_by_key(|d| d.generation);
+    }
     PendingInstantiations {
         deferred_instantiations,
         deferred_skolemizations,
         skolemized_quantifier_idxs,
+    }
+}
+
+/// Raise the generation limit to admit the shallowest delayed instances, and return them.
+/// Returns `None` if no instance is delayed.
+pub(crate) fn release_lazy_instantiations(
+    solver_state: &mut SolverState,
+) -> Option<PendingInstantiations> {
+    let lowest = solver_state
+        .lazy_instantiations
+        .iter()
+        .map(|d| d.generation)
+        .min()?;
+    let step = (solver_state.max_generation / 2).max(1);
+    let limit = (solver_state.generation_limit + step).max(lowest);
+    solver_state.generation_limit = limit;
+    let (mut released, delayed): (Vec<_>, Vec<_>) =
+        std::mem::take(&mut solver_state.lazy_instantiations)
+            .into_iter()
+            .partition(|d| d.generation <= limit);
+    solver_state.lazy_instantiations = delayed;
+    released.sort_by_key(|d| d.generation);
+    Some(PendingInstantiations {
+        deferred_instantiations: released.into(),
+        deferred_skolemizations: VecDeque::new(),
+        skolemized_quantifier_idxs: Vec::new(),
+    })
+}
+
+/// Give the terms of `term` that are not in the e-graph yet the generation `generation`.
+fn record_generation(solver_state: &mut SolverState, term: &Term, generation: u32) {
+    let mut stack = vec![term.clone()];
+    while let Some(t) = stack.pop() {
+        let uid = t.uid();
+        if solver_state.is_registered(uid) || solver_state.term_generation.contains_key(&uid) {
+            continue;
+        }
+        solver_state.term_generation.insert(uid, generation);
+        if matches!(t.repr(), ATerm::Forall(..) | ATerm::Exists(..)) {
+            continue;
+        }
+        stack.extend(t.repr().sub_terms().cloned());
     }
 }
 
@@ -360,6 +431,7 @@ fn process_deferred_instantiations(
         is_exists,
         literal,
         quantifier_id,
+        generation,
     } in deferred_instantiations
     {
         let t = if is_exists {
@@ -382,6 +454,9 @@ fn process_deferred_instantiations(
 
         debug_println!(26, 4, "(assert {})", nnf_term.clone());
 
+        if solver_state.max_generation > 0 {
+            record_generation(solver_state, &nnf_term, generation);
+        }
         solver_state.insert_predecessor(&nnf_term, None, None, true);
 
         let cnf_term = nnf_term.cnf_tseitin(solver_state);
