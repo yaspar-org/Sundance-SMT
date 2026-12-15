@@ -14,6 +14,8 @@ use std::default::Default;
 use std::fmt;
 use yaspar_ir::ast::Local;
 
+mod relevancy;
+
 /// Key for the signature table: (operator, canonical children). The operator is `SIG_EQ`,
 /// `SIG_ITE`, or `SIG_APP` plus the interned function symbol.
 type SigKey = (u32, Children);
@@ -237,6 +239,10 @@ pub struct Egraph {
     uf_trail: Vec<(u32, u32)>,
     /// Accumulated egraph statistics.
     pub(crate) stats: EgraphStats,
+    /// The ids of `true` and `false`, set when relevancy is enabled.
+    bool_constants: Option<(u32, u32)>,
+    /// Relevancy of terms for e-matching (`--relevancy`).
+    relevancy: relevancy::TermRelevancy,
 }
 
 /// Statistics accumulated by the egraph.
@@ -292,6 +298,8 @@ impl Egraph {
             uf_size: vec![1],
             uf_trail: Vec::new(),
             stats: EgraphStats::default(),
+            bool_constants: None,
+            relevancy: Default::default(),
         }
     }
 
@@ -383,6 +391,7 @@ impl Egraph {
                 }
             }
         }
+        self.record_connective_parent(id, &op, children);
 
         // Insert into sig_table; if dynamic and sig already exists, merge via congruence.
         if let Some(sig) = self.compute_signature(id) {
@@ -923,6 +932,7 @@ impl Egraph {
     /// Undo all egraph operations at levels strictly greater than `level`.
     fn backtrack_to(&mut self, level: usize) {
         self.predecessor_hash += 1;
+        self.relevancy_backtrack(level);
 
         for i in level + 1..self.decision_level + 1 {
             self.predecessor_level[i] = self.predecessor_hash;
@@ -1236,6 +1246,7 @@ impl Egraph {
         );
         self.make_root(y, proof_parent);
         let y_members = self.uf_merge(x_root, y_root);
+        self.relevancy_on_merge(x_root, &y_members);
 
         // Early conflict check: x_root's existing disequalities may already be
         // violated now that y's class has been merged in.
@@ -1517,6 +1528,9 @@ impl Egraph {
             if subterms.len() != sub_patterns.len() {
                 continue;
             }
+            if !self.is_match_candidate(i) {
+                continue;
+            }
 
             let i_root = self.find(i);
             if ground_root.is_none() || ground_root.unwrap() == i_root {
@@ -1586,6 +1600,9 @@ impl Egraph {
 
                 for (i, subterms) in function_terms {
                     if subterms.len() != children.len() {
+                        continue;
+                    }
+                    if !self.is_match_candidate(i) {
                         continue;
                     }
                     let i_root = self.find(i);
@@ -1715,6 +1732,7 @@ impl EgraphTrait for Egraph {
             "arithmetic queue must be drained before advancing decision level"
         );
         self.decision_level += 1;
+        self.relevancy_on_new_decision_level();
         while self.decision_level >= self.predecessor_level.len() {
             self.predecessor_level
                 .resize(self.predecessor_level.len() * 2, 0);

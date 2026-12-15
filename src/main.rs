@@ -356,6 +356,11 @@ fn solve_single(
         );
     }
 
+    // Relevancy only guides quantifier instantiation and the search for it.
+    if args.relevancy && !solver_state.quantifiers.is_empty() {
+        solver_state.relevancy.enable(&nnf_terms);
+    }
+
     // save the sorts and symbol table for the proof file
     let sorts = solver_state
         .context
@@ -390,6 +395,7 @@ fn solve_single(
         );
         boolean_dt_constraints.extend(additional_constraints);
     }
+    solver_state.relevancy.add_axioms(&boolean_dt_constraints);
 
     debug_println!(22, 0, "We have the prop_skeleton {:?}", prop_skeleton);
 
