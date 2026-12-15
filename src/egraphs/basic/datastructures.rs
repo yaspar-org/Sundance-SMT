@@ -3,7 +3,7 @@
 
 //! Egraph-internal datastructures (use u32 egraph IDs, no yaspar dependency).
 
-use std::{cmp::Ordering, fmt};
+use std::fmt;
 
 /// Keeps track of disequalities used between multiple terms
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -32,25 +32,4 @@ pub(super) enum CanonicalOp {
     App(String),
     Eq,
     Ite,
-}
-
-/// Represents a predecessor of a term
-#[derive(Debug, PartialEq, Eq, Hash, Clone)]
-pub(super) struct Predecessor {
-    pub(super) level: usize,
-    pub(super) hash: u32,
-    pub(super) predecessor: u32,
-    pub(super) inner_term: u32,
-}
-
-impl Ord for Predecessor {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.level.cmp(&(other.level))
-    }
-}
-
-impl PartialOrd for Predecessor {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
 }

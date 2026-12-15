@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use super::datastructures::{CanonicalOp, DisequalTerm, Predecessor};
+use super::datastructures::{CanonicalOp, DisequalTerm};
 use super::proofforest::*;
 use super::repr::{Children, Op, Pattern, PatternId, TermEntry, TermSlot};
 use crate::debug_println;
@@ -28,7 +28,7 @@ impl fmt::Display for Egraph {
 
         // Basic statistics
         writeln!(f, "Proof forest entries: {}", self.proof_forest.len())?;
-        writeln!(f, "Predecessor relationships: {}", self.predecessors.len())?;
+        writeln!(f, "Parent lists: {}", self.parents.len())?;
         writeln!(f, "Function maps: {}", self.function_maps.len())?;
 
         // Proof forest structure
@@ -152,28 +152,6 @@ impl fmt::Display for Egraph {
             }
         }
 
-        // Predecessor relationships
-        if !self.predecessors.is_empty() {
-            writeln!(f, "\n=== Predecessor Relationships ===")?;
-            for (term, preds) in self.predecessors.iter().enumerate() {
-                writeln!(
-                    f,
-                    "  {}: {} predecessors",
-                    self.display_term(term as u32),
-                    preds.len()
-                )?;
-                for pred in preds.values() {
-                    writeln!(
-                        f,
-                        "    -> {} (level: {}, hash: {})",
-                        self.display_term(pred.predecessor),
-                        pred.level,
-                        pred.hash
-                    )?; // TODO: it is bad form to use self.false_term as the fallback here
-                }
-            }
-        }
-
         // Function maps
         if !self.function_maps.is_empty() {
             writeln!(f, "\n=== Function Applications ===")?;
@@ -206,8 +184,9 @@ pub struct Egraph {
     proof_forest: Vec<ProofForestEdge>,
     /// keeps track of a stack of "edges" to backtrack on
     proof_forest_backtrack_stack: Vec<(usize, ProofForestEdge, u32, ProofForestEdge)>,
-    /// this is a map from terms (u32) -> (term in the same egraph, predecessor of term in same egraph)
-    predecessors: Vec<FastDeterministicHashMap<u32, Predecessor>>,
+    /// Per term: the terms with a signature that have it as a child. The lists are permanent;
+    /// the parents of a class are the parents of its members.
+    parents: Vec<Vec<u32>>,
     /// number to keep track of the current hash
     predecessor_hash: u32,
     /// mapping from levels -> corresponding hash
@@ -216,13 +195,6 @@ pub struct Egraph {
     function_maps: DeterministicHashMap<String, Vec<(u32, Vec<u32>)>>,
     /// the current decision level of the SAT solver, useful to keep track for backtracking
     decision_level: usize,
-    /// keeps track of terms created by quantifier instantiation and their predecessors.
-    /// Per decision level: the (child, parent) pairs registered at that level.
-    /// `backtrack_to` re-registers only the pairs of the levels it undoes; the
-    /// predecessors of the others are still valid at the target level. Keeping
-    /// them per level avoids cloning and scanning every entry on each backtrack
-    /// (18% of the samples on PagedBetreeRefinement_v.25 before this change).
-    predecessors_created_by_quantifiers: Vec<Vec<(u32, u32)>>,
     /// if a quantifier instantiates (f t) and t = s, then we want to add (f.uid(), "f", [t.uid()]).
     /// Per decision level: the dynamic terms registered at that level.
     /// `backtrack_to` probes the sig table again only for the levels it undoes.
@@ -293,12 +265,11 @@ impl Egraph {
                 children: DeterministicHashSet::new(),
             }],
             proof_forest_backtrack_stack: Vec::new(),
-            predecessors: vec![FastDeterministicHashMap::default()],
+            parents: vec![Vec::new()],
             predecessor_hash: 1,
             predecessor_level: vec![1, 1],
             function_maps: DeterministicHashMap::default(),
             decision_level: 0,
-            predecessors_created_by_quantifiers: Vec::new(),
             union_to_eclass: Vec::new(),
             sig_table: FastDeterministicHashMap::default(),
             sig_trail: Vec::new(),
@@ -343,7 +314,7 @@ impl Egraph {
     }
 
     /// Register a single term in the egraph
-    /// Sets up terms_list, proof_forest, predecessors, function_maps for this term.
+    /// Sets up terms_list, proof_forest, parents, function_maps for this term.
     /// Register a single term (non-recursive). Children must already be registered.
     /// If `dynamic` is true, calls find_and_union_to_eclass to merge with any
     /// existing congruent term (needed for quantifier instantiation and datatype axioms).
@@ -378,37 +349,13 @@ impl Egraph {
                 .push((id, children.to_vec()));
         }
 
-        // Add this term as a predecessor of each child
-        for &child_uid in children {
-            let predecessor = Predecessor {
-                level: 0,
-                hash: 0,
-                predecessor: id,
-                inner_term: child_uid,
-            };
-            self.predecessors[child_uid as usize]
-                .entry(id)
-                .or_insert(predecessor);
-
-            if dynamic {
-                let (root, level, hash) = self.find_with_level(child_uid, 0, 0);
-                let root_predecessor = Predecessor {
-                    level,
-                    hash,
-                    predecessor: id,
-                    inner_term: child_uid,
-                };
-
-                let lvl = self.decision_level;
-                if self.predecessors_created_by_quantifiers.len() <= lvl {
-                    self.predecessors_created_by_quantifiers
-                        .resize_with(lvl + 1, Vec::new);
+        // Record this term as a parent of each child. A union re-signs the parents of the
+        // absorbed class, so only terms with a signature are recorded.
+        if matches!(op, Op::App(_) | Op::Eq | Op::Ite) {
+            for (k, &child) in children.iter().enumerate() {
+                if !children[..k].contains(&child) {
+                    self.parents[child as usize].push(id);
                 }
-                self.predecessors_created_by_quantifiers[lvl].push((child_uid, id));
-
-                self.predecessors[root as usize]
-                    .entry(id)
-                    .or_insert(root_predecessor);
             }
         }
 
@@ -450,10 +397,7 @@ impl Egraph {
                     children: DeterministicHashSet::new(),
                 },
             );
-            self.predecessors.resize(
-                self.predecessors.len() * 2,
-                FastDeterministicHashMap::default(),
-            );
+            self.parents.resize_with(self.proof_forest.len(), Vec::new);
         }
         while self.uf_root.len() < self.proof_forest.len() {
             let i = self.uf_root.len() as u32;
@@ -464,7 +408,7 @@ impl Egraph {
     }
 
     /// Register an opaque term — allocates a full slot with a proof_forest Root
-    /// but no op/children/function_maps/predecessors. Used for quantifier terms
+    /// but no op/children/function_maps/parents. Used for quantifier terms
     /// that participate in union-find (merged with true/false) but not congruence.
     fn register_opaque_term(&mut self) -> u32 {
         let id = self.next_id;
@@ -534,11 +478,13 @@ impl Egraph {
         }
     }
 
-    /// Move the members of class `y_root` into class `x_root`.
-    fn uf_merge(&mut self, x_root: u32, y_root: u32) {
+    /// Move the members of class `y_root` into class `x_root`; returns the moved members.
+    fn uf_merge(&mut self, x_root: u32, y_root: u32) -> Vec<u32> {
+        let mut members = Vec::with_capacity(self.uf_size[y_root as usize] as usize);
         let mut n = y_root;
         loop {
             self.uf_root[n as usize] = x_root;
+            members.push(n);
             n = self.uf_next[n as usize];
             if n == y_root {
                 break;
@@ -546,6 +492,7 @@ impl Egraph {
         }
         self.uf_next.swap(x_root as usize, y_root as usize);
         self.uf_size[x_root as usize] += self.uf_size[y_root as usize];
+        members
     }
 
     /// Undo `uf_merge(x_root, y_root)`. Merges are undone in reverse order.
@@ -560,39 +507,6 @@ impl Egraph {
             }
         }
         self.uf_size[x_root as usize] -= self.uf_size[y_root as usize];
-    }
-
-    // FIND operation for union-find
-    // lazy find, keep finding the representative until you get to something that is a representative of itself
-    // design decision: I do not implement path compression. I could, but would make recovering proof much harder
-    fn find_with_level(
-        &self,
-        x: u32,
-        highest_level: usize,
-        highest_hash: u32,
-    ) -> (u32, usize, u32) {
-        match &self.proof_forest[x as usize] {
-            ProofForestEdge::Root { .. } => (x, highest_level, highest_hash),
-            ProofForestEdge::Congruence {
-                parent: p,
-                level,
-                hash,
-                ..
-            }
-            | ProofForestEdge::Equality {
-                parent: p,
-                level,
-                hash,
-                ..
-            } => {
-                let (l, h) = if *level > highest_level {
-                    (*level, *hash)
-                } else {
-                    (highest_level, highest_hash)
-                };
-                self.find_with_level(*p, l, h)
-            }
-        }
     }
 
     /// Adds a disequality between t1 and t2 to the egraph
@@ -748,73 +662,6 @@ impl Egraph {
             children: DeterministicHashSet::new(),
         };
         self.cc_union(a, b, proof_parent, level)
-    }
-
-    /// Adds a predecessor to a term (for example f(x) to x)
-    ///
-    /// TODO: right now this is preferring the smallest level, but this might not always be
-    /// correct depending on the invariants
-    fn add_predecessor(&mut self, term: u32, new_pred_key: u32, new_pred: Predecessor) {
-        debug_println!(
-            5,
-            0,
-            "We are in add_predecessor with term {} and new_pred_key {} and new_pred {:?}",
-            self.display_term(term),
-            self.display_term(new_pred_key),
-            new_pred
-        );
-
-        // Compute new_pred validity before entering the Entry so we don't
-        // re-borrow self while holding an occupied slot.
-        let new_valid = valid_hash(new_pred.hash, new_pred.level, &self.predecessor_level);
-        let new_pred_level = new_pred.level;
-        let new_pred_hash = new_pred.hash;
-
-        use std::collections::hash_map::Entry;
-        match self.predecessors[term as usize].entry(new_pred_key) {
-            Entry::Vacant(slot) => {
-                slot.insert(new_pred);
-                debug_println!(
-                    11,
-                    0,
-                    "For term {}, we are adding the predecessor {} [level {}, hash {}]",
-                    self.display_term(term),
-                    self.display_term(new_pred_key),
-                    new_pred_level,
-                    new_pred_hash
-                );
-            }
-            Entry::Occupied(mut slot) => {
-                // Inline valid_hash for the original so we don't need &self inside
-                // the occupied borrow. Matches valid_hash's body exactly (minus
-                // its debug_println at level 5, which has no functional effect).
-                let original = slot.get();
-                let orig_valid = valid_hash(original.hash, original.level, &self.predecessor_level);
-                // original.hash >= self.predecessor_level[original.level]
-                //     || original.hash == 0
-                //     || original.level == 0;
-                let orig_level = original.level;
-                let orig_hash = original.hash;
-                let orig_predecessor = original.predecessor;
-                let should_replace = (!orig_valid || new_pred_level <= orig_level) && new_valid;
-                if should_replace {
-                    slot.insert(new_pred);
-                    debug_println!(
-                        11,
-                        0,
-                        "For term {}, we are replacing the predecessor {} [level {}, hash {}] with predecessor {} [level {}, hash {}]",
-                        self.display_term(term),
-                        self.display_term(orig_predecessor),
-                        orig_level,
-                        orig_hash,
-                        self.display_term(new_pred_key),
-                        new_pred_level,
-                        new_pred_hash
-                    );
-                }
-                // Keep-old case: zero inserts, no debug output (matches original).
-            }
-        }
     }
 
     /// Explain why u ≡ v by walking the proof forest to their least common ancestor.
@@ -1098,25 +945,6 @@ impl Egraph {
             }
         }
 
-        // Re-add predecessors created by quantifiers at their new roots.
-        // Skip entries added at or below `level`: their predecessor stamps are
-        // still valid (predecessor_level only got bumped for levels > `level`)
-        // and their roots didn't shift because of any pop above `level`.
-        let top = self.predecessors_created_by_quantifiers.len();
-        for lvl in level + 1..top {
-            for k in 0..self.predecessors_created_by_quantifiers[lvl].len() {
-                let (term, parent) = self.predecessors_created_by_quantifiers[lvl][k];
-                let current_ancestor = self.find(term);
-                let predecessor = Predecessor {
-                    level,
-                    hash: self.predecessor_hash,
-                    predecessor: parent,
-                    inner_term: term,
-                };
-                self.predecessors[current_ancestor as usize].insert(parent, predecessor);
-            }
-        }
-
         // Any merges left in the arithmetic queue from before this backtrack
         // are stale — they refer to unions at levels we've just undone. Clear
         // them so that only re-fired congruence merges (added by the loop
@@ -1144,7 +972,6 @@ impl Egraph {
 
         // Clear at level 0
         if level == 0 {
-            self.predecessors_created_by_quantifiers.clear();
             self.union_to_eclass.clear();
             self.proof_forest_backtrack_stack = vec![];
             self.uf_trail.clear();
@@ -1201,14 +1028,6 @@ impl Egraph {
         } else {
             (child, child_edge, parent, parent_edge)
         };
-
-        debug_println!(
-            6,
-            0,
-            "We are setting the predecessors of the child {} to {:?}",
-            self.display_term(*child),
-            self.predecessors[*child as usize]
-        );
 
         let childs_child = child_edge.get_child();
 
@@ -1395,7 +1214,7 @@ impl Egraph {
             self.display_term(y_root)
         );
         self.make_root(y, proof_parent);
-        self.uf_merge(x_root, y_root);
+        let y_members = self.uf_merge(x_root, y_root);
 
         // Early conflict check: x_root's existing disequalities may already be
         // violated now that y's class has been merged in.
@@ -1490,24 +1309,11 @@ impl Egraph {
         // No explicit sig_table removal phase needed: old entries keyed on y_root
         // become stale (unreachable by compute_signature after the union) and are
         // naturally superseded by the fresh insertions below.
-        // Reinsert y_root's predecessors into sig_table with new canonical forms
-        // and immediately merge any congruent pairs found.
-        // Also move predecessors from y_root to x_root.
-        let predecessors_v = std::mem::take(&mut self.predecessors[y_root as usize]);
-        let mut y_root_pred_keys: Vec<u32> = Vec::new();
-        for (pred_key, pred_val) in &predecessors_v {
-            let new_pred = Predecessor {
-                level,
-                hash: self.predecessor_hash,
-                predecessor: *pred_key,
-                inner_term: pred_val.inner_term,
-            };
-            self.add_predecessor(x_root, *pred_key, new_pred);
-            if valid_hash(pred_val.hash, pred_val.level, &self.predecessor_level) {
-                y_root_pred_keys.push(*pred_key);
-            }
-        }
-        self.predecessors[y_root as usize] = predecessors_v;
+        // Re-sign the parents of y's class and merge any congruent pairs found.
+        let y_root_pred_keys: Vec<u32> = y_members
+            .iter()
+            .flat_map(|&m| self.parents[m as usize].iter().copied())
+            .collect();
         for &pred_id in &y_root_pred_keys {
             if let Some(new_sig) = self.compute_signature(pred_id) {
                 if let Some(&existing) = self.sig_table.get(&new_sig) {
