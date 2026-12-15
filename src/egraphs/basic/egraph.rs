@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use super::datastructures::{CanonicalOp, DisequalTerm};
+use super::datastructures::DisequalTerm;
 use super::proofforest::*;
 use super::repr::{Children, Op, Pattern, PatternId, TermEntry, TermSlot};
 use crate::debug_println;
@@ -14,8 +14,13 @@ use std::default::Default;
 use std::fmt;
 use yaspar_ir::ast::Local;
 
-/// Key for the signature table: (operator, canonical children).
-type SigKey = (CanonicalOp, Children);
+/// Key for the signature table: (operator, canonical children). The operator is `SIG_EQ`,
+/// `SIG_ITE`, or `SIG_APP` plus the interned function symbol.
+type SigKey = (u32, Children);
+const SIG_NONE: u32 = u32::MAX;
+const SIG_EQ: u32 = 0;
+const SIG_ITE: u32 = 1;
+const SIG_APP: u32 = 2;
 
 /// Trail entry for undoing sig_table modifications on backtrack.
 /// Stores the actual key used, so undo doesn't depend on UF state.
@@ -219,6 +224,10 @@ pub struct Egraph {
     /// to the arithmetic solver. A term's sort never changes, so a per-term mark
     /// cannot go stale.
     int_terms: Vec<bool>,
+    /// Signature operator of each term (`SIG_NONE` if it takes no part in congruence).
+    sig_ops: Vec<u32>,
+    /// Interned function symbols of signature operators.
+    sig_symbols: FastDeterministicHashMap<String, u32>,
     /// Union-find over the same classes as the proof forest, for a constant-time `find`:
     /// the class root of each id, the members of each class as a circular list, and class sizes.
     uf_root: Vec<u32>,
@@ -276,6 +285,8 @@ impl Egraph {
             incremental_arithmetic: false,
             arithmetic_merge_queue: Vec::new(),
             int_terms: Vec::new(),
+            sig_ops: vec![SIG_NONE],
+            sig_symbols: FastDeterministicHashMap::default(),
             uf_root: vec![0],
             uf_next: vec![0],
             uf_size: vec![1],
@@ -353,9 +364,19 @@ impl Egraph {
                 .push((id, children.to_vec()));
         }
 
+        self.sig_ops[id as usize] = match &op {
+            Op::App(f) => {
+                let next = self.sig_symbols.len() as u32;
+                SIG_APP + *self.sig_symbols.entry(f.to_string()).or_insert(next)
+            }
+            Op::Eq => SIG_EQ,
+            Op::Ite => SIG_ITE,
+            _ => SIG_NONE,
+        };
+
         // Record this term as a parent of each child. A union re-signs the parents of the
         // absorbed class, so only terms with a signature are recorded.
-        if matches!(op, Op::App(_) | Op::Eq | Op::Ite) {
+        if self.sig_ops[id as usize] != SIG_NONE {
             for (k, &child) in children.iter().enumerate() {
                 if !children[..k].contains(&child) {
                     self.parents[child as usize].push(id);
@@ -402,6 +423,7 @@ impl Egraph {
                 },
             );
             self.parents.resize_with(self.proof_forest.len(), Vec::new);
+            self.sig_ops.resize(self.terms.len(), SIG_NONE);
         }
         while self.uf_root.len() < self.proof_forest.len() {
             let i = self.uf_root.len() as u32;
@@ -618,23 +640,11 @@ impl Egraph {
     /// Compute the signature key for a term: (op, [find(c1), ..., find(cn)]).
     /// Returns None for terms that don't participate in congruence (non-App/Eq/Ite ops, or opaque terms).
     fn compute_signature(&self, term_id: u32) -> Option<SigKey> {
-        let entry = match &self.terms[term_id as usize] {
-            TermSlot::Term(e) => e,
-            _ => return None,
+        let op = self.sig_ops[term_id as usize];
+        let TermSlot::Term(entry) = &self.terms[term_id as usize] else {
+            return None;
         };
-        let op = match &entry.op {
-            Op::App(s) => CanonicalOp::App(s.to_string()),
-            Op::Eq => CanonicalOp::Eq,
-            Op::Ite => CanonicalOp::Ite,
-            _ => return None,
-        };
-        let canonical_children: Vec<u32> = entry
-            .children
-            .as_slice()
-            .iter()
-            .map(|&c| self.find(c))
-            .collect();
-        Some((op, Children::from_slice(&canonical_children)))
+        (op != SIG_NONE).then(|| (op, entry.children.map(|c| self.find(c))))
     }
 
     /// Insert a term into the sig_table, recording a trail entry for backtracking.

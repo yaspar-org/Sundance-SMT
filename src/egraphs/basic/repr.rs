@@ -94,6 +94,20 @@ impl Children {
         }
     }
 
+    /// The children with `f` applied to each.
+    pub fn map(&self, f: impl Fn(EgraphId) -> EgraphId) -> Self {
+        match self {
+            Children::Arity0 => Children::Arity0,
+            Children::Arity1(a) => Children::Arity1(a.map(&f)),
+            Children::Arity2(a) => Children::Arity2(a.map(&f)),
+            Children::Arity3(a) => Children::Arity3(a.map(&f)),
+            Children::Arity4(a) => Children::Arity4(a.map(&f)),
+            Children::Arity5(a) => Children::Arity5(a.map(&f)),
+            Children::Arity6(a) => Children::Arity6(a.map(&f)),
+            Children::ArityN(v) => Children::ArityN(v.iter().map(|&c| f(c)).collect()),
+        }
+    }
+
     pub fn as_slice(&self) -> &[EgraphId] {
         match self {
             Children::Arity0 => &[],
