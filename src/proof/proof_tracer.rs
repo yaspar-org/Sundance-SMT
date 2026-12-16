@@ -280,7 +280,7 @@ impl SMTProofTracer {
         }
     }
 
-    /// Records CaDiCaL's clause ids and antecedents from now on, so that `write_edrat` can trim
+    /// Records the SAT solver's clause ids and antecedents from now on, so that `write_edrat` can trim
     /// the proof to the clauses the refutation depends on. Call before solving; it needs the
     /// tracer to be connected with antecedents.
     pub fn track_core(&mut self) {

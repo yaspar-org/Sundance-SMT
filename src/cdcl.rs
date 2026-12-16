@@ -15,6 +15,7 @@ use crate::proof::{SMTProofTracer, Theory};
 use crate::solver_state::SolverState;
 use crate::stats::SolverStats;
 use crate::sunstone_adapter::{PendingObservedVars, SunstoneAdapter};
+use crate::sunstone_tracer::{ProofHandle, SunstoneTracer};
 use crate::utils::DeterministicHashSet;
 use crate::verified::cadical_spec;
 use crate::verified::cnf_cache::CNFCache;
@@ -91,8 +92,8 @@ pub fn cdcl_decision_procedure(
     // todo: for right now always have hid_quantifiers to be true, need to change this
     let proof_tracer = Rc::new(RefCell::new(SMTProofTracer::new(sorts, symbol_table)));
 
-    // A requested proof is trimmed to the clauses the refutation uses, which needs CaDiCaL's
-    // clause ids and antecedents
+    // A requested proof is trimmed to the clauses the refutation uses, which needs the SAT
+    // solver's clause ids and antecedents
     if proof_file.is_some() {
         proof_tracer.borrow_mut().track_core();
     }
@@ -112,7 +113,7 @@ pub fn cdcl_decision_procedure(
         SatBackend::Minisat => {
             assert!(
                 proof_file.is_none() && partial_proof_file.is_none(),
-                "MiniSat currently has no proof tracer; --proof/--partial-proof require --sat-backend cadical"
+                "MiniSat currently has no proof tracer; --proof/--partial-proof require --sat-backend cadical or sunstone"
             );
             #[cfg(feature = "minisat")]
             {
@@ -128,13 +129,8 @@ pub fn cdcl_decision_procedure(
                 panic!("--sat-backend minisat requires building with `--features minisat`")
             }
         }
-        SatBackend::Sunstone => {
-            assert!(
-                proof_file.is_none() && partial_proof_file.is_none(),
-                "Sunstone currently has no proof tracer; --proof/--partial-proof require --sat-backend cadical"
-            );
-            Backend::Sunstone
-        }
+        // The proof tracer is connected in `run_sunstone`, once the solver exists.
+        SatBackend::Sunstone => Backend::Sunstone,
     };
 
     let deadline = (timeout > 0).then(|| Instant::now() + std::time::Duration::from_secs(timeout));
@@ -441,14 +437,21 @@ fn add_clause_to_proof_and_solver(
 ///
 /// The clauses go in before the propagator is connected, unlike on CaDiCaL: once connected, the
 /// solver owns the propagator, and with it the glue.
+///
+/// The proof tracer is connected in every run, as on CaDiCaL: the registration protocol of
+/// `SMTProofTracer` consumes a registration when Sunstone echoes the clause.
 fn run_sunstone<'p>(
     propagator: CustomExternalPropagator<'p>,
-    proof_tracer: &RefCell<SMTProofTracer>,
+    proof_tracer: &Rc<RefCell<SMTProofTracer>>,
     terminator: Option<&mut DeadlineTerminator>,
 ) -> (Status, CustomExternalPropagator<'p>) {
     let mut propagator = propagator;
+    // Declared before the solver, which borrows it, so that it outlives it.
+    let mut tracer = SunstoneTracer::new(ProofHandle::new(Rc::clone(proof_tracer)));
     let mut solver: sunstone::Solver<SunstoneAdapter<CustomExternalPropagator<'p>>> =
         sunstone::Solver::new(&[]);
+    // Before any clause: Sunstone accepts a tracer only while its proof is empty.
+    solver.connect_proof_tracer(&mut tracer);
     if let Some(t) = terminator {
         solver.connect_terminator(t);
     }

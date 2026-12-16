@@ -1,6 +1,6 @@
 # Sunstone Integration Plan
 
-Status as of 2026-12-16: **A0–A3 done** (see the results at the end of A0 and A3); A4 is
+Status as of 2026-12-16: **A0–A4 done** (see the results at the end of A0, A3 and A4); A5 is
 next. Revised on 2026-12-16: hooking up Sunstone's proof tracer moves from B1 into part A
 (A4), so that Sundance keeps producing proofs on the Sunstone backend. Revised on 2026-12-15: part A is
 now the smallest change that runs Sunstone, as an opt-in backend whose `unsat` is outside the
@@ -484,6 +484,35 @@ trimming and eDRAT output work on Sunstone as they do on CaDiCaL.
   - `strengthen` and the assumption callbacks are never called.
 - **Proof cost.** The tracer adds a forwarded call per clause event, as on CaDiCaL. A7
   measures it.
+
+**Result (2026-12-16).**
+- `SunstoneTracer` and the opaque `ProofHandle` are in a sibling file,
+  `src/sunstone_tracer.rs`. The tracer impl verifies with no trusted item. `add_equisat_clause`,
+  which Sunstone never calls, panics in its forwarder, because eDRAT has no step for an
+  equisatisfiable clause.
+- `run_sunstone` connects the tracer in every run, right after `Solver::new(&[])`. The A2
+  rejection of `--proof`/`--partial-proof` with Sunstone is gone, and the MiniSat message now
+  names both backends that support proofs.
+- Tracer behaviour, from Sunstone's code: input clauses and external clauses go through
+  `record_input`, which echoes `lits` as given (external clauses are recorded before
+  `react_to_external`, so unit and falsified ones too). Ids come from `fresh_clause_id`. A root
+  conflict ends in `finish_unsat`: an LRUP step for the empty clause, then
+  `conclude_unsat(CONFLICT, [id])`. Deletions come from `record_delete` (`reduce_db`), with the
+  clause's literals.
+- Checks:
+  - `(assert false)` and `p ∧ ¬p` give the same proof on both backends;
+  - `edrat_proof_test`'s checks pass on Sunstone (a temporary copy with
+    `--sat-backend sunstone`; A6 adds it for good);
+  - with `--partial-proof`, the answers of the two backends agree on all 485 regression
+    files. The count of `t bg` lines (clauses without a registration) is of the same order on
+    both backends, so the registration protocol works on Sunstone. The `t bg` lines that do
+    occur come from callback code that does not register its clauses, on CaDiCaL too.
+- Trimmed proofs on Sunstone keep a few more input units than on CaDiCaL: a root-level LRUP
+  refutation cites the reason of every root assignment, used or not. They are still well
+  formed.
+- Matrix: items 1 (299 tests), 2, 3 (485 files, 0 incorrect), 6 and 8 pass;
+  `cargo check --features minisat` passes; `cargo verus verify`: solver 867 verified (852
+  before), 0 errors.
 
 ### A5. Verus and the register
 
