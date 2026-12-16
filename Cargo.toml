@@ -26,6 +26,10 @@ yaspar-ir = { version = "=2.7.7", features = ["cache", "no-pattern"] }
 sat-interface = "0.1.2"
 # Pin the fork until upstream cadical-sys moves to CaDiCaL 3.0.1
 cadical-sys = { git = "https://github.com/leeabarnett/cadical-sys.git", branch = "cadical-3.0.1" }
+# The verified SAT solver Sunstone, from a sibling checkout until it is published.
+# Pinned to Sunstone commit 4131da4; the checkout must be at that commit.
+sunstone = { path = "../ArgAtsScienceSunstone" }
+ipasir-spec = { path = "../ArgAtsScienceSunstone/ipasir-spec" }
 
 array2d = "^0.3"
 clap = { version = "4.5.40", features = ["derive"] }
