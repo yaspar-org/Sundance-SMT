@@ -19,6 +19,7 @@ use crate::quantifiers::quantifier::{
 };
 use crate::solver_state::{AssignmentLemmas, SolverState, process_assignment};
 use crate::stats::SolverStats;
+use crate::sunstone_adapter::PendingObservedVars;
 use crate::utils::{DeterministicHashMap, DeterministicHashSet};
 use crate::verified::clause_buf::ClauseBuf;
 use crate::verified::euf::dedup_proved;
@@ -88,6 +89,9 @@ pub enum ObservedSink {
     Cadical(*mut CaDiCal),
     #[cfg(feature = "minisat")]
     Minisat(*mut sat_interface::minisat::MiniSat),
+    /// Collected for a response-style solver (Sunstone), which takes them after each callback
+    /// (`PendingObservedVars`).
+    Pending(Vec<i32>),
 }
 
 /// Our implementation of an IPASIR-UP external propagator
@@ -273,10 +277,11 @@ impl<'a> CustomExternalPropagator<'a> {
             abs_lit
         );
         unsafe {
-            match &self.observed_sink {
+            match &mut self.observed_sink {
                 ObservedSink::Cadical(solver) => (**solver).add_observed_var(abs_lit),
                 #[cfg(feature = "minisat")]
                 ObservedSink::Minisat(solver) => (**solver).add_observed_var(abs_lit),
+                ObservedSink::Pending(vars) => vars.push(abs_lit),
             }
         }
     }
@@ -992,7 +997,10 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
         // Materialize up to `batch_cap` pending instances in this single check.
         // batch_cap == 0 means unbounded (materialize all).
         let materialized = self.materialize_pending(self.batch_cap);
-        debug_assert!(materialized > 0);
+        assert!(
+            materialized > 0,
+            "a new quantifier instantiation round materialized nothing"
+        );
 
         debug_println!(4, 0, "Returning false in cb_check_found_model");
         self.stats.conflicts += 1;
@@ -1087,6 +1095,15 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
         }
         debug_println!(4, 0, "{}", self.solver_state.egraph);
         literal
+    }
+}
+
+impl<'a> PendingObservedVars for CustomExternalPropagator<'a> {
+    fn take_observed_vars(&mut self) -> Vec<i32> {
+        match &mut self.observed_sink {
+            ObservedSink::Pending(vars) => std::mem::take(vars),
+            _ => Vec::new(),
+        }
     }
 }
 

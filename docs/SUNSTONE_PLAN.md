@@ -1,7 +1,8 @@
 # Sunstone Integration Plan
 
-Status as of 2026-12-15: **A0 done** (baseline recorded, see the end of A0); nothing else
-implemented. Revised on 2026-12-15: part A is
+Status as of 2026-12-16: **A0–A3 done** (see the results at the end of A0 and A3); A4 is
+next. Revised on 2026-12-16: hooking up Sunstone's proof tracer moves from B1 into part A
+(A4), so that Sundance keeps producing proofs on the Sunstone backend. Revised on 2026-12-15: part A is
 now the smallest change that runs Sunstone, as an opt-in backend whose `unsat` is outside the
 verified claim. Making Sunstone the default moves to part B (§2, decisions 9 and 10).
 
@@ -20,12 +21,15 @@ comments and specs must not mention them. Register IDs (`T-…`, `S…`) are fin
     Sundance's CDCL(T) loop as `--sat-backend sunstone`.
   - It is reached through one generic adapter. The adapter turns Sundance's pull-style
     propagator (CaDiCaL's IPASIR-UP trait) into Sunstone's response-style one.
+  - Sunstone's proof tracer is connected to Sundance's `SMTProofTracer` through a tracer
+    adapter (A4), so `--proof` and `--partial-proof` work on Sunstone as they do on CaDiCaL.
   - CaDiCaL stays the default and a normal dependency.
   - Sunstone's `unsat` is outside the verified claim, like MiniSat's, so `--verified-fragment`
     rejects `--sat-backend sunstone`.
   - **Done when:**
     - every unit, regression and rejection test passes;
     - the regression suite also passes on Sunstone;
+    - the eDRAT proof checks also pass on Sunstone;
     - the `verus_benchmarks` results of both backends agree with the pre-change baseline under
       the criterion of §3.
 - **Part B: Sunstone in the verified claim, then the default.**
@@ -63,7 +67,7 @@ The user decided on 2026-12-14:
    not a failure (§3).
 6. **A temporary trust layer in part A (T-C2) is approved** in principle.
    - Since decision 9, it covers only the adapter's trait methods, and it is outside the claim
-     (A4).
+     (A5).
    - The exact register text is shown to the user together with the change.
 7. **The type-invariant prototype (B0) comes right after part A**, before any other part B
    work. **There is no fallback to a human-reviewed argument.** If the prototype cannot carry
@@ -94,11 +98,17 @@ These constraints from `VERIFICATION_PLAN.md` §1 still apply:
 - Every trusted assumption gets a register ID, and register changes need user review.
 - Build, test and lint with `--no-default-features` (`CLAUDE.md`).
 
+The user decided on 2026-12-16:
+
+11. **Proofs on Sunstone in part A.** Sunstone's proof tracer is hooked up in part A (A4),
+    not in B1, so that the Sunstone backend produces eDRAT proofs from the start. Proof output
+    stays outside the verified claim.
+
 ## 3. Acceptance: tests and benchmarks
 
 ### Test matrix
 
-A0 records the baseline; A5 and B8 re-run the matrix.
+A0 records the baseline; A6 and B8 re-run the matrix.
 
 | # | Command | Covers |
 |---|---|---|
@@ -130,8 +140,8 @@ the `sat` answers.
   `… -> CATEGORY [t s]`. A run takes up to about 40 minutes.
 - **Runs:**
   - `baseline-cadical` (A0): built from the unmodified tree.
-  - `partA-sunstone` (A6): the part A binary with `--sat-backend sunstone`.
-  - `partA-cadical` (A6): the same binary with its default backend, CaDiCaL. This run
+  - `partA-sunstone` (A7): the part A binary with `--sat-backend sunstone`.
+  - `partA-cadical` (A7): the same binary with its default backend, CaDiCaL. This run
     separates the effect of the part A changes from the effect of changing solvers.
   - `partB-sunstone` (B8): the part B binary with its default backend, Sunstone.
   - `partB-cadical` (B8): built with `--features cadical`, run with `--sat-backend cadical`.
@@ -148,7 +158,7 @@ the `sat` answers.
     did not have, or an `other` output that is neither `sat` nor a baseline `other`.
   - **Reported, not a failure:** any change to or from `unknown`, and any change to or from
     `timeout`.
-  - Each failure is investigated (A6, B8).
+  - Each failure is investigated (A7, B8).
   - **Also reported:**
     - the counts per category;
     - every change to or from `unknown` or `timeout`, with both times;
@@ -243,7 +253,7 @@ The last column says where each row is done.
 | CaDiCaL (today) | Sunstone | Step |
 |---|---|---|
 | `cadical_spec::new()`, `set("elevate", 3)` | `Solver::new(&[])`. There is no `elevate`: Sunstone already backjumps minimally on external clauses | A2 |
-| `connect_proof_tracer1(&mut t, true)` | `connect_proof_tracer(&mut adapter)`, right after `new`, before any clause | B1 |
+| `connect_proof_tracer1(&mut t, true)` | `connect_proof_tracer(&mut tracer)` (`SunstoneTracer`), right after `new`, before any clause | A4 |
 | `connect_terminator(&mut t)` | `connect_terminator(&mut t)` (`sunstone::Terminator`) | A2 |
 | `clause6` (`cadical_spec::add_clause`) | `add_clause` | A2 (unverified), B1 (verified) |
 | `connect_external_propagator(&mut p)` | `connect_external_propagator(p)` (by value), then `disconnect_external_propagator()` after `solve` | A2 |
@@ -327,11 +337,11 @@ The last column says where each row is done.
     `run_sunstone` (below) builds it after the propagator.
   - **Observed variables:** the Sunstone backend's sink is `ObservedSink::Pending` (A3).
   - **Proofs:** `--proof` and `--partial-proof` are rejected with Sunstone, with the same check
-    and message as for MiniSat. The proof tracer adapter comes in B1.
+    and message as for MiniSat, until A4 connects the proof tracer.
   - **The CaDiCaL and MiniSat code** stays as it is.
 - **`run_sunstone`** (new, unverified) takes the built `CustomExternalPropagator`. It returns
   the status, and the propagator for the shared post-processing:
-  1. `Solver::new(&[])`.
+  1. `Solver::new(&[])`. From A4 on, `connect_proof_tracer` follows right away.
   2. `connect_terminator`, with `--timeout`. The terminator must outlive the solver.
   3. Every input clause, then every side constraint. Each one is recorded with the proof
      tracer as today, then added with `Solver::add_clause(glue.buffered(side, j))`, as the
@@ -403,7 +413,79 @@ because it is not part of the claim.
   - the new sink `ObservedSink::Pending(Vec<i32>)`, which `add_observed_variable` pushes to;
   - the `PendingObservedVars` impl, which drains it.
 
-### A4. Verus and the register
+**Result (2026-12-16).**
+- A1: the build works with `cadical-sys` and Sunstone side by side, and clap unifies.
+  `cargo verus verify` does not re-verify Sunstone on each Sundance run (it is cached); a
+  Sundance run takes about 20 s.
+- A2/A3 as planned, plus `assert!` for the former `debug_assert!(materialized > 0)`. `--stats`
+  does not yet include Sunstone's `Stats` (optional, skipped).
+- Audit of `cb_check_found_model`: every `return false` path queues at least one clause.
+- The adapter's impl is inside `verus!`: closed spec fns over ghost fields, `external_body`
+  methods tagged `TRUSTED (T-C2)`, and two empty `external_trait_specification`s, which Verus
+  needs to accept the impl's bounds (`cadical_sys::ExternalPropagator`,
+  `PendingObservedVars`). The T-C2 register entry is still to be written (A5).
+- Checks: item 1 (299 tests), item 6 and item 8 pass; `cargo check --features minisat`
+  passes; `cargo verus verify`: solver 852 verified, 0 errors. Item 3, the regression suite
+  on Sunstone: 485 files, 0 incorrect, and the same answers as CaDiCaL on every file. The
+  only difference is `eq_diamond/eq_diamond19.smt2`, which Sunstone solves in 9.7 s and
+  CaDiCaL in about 14 s (over the suite's 10 s limit, as for the baseline binary).
+
+### A4. The proof tracer
+
+Sunstone reports its proof to a connected `sunstone::Tracer`. This step connects one that
+forwards to Sundance's `SMTProofTracer`, so that the clause registration, core tracking,
+trimming and eDRAT output work on Sunstone as they do on CaDiCaL.
+
+- **`SunstoneTracer`** (new, in `src/sunstone_adapter.rs` or a sibling file, inside `verus!`):
+  - It holds the `Rc<RefCell<SMTProofTracer>>` and a ghost `received: Ghost<Seq<ProofStep>>`.
+  - The `Rc<RefCell<…>>` goes in a small newtype outside `verus!`, made opaque to Verus with
+    `external_type_specification` and `external_body`, as `cadical_spec.rs` does for `CaDiCal`.
+  - **Constructor:** `new(handle)` ensures `received().len() == 0`, as `connect_proof_tracer`
+    requires (B1 relies on this).
+  - **Each `Tracer` method** calls an `external_body` forwarder, then pushes its step on
+    `received`, so the trait's ensures verify. The forwarders claim nothing (no `ensures`), so
+    they need no register entry, and T-C2 does not grow.
+  - **The forwarders** call the existing `cadical_sys::ProofTracer` impl of `SMTProofTracer`
+    (`proof_callbacks.rs`), by its trait path, because `SMTProofTracer` also has an inherent
+    `add_original_clause` with another signature. CaDiCaL is a normal dependency in part A;
+    B5 moves those bodies into inherent methods.
+  - **The `requires false` methods** (`weaken_minus`, `strengthen`, `finalize_clause`,
+    `add_assumption`, `add_constraint`, `reset_assumptions`) get empty bodies. They verify
+    vacuously, and Sunstone never calls them.
+  - `add_assumption_clause` forwards like `add_derived_clause`, although Sundance makes no
+    assumptions, so Sunstone does not call it.
+- **Wiring in `run_sunstone`:**
+  - Build the `SunstoneTracer` before the solver, so it outlives it.
+  - `connect_proof_tracer(&mut tracer)` right after `Solver::new(&[])`, before any clause
+    (Sunstone panics if something is already recorded). Then the terminator.
+  - Connect it in every run, as CaDiCaL's tracer is today, not only with `--proof`: the
+    registration protocol consumes a registration when the clause is echoed, and
+    `config.rs` counts `--proof` as observational because the tracer is always connected.
+  - `track_core()` is called with `--proof` as today; it is backend-independent.
+  - Drop the A2 rejection of `--proof` and `--partial-proof` with Sunstone. The MiniSat
+    rejection stays. Update the message so it names the backends that support proofs.
+- **No double borrow.** Sunstone calls the tracer only from inside `add_clause` and `solve`,
+  and in `solve` only between propagator callbacks. So:
+  - `run_sunstone` releases its `borrow_mut()` of the proof tracer before each
+    `Solver::add_clause` (the A2 code already does);
+  - the propagator's own `borrow_mut()`s end before each callback returns.
+- **Check Sunstone's tracer behaviour** against what Sundance expects:
+  - input clauses and the clauses of each response are echoed through
+    `add_original_clause`, with the literals as given and `restored = false` (Sundance's
+    registration protocol consumes them; an unregistered clause becomes `t bg`). Sunstone's
+    `record_input` passes the literals as given, which suggests this holds; confirm it for
+    external clauses, including ones that arrive unit or falsified;
+  - clause ids are consecutive over original and derived clauses, as `record_clause` expects;
+  - derived clauses carry LRUP antecedents. Trimming uses only the set of antecedent ids, so
+    LRUP hints instead of CaDiCaL's LRAT hints should not matter; confirm it;
+  - `conclude_unsat(CONFLICT, [id of the empty clause])`, including for a conflict at the
+    root (an input clause that is empty or falsified at level 0);
+  - deletions come from `reduce_db`, with the clause's literals;
+  - `strengthen` and the assumption callbacks are never called.
+- **Proof cost.** The tracer adds a forwarded call per clause event, as on CaDiCaL. A7
+  measures it.
+
+### A5. Verus and the register
 
 - **Where the impl lives.** Sunstone's `ExternalPropagator` is a Verus trait. Under
   `cargo verus`, its spec fns are real trait items, so the adapter's impl lives inside
@@ -423,11 +505,12 @@ because it is not part of the claim.
 
   `SOUNDNESS_CLAIM.md` needs no change: it already says that another SAT backend is an error
   under `--verified-fragment`.
+- **The tracer impl (A4)** is verified, and adds nothing to the register.
 - **Check:** `cargo verus verify --no-default-features -- --triggers-mode silent` passes.
   Record the counts and the time, including Sunstone's share.
 - **Review:** show the user the T-C2 register text together with the diff (§2, decision 6).
 
-### A5. Tests
+### A6. Tests
 
 Part A only adds tests. It changes no existing test and gates none.
 
@@ -438,6 +521,15 @@ Part A only adds tests. It changes no existing test and gates none.
   - an empty reject panics.
 - **Configuration:** `--verified-fragment --sat-backend sunstone` is rejected, and
   `--sat-backend sunstone` alone is accepted. B4 turns the rejection into an acceptance.
+- **Proofs on Sunstone (A4):**
+  - Sunstone-tracer versions of the four trimming tests of `proof_tracer.rs`, driving
+    `SunstoneTracer` through the same steps;
+  - a new test that runs the checks of `tests/edrat_proof_test.rs` with
+    `--sat-backend sunstone`. The existing test is not changed; it runs on Sunstone once
+    Sunstone is the default (B5);
+  - `--partial-proof` with Sunstone on a `sat` and a timeout input: the header and a prefix
+    with no empty clause;
+  - inspect a few trimmed proofs by hand, against CaDiCaL's for the same input.
 - **Protocol inputs**, run with `--sat-backend sunstone`:
   - a theory conflict in `notify_assignment`;
   - a rejected model;
@@ -445,7 +537,7 @@ Part A only adds tests. It changes no existing test and gates none.
   - a datatype decision through `cb_decide`.
 - **Run the matrix (§3),** including item 3, the regression suite on Sunstone.
 
-### A6. Benchmarks after part A
+### A7. Benchmarks after part A
 
 - **Runs.** Build with `--no-default-features` and copy the binary to `bench-results/partA/`.
   - `partA-sunstone`: run with `--sat-backend sunstone`, and compare with `baseline-cadical`.
@@ -460,17 +552,21 @@ Part A only adds tests. It changes no existing test and gates none.
     it to the user (§2, decision 3).
 - **Report of the differences:** every change to or from `unknown` or `timeout` with both
   times, the category totals, the median time ratio and a CDF plot.
+- **Proof spot check:** on a sample of the `unsat` benchmark files (for example 50, spread over
+  the five directories), run both backends with `--proof` and check that each run still
+  answers `unsat` and writes a well-formed trimmed proof (the checks of
+  `edrat_proof_test.rs`). Report the proof sizes and the time overhead of `--proof`.
 - **Optional tuning, Sundance side only, and only if it helps:** the adapter's clause order
   (LIFO or FIFO) and response batching. Any tuning must leave the answers unchanged.
 
-### A7. Docs and CI
+### A8. Docs and CI
 
 - **Docs:**
-  - `ARCHITECTURE.md`: the §3 layout (the adapter file) and §5.1–5.2 (Sunstone as an opt-in
-    backend, the adapter);
+  - `ARCHITECTURE.md`: the §3 layout (the adapter file), §5.1–5.2 (Sunstone as an opt-in
+    backend, the adapter) and §10 (the Sunstone tracer adapter);
   - `CLAUDE.md`: the Sunstone backend, and the requirement of a sibling Sunstone checkout;
   - `README.md`: build instructions (the sibling checkout);
-  - `VERIFICATION_PLAN.md`: done in A4;
+  - `VERIFICATION_PLAN.md`: done in A5;
   - `main.rs`: the comment about panics inside CaDiCaL callbacks. With Sunstone they unwind
     (§8).
 - **CI** (`.github/workflows/build.yaml`): add `sunstone` to the `sat_backend` matrix of the
@@ -479,9 +575,11 @@ Part A only adds tests. It changes no existing test and gates none.
     can reach it. The user accepted this (§2, decision 8).
   - Push only when the user asks.
 
-### A8. Exit criteria for part A
+### A9. Exit criteria for part A
 
 - [ ] The matrix passes (items 1–3 and 5–8), and every new file has the banner.
+- [ ] `--proof` and `--partial-proof` work on Sunstone; the proof tests pass on Sunstone, and
+      the proof spot check is reported.
 - [ ] No failures against the baseline in either `partA-sunstone` or `partA-cadical`; the
       timing report is written.
 - [ ] The docs are updated, and the user has seen the register text for T-C2.
@@ -624,7 +722,8 @@ and the user gets the result and the prototype.
   `run_sunstone`. It runs the sequence of A2 inside `verus!` and calls Sunstone's verified API:
   - `Solver::new(&[])`, which gives `clauses() == []`, `initial(control())` and
     `proof_empty()`;
-  - `connect_proof_tracer` (with the tracer adapter below) and `connect_terminator`;
+  - `connect_proof_tracer` (with A4's `SunstoneTracer`, whose constructor ensures
+    `received().len() == 0`) and `connect_terminator`;
   - adding the buffered clauses through a Sunstone variant of `Glue::add_buffered` that calls
     `Solver::add_clause`, with the loop invariant `solver.clauses() == glue.base()`. For this
     backend, S4 becomes a proof obligation that Verus discharges;
@@ -641,34 +740,8 @@ and the user gets the result and the prototype.
 
   They never get `&mut` access to the glue, the shell or the solver. The tracer and the
   terminator are passed in.
-- **`SunstoneTracer`** (new, inside `verus!`) holds the `Rc<RefCell<SMTProofTracer>>` and a
-  `received: Ghost<Seq<ProofStep>>`.
-  - Each `Tracer` method calls an `external_body` forwarder that claims nothing, then pushes its
-    step on `received`, so the trait's ensures verify. The forwarder calls the existing
-    `cadical_sys::ProofTracer` impl of `SMTProofTracer` (B5 moves those bodies into inherent
-    methods).
-  - The `requires false` methods get empty bodies.
-  - This is trivial to verify. Proof output stays outside the claim.
-  - There is no double borrow: Sunstone calls the tracer only between propagator callbacks,
-    and the propagator's own `borrow_mut()` ends before each callback returns.
-  - With the tracer in place, `--proof` and `--partial-proof` are accepted with Sunstone (they
-    were rejected in A2).
-- **Check Sunstone's tracer behaviour** against what Sundance expects:
-  - input clauses and external clauses are echoed through `add_original_clause`, with
-    `restored = false` (Sundance's registration protocol consumes them, and an unregistered
-    clause becomes `t bg`);
-  - derived clauses carry LRUP antecedents (for core trimming);
-  - `conclude_unsat(CONFLICT, [id of the empty clause])`;
-  - deletions come from `reduce_db`;
-  - `strengthen` and the assumption callbacks are never called.
-
-  New tests (additions only) check the result:
-  - Sunstone-tracer versions of the four trimming tests of `proof_tracer.rs`, driving
-    `SunstoneTracer` through the same steps;
-  - the checks of `tests/edrat_proof_test.rs`, run with `--sat-backend sunstone`. That test
-    itself runs on Sunstone once Sunstone is the default (B5).
-
-  Also inspect a few trimmed proofs by hand.
+- **The proof tracer** is A4's `SunstoneTracer`, unchanged. Its tracer-behaviour checks and
+  proof tests are done in A4 and A6.
 - **Restructure the callback code** (`cadical_propagator.rs`) to the B0 split:
   - **Push requests:** it collects push requests instead of pushing, and reads the glue only
     through `&`.
@@ -752,7 +825,7 @@ the glue built by `Glue::new`.
   `theorem_top_level_unsat`.
 - **For the Sunstone backend,** `unsat` comes only from this exit.
 - **`--verified-fragment` accepts Sunstone:** `sat_backend` counts as verified for `Sunstone`
-  and for `Cadical`. A5's rejection test becomes an acceptance test:
+  and for `Cadical`. A6's rejection test becomes an acceptance test:
   `--verified-fragment --sat-backend sunstone` answers `unsat` on a small input.
 
 ### B5. Make Sunstone the default; CaDiCaL behind `cadical`
@@ -794,7 +867,7 @@ the glue built by `Glue::new`.
 
     `orders_defined_functions_by_dependency` and
     `introduces_skolem_parent_before_declaration_and_child_after` stay ungated, together with
-    their helpers `parse_assertions` and `tracer_for`. B1's Sunstone-tracer tests keep the
+    their helpers `parse_assertions` and `tracer_for`. A6's Sunstone-tracer tests keep the
     trimming coverage in the default build.
   - `src/config.rs`: `accepts_defaults_given_explicitly` and `rejects_each_search_option`,
     which pass `--sat-backend cadical` and `--elevate`.
@@ -804,7 +877,8 @@ the glue built by `Glue::new`.
   because the gated `rejects_each_search_option` covered it.
 - **Docs:**
   - `ARCHITECTURE.md`: the §2 diagram, the §3 layout, §5.1–5.2 (Sunstone as the default,
-    response-style callbacks, the `cadical` feature), and §10 (the tracer adapter);
+    response-style callbacks, the `cadical` feature), and §10 (the tracer adapter is the only
+    one in the default build);
   - `CLAUDE.md`: backends and features;
   - `README.md`: build instructions;
   - `SOUNDNESS_CLAIM.md`: name the backend.
@@ -860,7 +934,7 @@ the glue built by `Glue::new`.
   feature sets. It verifies Sundance against Sunstone's exported specs.
 - Also verify Sunstone at the pin (T-SS1).
 - Record the counts and the times.
-- GitHub CI gets no changes beyond A7 and B5 (§2, decision 8).
+- GitHub CI gets no changes beyond A8 and B5 (§2, decision 8).
 
 ### B8. Re-run the tests and benchmarks
 
@@ -880,26 +954,27 @@ the glue built by `Glue::new`.
 - [ ] In the default configuration, nothing about the SAT solver is trusted beyond T-SS1, and
       part B added no other trusted or reviewed item, unless the user approved it after B0.
 - [ ] Sunstone is the default, and CaDiCaL is behind the `cadical` feature.
-- [ ] The matrix and the benchmarks pass, as in A8.
+- [ ] The matrix and the benchmarks pass, as in A9.
 - [ ] The user has approved the register and doc changes.
 
 ## 7. Order and checkpoints
 
-- **Part A:** A0 → A1 → A2 with A3 (they compile together) → A4 → A5 → A6 → A7.
+- **Part A:** A0 → A1 → A2 with A3 (they compile together) → A4 → A5 → A6 → A7 → A8.
 - **Part B:**
-  - **B0 comes first, right after A8.** It gates the rest of part B.
+  - **B0 comes first, right after A9.** It gates the rest of part B.
   - Then B1 → B2 → B4 → B5 → B6 → B7 → B8.
   - B3 is independent, and is done after B0.
 - **Natural checkpoints:**
   1. A0: the comparison script and the baseline.
   2. A1–A3: Sunstone runs.
-  3. A4: verification passes, and the T-C2 register text.
-  4. A5.
-  5. The A6 report.
-  6. **The B0 result: go, or stop and decide.**
-  7. B1–B4: Sunstone's `unsat` is in the claim.
-  8. B5: Sunstone is the default.
-  9. B6.
+  3. A4: proofs on Sunstone.
+  4. A5: verification passes, and the T-C2 register text.
+  5. A6.
+  6. The A7 report.
+  7. **The B0 result: go, or stop and decide.**
+  8. B1–B4: Sunstone's `unsat` is in the claim.
+  9. B5: Sunstone is the default.
+  10. B6.
 
 ## 8. Risks and open questions
 
@@ -919,31 +994,31 @@ the glue built by `Glue::new`.
   - Both crates pin vstd `=0.0.0-2026-11-01-0251`.
   - Sunstone verifies with the local Verus. The CI pin's prebuilt binary does not run on this
     host, and the user accepted the local Verus (A0).
-- **Verification time.** From A1 on, cargo-verus may verify Sunstone again on every Sundance
-  run (A1).
+- **Verification time.** cargo-verus caches Sunstone's verification, so a Sundance run does
+  not verify it again (A1, see the result at the end of A3).
 - **Performance.**
   - Sunstone has none of CaDiCaL's inprocessing, rephasing or target phases, and it cannot be
     tuned, because it is read-only.
-  - Timeout differences are allowed, but they are quantified (A6).
+  - Timeout differences are allowed, but they are quantified (A7).
   - The levers on Sundance's side are clause order, response batching and deduplicated observed
     variables.
 - **Protocol strictness.** Sunstone checks the propagator protocol at run time. It panics on a
   bad decision, an empty reject or a non-literal, where CaDiCaL may have been lenient. Three
   things catch these: the A3 audit and decision filter, the `error` category of the comparison,
-  and the protocol tests (A5).
+  and the protocol tests (A6).
 - **Panics now unwind** on the Sunstone backend, through Rust, instead of aborting at the FFI
   boundary: the exit status is 101 instead of SIGABRT.
   - `rejection_test` counts a normal exit without an answer as a rejection, and a signal as a
     crash, so this can only help.
   - T-P1 (nothing catches a panic) still holds; do not introduce `catch_unwind`.
-  - Update the comment in `main.rs` about panics inside CaDiCaL callbacks (A7).
+  - Update the comment in `main.rs` about panics inside CaDiCaL callbacks (A8).
 - **Clause delivery semantics.**
   - Clauses are now delivered whole and in a response, after every callback, instead of being
     pulled literal by literal at the points CaDiCaL chooses. Their order is kept, and they stay
     non-forgettable. A clause may reach Sunstone sooner than it reached CaDiCaL.
   - Variables observed through a response take effect when Sunstone processes it: right after
     the callback returns, before any further assignment.
-- **Proof output** (B1). Small differences in what the tracer echoes (clause ids, literal
+- **Proof output** (A4). Small differences in what the tracer echoes (clause ids, literal
   order) can affect trimming. `edrat_proof_test` checks only well-formedness, so trimmed proofs
   are also inspected by hand.
 - **Name clash.** Sunstone and Sundance both export a `SolverState`: Sunstone's is its protocol

@@ -72,7 +72,8 @@ pub struct Args {
     /// Propositional search engine driving the theory propagator
     #[arg(long, default_value_t = SatBackend::Cadical, value_enum)]
     pub sat_backend: SatBackend,
-    /// CaDiCaL elevate setting for lazy quantifier instantiation (0 to disable)
+    /// CaDiCaL elevate setting for lazy quantifier instantiation (0 to disable). Ignored by the
+    /// other SAT backends
     #[arg(long, default_value_t = DEFAULT_ELEVATE)]
     pub elevate: i32,
     /// Set timeout in seconds (0 means no timeout)
@@ -98,7 +99,8 @@ impl Args {
     /// - `--arithmetic`: only the incremental LIRA backend's conflicts are proved; the other
     ///   backends' go through `Glue::push_unverified`, which requires `false` (S16). This is
     ///   also required in a build with Z3, whose default is `z3incremental`.
-    /// - `--sat-backend`: MiniSat's `unsat` does not go through the verified exit `Glue::unsat`.
+    /// - `--sat-backend`: the `unsat` of MiniSat and of Sunstone does not go through the verified
+    ///   exit `Glue::unsat`.
     /// - `--lazy-dt`: when false, the unverified eager constructor-selector axioms would be added
     ///   (S11). Clap cannot set it to false today; it is checked anyway.
     /// - `--ddsmt`: `Glue::side_constraints` and the lazy datatype lemmas require it off, and its
@@ -203,6 +205,8 @@ pub enum SatBackend {
     Cadical,
     /// Minisat-UP
     Minisat,
+    /// Sunstone (CDCL, verified in Verus). Its `unsat` is outside the verified claim
+    Sunstone,
 }
 
 impl std::fmt::Display for SatBackend {
@@ -210,6 +214,7 @@ impl std::fmt::Display for SatBackend {
         match self {
             SatBackend::Cadical => write!(f, "cadical"),
             SatBackend::Minisat => write!(f, "minisat"),
+            SatBackend::Sunstone => write!(f, "sunstone"),
         }
     }
 }
