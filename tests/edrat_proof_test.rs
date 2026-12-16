@@ -21,11 +21,13 @@ fn trimmed_proof(smt_file: &Path) -> String {
         "sundance-edrat-test-{}-{stem}.edrat",
         std::process::id()
     ));
-    let output = Command::new(env!("CARGO_BIN_EXE_sundance-smt"))
-        .arg(smt_file)
-        .arg(format!("--proof={}", proof_file.display()))
-        .output()
-        .expect("Failed to execute solver");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sundance-smt"));
+    cmd.arg(smt_file)
+        .arg(format!("--proof={}", proof_file.display()));
+    if let Ok(backend) = std::env::var("SUNDANCE_SAT_BACKEND") {
+        cmd.arg("--sat-backend").arg(backend);
+    }
+    let output = cmd.output().expect("Failed to execute solver");
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
         "unsat",

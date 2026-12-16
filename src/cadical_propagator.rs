@@ -83,6 +83,8 @@ pub enum ObservedSink {
     Cadical(*mut CaDiCal),
     #[cfg(feature = "minisat")]
     Minisat(*mut sat_interface::minisat::MiniSat),
+    #[cfg(feature = "sunstone")]
+    Sunstone(Vec<i32>),
 }
 
 /// Our implementation of an IPASIR-UP external propagator
@@ -253,12 +255,47 @@ impl CustomExternalPropagator {
             abs_lit
         );
         unsafe {
-            match &self.observed_sink {
+            match &mut self.observed_sink {
                 ObservedSink::Cadical(solver) => (**solver).add_observed_var(abs_lit),
                 #[cfg(feature = "minisat")]
                 ObservedSink::Minisat(solver) => (**solver).add_observed_var(abs_lit),
+                #[cfg(feature = "sunstone")]
+                ObservedSink::Sunstone(vars) => vars.push(abs_lit),
             }
         }
+    }
+
+    /// The variables queued for Sunstone to observe.
+    #[cfg(feature = "sunstone")]
+    pub fn take_observed_vars(&mut self) -> Vec<i32> {
+        match &mut self.observed_sink {
+            ObservedSink::Sunstone(vars) => std::mem::take(vars),
+            _ => unreachable!("only Sunstone queues observed variables"),
+        }
+    }
+
+    /// The queued clauses, counted and with their literals registered as
+    /// `cb_has_external_clause` and `cb_add_external_clause_lit` do for CaDiCaL.
+    #[cfg(feature = "sunstone")]
+    pub fn take_external_clauses(&mut self) -> Vec<sunstone::ExternalClause> {
+        let clauses = std::mem::take(&mut *self.disequalities.borrow_mut());
+        for clause in &clauses {
+            match clause.len() {
+                0 | 1 => {}
+                2 => self.stats.binary_clauses += 1,
+                _ => self.stats.clauses += 1,
+            }
+            for &lit in clause {
+                self.add_lit_to_proof_tracer(lit);
+            }
+        }
+        clauses
+            .into_iter()
+            .map(|lits| sunstone::ExternalClause {
+                lits,
+                forgettable: false,
+            })
+            .collect()
     }
 
     /// Whether the unions made since `union_mark` (a Nelson-Oppen probe merge and
@@ -1087,5 +1124,57 @@ impl sat_interface::ExternalPropagator for CustomExternalPropagator {
 
     fn cb_add_external_clause_lit(&mut self) -> i32 {
         ExternalPropagator::cb_add_external_clause_lit(self)
+    }
+}
+
+#[cfg(feature = "sunstone")]
+pub struct SunstonePropagator(pub Rc<RefCell<CustomExternalPropagator>>);
+
+#[cfg(feature = "sunstone")]
+impl SunstonePropagator {
+    /// Sunstone's propagator shape uses CallbackResponse values so this is to construct those. This
+    /// is to avoid trying to call back into the solver while it's still running.
+    fn response(&mut self) -> sunstone::CallbackResponse {
+        let mut p = self.0.borrow_mut();
+        sunstone::CallbackResponse {
+            new_external_clauses: p.take_external_clauses(),
+            new_observed_vars: p.take_observed_vars(),
+        }
+    }
+}
+
+#[cfg(feature = "sunstone")]
+impl sunstone::ExternalPropagator for SunstonePropagator {
+    fn add_observed_var(&mut self, _var: i32) {}
+
+    fn notify_assignment(&mut self, lits: &[i32]) -> sunstone::CallbackResponse {
+        ExternalPropagator::notify_assignment(&mut *self.0.borrow_mut(), lits);
+        self.response()
+    }
+
+    fn notify_new_decision_level(&mut self) -> sunstone::CallbackResponse {
+        ExternalPropagator::notify_new_decision_level(&mut *self.0.borrow_mut());
+        self.response()
+    }
+
+    fn notify_backtrack(&mut self, new_level: usize) -> sunstone::CallbackResponse {
+        ExternalPropagator::notify_backtrack(&mut *self.0.borrow_mut(), new_level);
+        self.response()
+    }
+
+    fn cb_check_found_model(&mut self, model: &[i32]) -> sunstone::CheckFoundModelOutcome {
+        if ExternalPropagator::cb_check_found_model(&mut *self.0.borrow_mut(), model) {
+            sunstone::CheckFoundModelOutcome::Accept
+        } else {
+            sunstone::CheckFoundModelOutcome::Reject(self.response())
+        }
+    }
+
+    fn cb_decide(&mut self) -> sunstone::DecideResponse {
+        let lit = ExternalPropagator::cb_decide(&mut *self.0.borrow_mut());
+        sunstone::DecideResponse {
+            lit: (lit != 0).then_some(lit),
+            r: self.response(),
+        }
     }
 }

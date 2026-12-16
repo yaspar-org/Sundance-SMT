@@ -7,10 +7,14 @@ use crate::arithmetic::incremental_solver::lira::LiraIncrementalState;
 use crate::arithmetic::incremental_solver::translation::ArithTranslator;
 use crate::arithmetic::lia::config::SolverConfig;
 use crate::arithmetic::lp::ArithSolver;
+#[cfg(feature = "sunstone")]
+use crate::cadical_propagator::SunstonePropagator;
 use crate::cadical_propagator::{CustomExternalPropagator, EagerQiMode, ObservedSink};
 use crate::config::SatBackend;
 use crate::debug_println;
 use crate::egraphs::EgraphTrait;
+#[cfg(feature = "sunstone")]
+use crate::proof::SunstoneTracer;
 use crate::proof::{SMTProofTracer, Theory};
 use crate::solver_state::SolverState;
 use crate::stats::SolverStats;
@@ -22,6 +26,8 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
+#[cfg(feature = "sunstone")]
+use sunstone::{SolveResult, Solver as SunstoneSolver};
 use yaspar_ir::ast::{FunctionMeta, Sig, SortDef, Str};
 
 #[derive(Clone, Copy)]
@@ -42,11 +48,20 @@ impl sat_interface::Terminator for DeadlineTerminator {
     }
 }
 
+#[cfg(feature = "sunstone")]
+impl sunstone::Terminator for DeadlineTerminator {
+    fn terminated(&mut self) -> bool {
+        Terminator::terminated(self)
+    }
+}
+
 /// The propositional search engine selected by `--sat-backend`
-enum Backend {
+enum Backend<#[cfg(feature = "sunstone")] 'a> {
     Cadical(Box<CaDiCal>),
     #[cfg(feature = "minisat")]
     Minisat(Box<sat_interface::minisat::MiniSat>),
+    #[cfg(feature = "sunstone")]
+    Sunstone(Box<SunstoneSolver<'a, SunstonePropagator>>),
 }
 
 /// Main CDCL decision loop
@@ -73,6 +88,8 @@ pub fn cdcl_decision_procedure(
     // Create proof tracker for real-time proof tracking wrapped in Rc<RefCell<>>
     // todo: for right now always have hid_quantifiers to be true, need to change this
     let proof_tracer = Rc::new(RefCell::new(SMTProofTracer::new(sorts, symbol_table)));
+    #[cfg(feature = "sunstone")]
+    let mut sunstone_tracer = SunstoneTracer(Rc::clone(&proof_tracer));
 
     // A requested proof is trimmed to the clauses the refutation uses, which needs CaDiCaL's
     // clause ids and antecedents
@@ -112,6 +129,18 @@ pub fn cdcl_decision_procedure(
                 panic!("--sat-backend minisat requires building with `--features minisat`")
             }
         }
+        SatBackend::Sunstone => {
+            #[cfg(feature = "sunstone")]
+            {
+                let mut sunstone_solver = SunstoneSolver::new(&[]);
+                sunstone_solver.connect_proof_tracer(&mut sunstone_tracer);
+                Backend::Sunstone(Box::new(sunstone_solver))
+            }
+            #[cfg(not(feature = "sunstone"))]
+            {
+                panic!("--sat-backend sunstone requires building with `--features sunstone`")
+            }
+        }
     };
 
     let deadline = (timeout > 0).then(|| Instant::now() + std::time::Duration::from_secs(timeout));
@@ -121,6 +150,8 @@ pub fn cdcl_decision_procedure(
             Backend::Cadical(cadical) => cadical.connect_terminator(*t),
             #[cfg(feature = "minisat")]
             Backend::Minisat(minisat) => minisat.connect_terminator(t),
+            #[cfg(feature = "sunstone")]
+            Backend::Sunstone(sunstone) => sunstone.connect_terminator(t),
         }
     }
     let observed_sink = match &mut solver {
@@ -129,6 +160,8 @@ pub fn cdcl_decision_procedure(
         Backend::Minisat(minisat) => {
             ObservedSink::Minisat(&mut **minisat as *mut sat_interface::minisat::MiniSat)
         }
+        #[cfg(feature = "sunstone")]
+        Backend::Sunstone(_) => ObservedSink::Sunstone(Vec::new()),
     };
 
     // The internal solvers' branch-and-bound runs inside a CaDiCaL callback, where the
@@ -190,6 +223,10 @@ pub fn cdcl_decision_procedure(
         Backend::Minisat(minisat) => {
             minisat.connect_external_propagator(&mut *propagator.borrow_mut())
         }
+        #[cfg(feature = "sunstone")]
+        Backend::Sunstone(sunstone) => {
+            sunstone.connect_external_propagator(SunstonePropagator(Rc::clone(&propagator)))
+        }
     }
     // note: not using a fixed listener anymore
     // solver.connect_fixed_listener(&mut propagator);
@@ -199,6 +236,13 @@ pub fn cdcl_decision_procedure(
     // notifies a variable that is already fixed when it is observed from inside
     // `add_observed_var`, which would re-enter the propagator while `sync_new_vars` holds it.
     propagator.borrow_mut().sync_new_vars();
+    #[cfg(feature = "sunstone")]
+    if let Backend::Sunstone(sunstone) = &mut solver {
+        let vars = propagator.borrow_mut().take_observed_vars();
+        for var in vars {
+            sunstone.add_observed_var(var);
+        }
+    }
 
     debug_println!(1, 1, "Adding {} clauses to solver", clauses.len());
 
@@ -244,6 +288,12 @@ pub fn cdcl_decision_procedure(
             minisat.disconnect_terminator();
             result
         }
+        #[cfg(feature = "sunstone")]
+        Backend::Sunstone(sunstone) => match sunstone.solve() {
+            SolveResult::Sat => Status::SATISFIABLE,
+            SolveResult::Unsat => Status::UNSATISFIABLE,
+            SolveResult::Unknown => Status::UNKNOWN,
+        },
     };
 
     // CaDiCaL keeps its handle until `solver` is dropped (disconnecting would flush pending
@@ -367,5 +417,7 @@ fn add_clause_to_proof_and_solver(
         Backend::Cadical(cadical) => cadical.clause6(clause), // TODO `clause1()`, `clause2()`, etc. might be more efficient
         #[cfg(feature = "minisat")]
         Backend::Minisat(minisat) => minisat.add_clause(clause),
+        #[cfg(feature = "sunstone")]
+        Backend::Sunstone(sunstone) => sunstone.add_clause(clause),
     }
 }

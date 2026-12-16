@@ -82,6 +82,8 @@ pub enum SatBackend {
     Cadical,
     /// Minisat-UP
     Minisat,
+    /// Sunstone
+    Sunstone,
 }
 
 impl std::fmt::Display for SatBackend {
@@ -89,6 +91,7 @@ impl std::fmt::Display for SatBackend {
         match self {
             SatBackend::Cadical => write!(f, "cadical"),
             SatBackend::Minisat => write!(f, "minisat"),
+            SatBackend::Sunstone => write!(f, "sunstone"),
         }
     }
 }

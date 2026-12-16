@@ -94,6 +94,82 @@ impl ProofTracer for SMTProofTracer {
     fn conclude_unknown(&mut self, _trail: &[i32]) {}
 }
 
+/// Sunstone's tracer calls are CaDiCaL's, so forward them to the `ProofTracer` implementation.
+#[cfg(feature = "sunstone")]
+pub struct SunstoneTracer(pub std::rc::Rc<std::cell::RefCell<SMTProofTracer>>);
+
+#[cfg(feature = "sunstone")]
+impl sunstone::Tracer for SunstoneTracer {
+    fn add_original_clause(&mut self, id: i64, redundant: bool, clause: &[i32], restored: bool) {
+        ProofTracer::add_original_clause(&mut *self.0.borrow_mut(), id, redundant, clause, restored)
+    }
+
+    fn add_derived_clause(
+        &mut self,
+        id: i64,
+        redundant: bool,
+        witness: i32,
+        clause: &[i32],
+        antecedents: &[i64],
+    ) {
+        self.0
+            .borrow_mut()
+            .add_derived_clause(id, redundant, witness, clause, antecedents)
+    }
+
+    fn add_equisat_clause(&mut self, _id: i64, _clause: &[i32], _witness: &[i32]) {
+        unreachable!("Sunstone does not emit equisatisfiable clauses")
+    }
+
+    fn delete_clause(&mut self, id: i64, redundant: bool, clause: &[i32]) {
+        self.0.borrow_mut().delete_clause(id, redundant, clause)
+    }
+
+    fn weaken_minus(&mut self, id: i64, clause: &[i32]) {
+        self.0.borrow_mut().weaken_minus(id, clause)
+    }
+
+    fn strengthen(&mut self, id: i64) {
+        self.0.borrow_mut().strengthen(id)
+    }
+
+    fn finalize_clause(&mut self, id: i64, clause: &[i32]) {
+        self.0.borrow_mut().finalize_clause(id, clause)
+    }
+
+    fn add_assumption(&mut self, lit: i32) {
+        self.0.borrow_mut().add_assumption(lit)
+    }
+
+    fn add_constraint(&mut self, clause: &[i32]) {
+        self.0.borrow_mut().add_constraint(clause)
+    }
+
+    fn reset_assumptions(&mut self) {
+        self.0.borrow_mut().reset_assumptions()
+    }
+
+    fn add_assumption_clause(&mut self, id: i64, clause: &[i32], antecedents: &[i64]) {
+        self.0
+            .borrow_mut()
+            .add_assumption_clause(id, clause, antecedents)
+    }
+
+    fn conclude_sat(&mut self, conclusion_type: i32, model: &[i32]) {
+        self.0.borrow_mut().conclude_sat(conclusion_type, model)
+    }
+
+    fn conclude_unsat(&mut self, conclusion_type: i32, clause_ids: &[i64]) {
+        self.0
+            .borrow_mut()
+            .conclude_unsat(conclusion_type, clause_ids)
+    }
+
+    fn conclude_unknown(&mut self, trail: &[i32]) {
+        self.0.borrow_mut().conclude_unknown(trail)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

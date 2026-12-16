@@ -7,4 +7,6 @@ mod proof_tracer;
 
 pub(crate) use edrat_defs::ProofStep;
 pub use edrat_defs::{ProofStepType, Theory};
+#[cfg(feature = "sunstone")]
+pub use proof_callbacks::SunstoneTracer;
 pub use proof_tracer::SMTProofTracer;
