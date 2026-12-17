@@ -39,7 +39,8 @@ When quantifiers are present, a `sat` result is reported as `unknown` (`src/main
                                                        ▼
                          ┌──────────────── cdcl_decision_procedure (cdcl.rs) ───────────────┐
                          │                                                                   │
-                         │   CaDiCaL / MiniSat-UP  ◄── IPASIR-UP ──►  CustomExternalPropagator│
+                         │   CaDiCaL / Sunstone /  ◄── IPASIR-UP ──►  CustomExternalPropagator│
+                         │   MiniSat-UP                                                      │
                          │   (Boolean search,                         (cadical_propagator.rs)│
                          │    learned clauses,          notify_assignment ─► e-graph (eager) │
                          │    proof tracer callbacks)                     └─► arithmetic (eager, incremental)
@@ -66,7 +67,9 @@ keeps the SAT interface small and makes proof logging close to free (§8).
 | `src/main.rs` | CLI entry: configuration check → parse → typecheck → input checks (`theory_check`) → let/define-fun elimination → `Glue::new` → NNF → Tseitin → side constraints → `cdcl_decision_procedure`. |
 | `src/config.rs` | `clap` CLI (`Args`), `SatBackend`, and the `--verified-fragment` configuration check (`Args::reject_outside_verified_configuration`). |
 | `src/cdcl.rs` | Builds the SAT backend, arithmetic backend, propagator, and proof tracer. Adds the initial clauses, runs `solve()`, and writes proofs. |
-| `src/cadical_propagator.rs` | `CustomExternalPropagator`: the CDCL(T) glue, implementing IPASIR-UP callbacks for CaDiCaL (and for MiniSat via `sat_interface`). |
+| `src/cadical_propagator.rs` | `CustomExternalPropagator`: the CDCL(T) glue, implementing IPASIR-UP callbacks for CaDiCaL (and for MiniSat via `sat_interface`, and for Sunstone through `sunstone_adapter.rs`). |
+| `src/sunstone_adapter.rs` | `SunstoneAdapter`: Sunstone's response-style external propagator over the pull-style `CustomExternalPropagator` (§5.2). Outside the verified claim. |
+| `src/sunstone_tracer.rs` | `SunstoneTracer`: Sunstone's proof tracer, forwarding to `SMTProofTracer` (§10). |
 | `src/solver_state.rs` | `SolverState`: the central mutable state (term tables, e-graph, CNF cache, quantifiers, datatype info). `insert_predecessor` registers terms. `process_assignment` maps a SAT literal to e-graph operations. |
 | `src/solver_types.rs` | Solver-level types: `Assertion`, `ConstructorType`, `Quantifier`, `Polarity`, `TermOption`. |
 | `src/cnf.rs` | The `CNFConversion` trait (NNF and Tseitin of a term), clause helpers, and the re-export of `CNFCache` (term uid ↔ SAT var). The NNF, the Tseitin encoding and the cache themselves are verified code (`src/verified/nnf.rs`, `tseitin.rs`, `cnf_cache.rs`). |
@@ -93,6 +96,10 @@ External crates that carry real weight:
   Sundance needs for the `elevate` option.
 - **`sat-interface`**: the clause/formula types, plus the optional MiniSat-UP backend
   (`--features minisat`).
+- **`sunstone`** and **`ipasir-spec`**: the Verus-verified SAT solver Sunstone and its
+  IPASIR-UP specification, as path dependencies on a sibling checkout
+  (`../ArgAtsScienceSunstone`, pinned commit in `Cargo.toml`) until Sunstone is published.
+  The opt-in backend `--sat-backend sunstone` (§5.1).
 - **`z3`** (optional, `z3-solver` feature): Z3 as an arithmetic backend.
 - **`dashu`** / **`num`**: arbitrary-precision integers and rationals for arithmetic.
 
@@ -159,13 +166,31 @@ avoiding them keeps the proofs complete.
 
 ### 5.1 SAT backend
 
-`cdcl.rs` creates either a boxed **CaDiCaL** (default) or a **MiniSat-UP** solver
-(`--sat-backend minisat`, which requires `--features minisat`). Sundance requires
+`cdcl.rs` creates a boxed **CaDiCaL** (default), a **Sunstone** solver
+(`--sat-backend sunstone`), or a **MiniSat-UP** solver (`--sat-backend minisat`, which
+requires `--features minisat`). Sundance requires
 CaDiCaL ≥ 3.0.1 and sets `elevate` (default 3, `--elevate`). With `elevate`, adding an
 external clause backjumps only as far as needed. Without it, every batch of quantifier
 instances would throw away most of the trail. MiniSat is configured with initial phase
 `true`, matching CaDiCaL. The paper (App. B) shows that phase `false` costs about 30
 percentage points on Verus.
+
+**Sunstone** is a CDCL solver verified with Verus. Its `unsat` is not yet part of the
+verified claim, as MiniSat's is not, so `--verified-fragment` rejects it (§14). Sunstone has
+no `elevate` option and needs none: it backjumps minimally on external clauses itself. Its
+initial phase is `true`; it uses Luby restarts, LBD-based clause deletion and chronological
+backtracking, and has none of CaDiCaL's inprocessing. `run_sunstone` (`cdcl.rs`) drives it:
+
+1. `Solver::new`, then the proof tracer (§10) and the terminator;
+2. the input CNF and the side constraints, each recorded with the proof tracer first;
+3. the propagator, wrapped in `SunstoneAdapter` (§5.2). Sunstone takes it by value, so the
+   clauses go in before it is connected, unlike on CaDiCaL;
+4. the initial observed variables, then `solve()`;
+5. `disconnect_external_propagator()` hands the propagator back for the shared
+   post-processing (the `unknown` downgrades, the trail log, the stats).
+
+Panics on this backend unwind through Rust (exit status 101) instead of aborting at the
+FFI boundary.
 
 A `DeadlineTerminator` implements `--timeout`. Branch-and-bound inside the internal
 arithmetic solver runs inside a callback where the terminator is never polled, so it
@@ -194,6 +219,23 @@ backends outside the verified configuration. IPASIR-UP callbacks:
 New SAT variables are created during search (quantifier instances, Nelson–Oppen
 atoms, explanation equalities). `sync_new_vars` registers them as *observed*
 variables with the SAT solver and with the proof tracer.
+
+**On Sunstone** (`sunstone_adapter.rs`). Sunstone's propagator trait is response-style:
+every callback returns a `CallbackResponse` with the new clauses, whole, and the new
+observed variables. `SunstoneAdapter` wraps `CustomExternalPropagator`, forwards each
+callback, and then builds the response by pulling the queued clauses with
+`cb_has_external_clause` / `cb_add_external_clause_lit`, as CaDiCaL would. The clause order
+(the last queued clause first), the clause counts and the proof registrations are therefore
+the same on both backends, but clauses reach Sunstone after every callback rather than when
+CaDiCaL asks. The observed-variable sink is `ObservedSink::Pending`: new variables are
+collected and reported in the next response, deduplicated. Sunstone checks the protocol at
+run time, so the adapter also:
+
+- turns `cb_check_found_model` into `Accept` or `Reject(response)`, and panics on a reject
+  whose response is empty (every rejecting path of `CustomExternalPropagator` queues a
+  clause);
+- passes a `cb_decide` literal on only if its variable is observed;
+- uses the trait's default `cb_propagate` (no propagation).
 
 ### 5.3 Final check (`cb_check_found_model`)
 
@@ -523,7 +565,7 @@ is just a record of those clauses:
 - the input CNF, as *assumptions*;
 - theory lemmas, each with a theory label;
 - quantifier instantiation and skolemization steps;
-- CaDiCaL's own learned clauses and deletions.
+- the SAT solver's own learned clauses and deletions.
 
 eDRAT (Hitarth et al., FMCAD'24) is a DRAT extension that uses SMT-LIB syntax for the
 declarations. Propositional steps can be checked by a DRAT-style checker. Each theory
@@ -545,9 +587,18 @@ It is connected to CaDiCaL with `connect_proof_tracer1(…, antecedents = true)`
 - `delete_clause` becomes a deletion;
 - `conclude_unsat` records the ids of the final conflict.
 
+**On Sunstone** (`sunstone_tracer.rs`), `SunstoneTracer` implements `sunstone::Tracer`, which
+has CaDiCaL's method set and signatures, and forwards each event to the same callbacks. It
+is connected right after `Solver::new`, before any clause, since Sunstone accepts a tracer
+only while its proof is empty. As on CaDiCaL it is connected in every run, not only with
+`--proof`, because the provenance protocol below relies on the echoes. `sunstone::Tracer` is
+a Verus trait, and the impl verifies without any trusted item; proof output is still outside the
+verified claim. Sunstone's derived clauses carry LRUP hints instead of LRAT hints, which
+makes no difference to trimming, since it uses only the set of antecedent ids.
+
 **Provenance protocol.** Each producer records its step first (`add_theory_clause`,
 `add_original_clause`, or a quantifier step). It then calls
-`register_clause_for_cadical_callback`. When CaDiCaL later echoes the clause through
+`register_clause_for_cadical_callback`. When the SAT solver later echoes the clause through
 `add_original_clause`, the tracer consumes the registration instead of logging the
 clause a second time. Any clause that arrives unregistered is recorded as a `t bg`
 lemma. For propagator lemmas, this is all wrapped in
@@ -596,7 +647,7 @@ The first two are recorded as premises of the third.
 
 - **`--proof`** enables `track_core()` and writes only on `unsat`. The output is
   **trimmed to the refutation core**:
-  1. a DFS from CaDiCaL's final clause ids over the LRAT antecedents collects the core;
+  1. a DFS from the SAT solver's final clause ids over the antecedents collects the core;
   2. core steps are kept, along with their recorded premises and any skolemization
      whose Skolem constants appear in kept literals;
   3. deletions are dropped;
@@ -609,14 +660,21 @@ The first two are recorded as premises of the third.
 
 **Limitations.**
 
-- MiniSat has no proof tracer, so the proof flags require CaDiCaL.
+- MiniSat has no proof tracer, so the proof flags require CaDiCaL or Sunstone.
+- Sunstone's trimmed proofs are larger than CaDiCaL's, by a median factor of about 8 in
+  clause lines on the Verus benchmarks. Its refutation of the empty clause cites the reason of
+  every root-level assignment, used or not, so trimming keeps all of them, together with the
+  theory lemmas, instances and literal definitions behind them. The proofs are still well
+  formed. A fix is expected upstream in Sunstone.
 - Theory lemmas carry only a label, not a justification. The external checker must
   re-derive them.
 - Front-end transformations (let-elimination, `define-fun` inlining, NNF, Tseitin of
   the input) are not justified. Their output appears as assumptions. This is the
   reason the solver avoids heavier preprocessing.
 - Some CaDiCaL tracer callbacks (assumptions, constraints, `weaken_minus`,
-  `finalize_clause`) panic if invoked. Sundance does not use those features.
+  `finalize_clause`) panic if invoked. Sundance does not use those features. On Sunstone,
+  those methods require `false`, so Sunstone never calls them, and `add_equisat_clause`
+  panics, since eDRAT has no step for it.
 - `tests/edrat_proof_test.rs` checks well-formedness: literals and Skolems are
   declared before use, and there are no repeated literals. It does not run an external
   checker.
@@ -637,7 +695,8 @@ The first two are recorded as premises of the third.
   `Int` names, incremental scripts, recursive definitions, and untriggered `forall` without
   `--infer-triggers` are
   rejected with an error or panic instead of being silently weakened. Panics inside CaDiCaL callbacks become `abort()`
-  across the FFI boundary, which is why `theory_check.rs` runs before the search.
+  across the FFI boundary, which is why `theory_check.rs` runs before the search. On Sunstone,
+  a pure-Rust solver, they unwind and the process exits with status 101.
 - **Logging.** `debug_println!(level, indent, …)` is gated by `--debug <0-30>`.
   Levels ≥ 10 dump terms and e-graph state.
 - **Diagnostics.** `--stats` prints counters (decisions, conflicts, instantiations,
@@ -649,8 +708,8 @@ The first two are recorded as premises of the third.
 | Flag | Default | Effect |
 |---|---|---|
 | `--arithmetic` | `z3incremental` if built with Z3, else `internalincremental` | Arithmetic backend (§8). |
-| `--sat-backend` | `cadical` | `minisat` needs `--features minisat` and does not support proofs. |
-| `--elevate` | 3 | CaDiCaL `elevate` option. |
+| `--sat-backend` | `cadical` | `sunstone` is opt-in and outside the verified configuration (§5.1). `minisat` needs `--features minisat` and does not support proofs. |
+| `--elevate` | 3 | CaDiCaL `elevate` option; the other backends ignore it. |
 | `--batch-cap` | 85 | Instances materialized per final check (0 = unbounded). |
 | `--eager-qi` | 0 | Per-level eager instantiation budget (<0 = one full round). |
 | `--infer-triggers` | off | Infer patterns for untriggered `forall`. |
@@ -709,7 +768,10 @@ Verus benchmarks). `SOUNDNESS_CLAIM.md` explains the statement, and
 - **The verified configuration.** The build without default features, run with
   `--verified-fragment` and no other option except `--debug`, `--stats`, `--proof`,
   `--partial-proof`, `--trail-out` and `--timeout`. The flag enforces this (§4, step 0) and
-  rejects inputs outside the verified fragment (§4, step 1).
+  rejects inputs outside the verified fragment (§4, step 1). In particular, the SAT backend
+  must be CaDiCaL: the `unsat` of Sunstone and of MiniSat does not go through `Glue::unsat`.
+  Sunstone's adapter (§5.2) is inside `verus!`, but its methods are trusted (T-C2), and only
+  Sunstone's own verified code relies on them, so T-C2 is outside the claim's TCB.
 - **What is trusted.** yaspar-ir (parsing, typechecking, let-elimination, inlining, and the
   facts about its terms the proof uses), CaDiCaL's `unsat` verdict, dashu's arithmetic, the
   collections' specs, the hooks into `SolverState` and the simplex search, Verus and its

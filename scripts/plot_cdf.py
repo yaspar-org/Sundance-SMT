@@ -11,7 +11,8 @@ Each log contains lines of the form
 Lines without ``->`` are ignored. For every line whose result matches the
 selected status (UNSAT by default), the trailing ``[<time>s]`` field is
 collected; the plot then shows, for each log, how many benchmarks were solved
-within a given amount of time.
+within a given amount of time. The time axis is logarithmic (base 10); times
+below ``--xmin`` are counted at ``--xmin``.
 """
 
 import argparse
@@ -23,6 +24,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter  # noqa: E402
 
 # Colorblind friendly color pallete
 SERIES_COLORS = ["#2a78d6", "#eb6834", "#1baf7a", "#4a3aa7"]
@@ -87,11 +89,15 @@ def main():
     ap.add_argument("logs", nargs="+", help="log files produced by run_verus.py")
     ap.add_argument("-o", "--output", default="cdf.png", help="output image (default: cdf.png)")
     ap.add_argument("--status", default="UNSAT", help="result status to count (default: UNSAT)")
+    ap.add_argument("--xmin", type=float, default=0.01,
+                    help="x-axis lower bound in seconds; must be positive (default: 0.01)")
     ap.add_argument("--xmax", type=float, default=10.0, help="x-axis upper bound in seconds (default: 10)")
     ap.add_argument("--title", default=None, help="chart title")
     ap.add_argument("--dpi", type=int, default=200, help="output resolution (default: 200)")
     args = ap.parse_args()
 
+    if not 0 < args.xmin < args.xmax:
+        ap.error("need 0 < --xmin < --xmax")
     if len(args.logs) > len(SERIES_COLORS):
         ap.error(f"at most {len(SERIES_COLORS)} logs can be plotted together")
 
@@ -116,15 +122,21 @@ def main():
 
     ends = []
     for (label, times, total), color in zip(series, SERIES_COLORS):
-        # Step function: at time t the count is the number of times <= t.
-        xs = [0.0] + times
-        ys = list(range(len(times) + 1))
+        # Step function: at time t the count is the number of times <= t. On the log
+        # axis, the times below xmin are counted at xmin.
+        below = sum(1 for t in times if t <= args.xmin)
+        xs = [args.xmin] + [t for t in times if t > args.xmin]
+        ys = list(range(below, len(times) + 1))
         ax.step(xs, ys, where="post", color=color, linewidth=2, label=label,
                 solid_capstyle="round", clip_on=True)
         ends.append((label, color, sum(1 for t in times if t <= args.xmax), total))
 
     ymax = max(y for _, _, y, _ in ends)
-    ax.set_xlim(0, args.xmax)
+    ax.set_xscale("log", base=10)
+    ax.set_xlim(args.xmin, args.xmax)
+    ax.xaxis.set_major_locator(LogLocator(base=10))
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda x, _: f"{x:g}"))
+    ax.xaxis.set_minor_formatter(NullFormatter())
     ax.set_ylim(0, ymax * 1.06)
 
     # Direct labels at the right edge, nudged apart where lines end close together.
@@ -136,12 +148,13 @@ def main():
         ax.plot([args.xmax], [y], marker="o", markersize=5, color=color,
                 markeredgecolor=SURFACE, markeredgewidth=1.5, clip_on=False)
 
-    ax.set_xlabel("solve time (s)", fontsize=10, color=TEXT_SECONDARY)
+    ax.set_xlabel("solve time (s, log scale)", fontsize=10, color=TEXT_SECONDARY)
     ax.set_ylabel(f"benchmarks solved ({args.status})", fontsize=10, color=TEXT_SECONDARY)
     ax.set_title(args.title or f"{args.status} benchmarks solved within a time budget",
                  fontsize=13, color=TEXT_PRIMARY, loc="left", pad=12)
 
     ax.grid(True, axis="y", color=GRID, linewidth=0.8)
+    ax.grid(True, axis="x", which="major", color=GRID, linewidth=0.8)
     ax.set_axisbelow(True)
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)

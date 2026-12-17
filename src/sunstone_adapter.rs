@@ -18,6 +18,7 @@
 //! (TRUSTED, T-C2 in `VERIFICATION_PLAN.md`). Only Sunstone's own verified code relies on
 //! their postconditions.
 
+use crate::debug_println;
 use cadical_sys::ExternalPropagator as PullPropagator;
 use ipasir_spec::notifications::Notification;
 use ipasir_spec::satisfiability::Clause;
@@ -203,9 +204,187 @@ impl<P: PullPropagator + PendingObservedVars> SunstoneAdapter<P> {
     fn decide(&mut self) -> DecideResponse {
         let lit = self.inner.cb_decide();
         let lit = (lit != 0 && lit != i32::MIN && self.is_observed(lit.abs())).then_some(lit);
+        match lit {
+            Some(lit) => debug_println!(7, 0, "SUNSTONE: propagator decision {}", lit),
+            None => debug_println!(7, 0, "SUNSTONE: no propagator decision"),
+        }
         DecideResponse {
             lit,
             r: self.respond(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pull-style propagator that hands out the clauses of `queue` from the back, as
+    /// Sundance's clause queue does, and proposes `decision` when asked.
+    #[derive(Default)]
+    struct Toy {
+        /// The queued clauses with their forgettable flag; the last one is handed out first.
+        queue: Vec<(Vec<i32>, bool)>,
+        /// The clause being pulled, and the index of its next literal.
+        current: Option<(Vec<i32>, usize)>,
+        pending_observed: Vec<i32>,
+        decision: i32,
+        accept: bool,
+        notified: Vec<i32>,
+    }
+
+    impl PullPropagator for Toy {
+        fn notify_assignment(&mut self, lits: &[i32]) {
+            self.notified.extend_from_slice(lits);
+        }
+
+        fn notify_new_decision_level(&mut self) {}
+
+        fn notify_backtrack(&mut self, _new_level: usize) {}
+
+        fn cb_check_found_model(&mut self, _model: &[i32]) -> bool {
+            self.accept
+        }
+
+        fn cb_decide(&mut self) -> i32 {
+            self.decision
+        }
+
+        fn cb_has_external_clause(&mut self, is_forgettable: &mut bool) -> bool {
+            let Some((clause, forgettable)) = self.queue.pop() else {
+                return false;
+            };
+            *is_forgettable = forgettable;
+            self.current = Some((clause, 0));
+            true
+        }
+
+        fn cb_add_external_clause_lit(&mut self) -> i32 {
+            let (clause, next) = self.current.as_mut().expect("a clause is being pulled");
+            let lit = clause.get(*next).copied().unwrap_or(0);
+            *next += 1;
+            if lit == 0 {
+                self.current = None;
+            }
+            lit
+        }
+    }
+
+    impl PendingObservedVars for Toy {
+        fn take_observed_vars(&mut self) -> Vec<i32> {
+            std::mem::take(&mut self.pending_observed)
+        }
+    }
+
+    fn clauses(r: &CallbackResponse) -> Vec<(Vec<i32>, bool)> {
+        r.new_external_clauses
+            .iter()
+            .map(|c| (c.lits.clone(), c.forgettable))
+            .collect()
+    }
+
+    #[test]
+    fn delivers_whole_clauses_in_pull_order_with_their_flag() {
+        let mut adapter = SunstoneAdapter::new(Toy {
+            queue: vec![
+                (vec![3], false),
+                (vec![-1, 2, 4], true),
+                (vec![1, -2], false),
+            ],
+            ..Toy::default()
+        });
+        let r = adapter.notify_assignment(&[5]);
+        assert_eq!(
+            clauses(&r),
+            [
+                (vec![1, -2], false),
+                (vec![-1, 2, 4], true),
+                (vec![3], false)
+            ]
+        );
+        assert!(r.new_observed_vars.is_empty());
+        // The notification reached the propagator, and the queue is drained.
+        assert!(clauses(&adapter.notify_new_decision_level()).is_empty());
+        assert_eq!(adapter.into_inner().notified, [5]);
+    }
+
+    #[test]
+    fn every_callback_delivers_the_queue() {
+        let mut adapter = SunstoneAdapter::new(Toy::default());
+        adapter.inner.queue.push((vec![1], false));
+        assert_eq!(
+            clauses(&adapter.notify_new_decision_level()),
+            [(vec![1], false)]
+        );
+        adapter.inner.queue.push((vec![2], false));
+        assert_eq!(clauses(&adapter.notify_backtrack(0)), [(vec![2], false)]);
+        adapter.inner.queue.push((vec![], false));
+        assert_eq!(clauses(&adapter.cb_decide().r), [(vec![], false)]);
+    }
+
+    #[test]
+    fn observed_vars_are_deduplicated() {
+        let mut adapter = SunstoneAdapter::new(Toy::default());
+        adapter.add_observed_var(1);
+        adapter.inner.pending_observed = vec![1, 2, 3, 2];
+        assert_eq!(adapter.notify_assignment(&[]).new_observed_vars, [2, 3]);
+        adapter.inner.pending_observed = vec![3, 100, 4, 100];
+        assert_eq!(
+            adapter.notify_new_decision_level().new_observed_vars,
+            [100, 4]
+        );
+        assert!(adapter.notify_backtrack(0).new_observed_vars.is_empty());
+    }
+
+    #[test]
+    fn decide_drops_an_unobserved_literal() {
+        let mut adapter = SunstoneAdapter::new(Toy::default());
+        adapter.add_observed_var(2);
+        for (decision, expected) in [
+            (-2, Some(-2)),
+            (2, Some(2)),
+            (-5, None),
+            (1, None),
+            (0, None),
+        ] {
+            adapter.inner.decision = decision;
+            assert_eq!(adapter.cb_decide().lit, expected, "decision {decision}");
+        }
+        // A variable observed through a response counts too.
+        adapter.inner.pending_observed = vec![5];
+        assert_eq!(adapter.notify_assignment(&[]).new_observed_vars, [5]);
+        adapter.inner.decision = -5;
+        assert_eq!(adapter.cb_decide().lit, Some(-5));
+    }
+
+    #[test]
+    fn accepts_or_rejects_with_the_queued_clauses() {
+        let mut adapter = SunstoneAdapter::new(Toy {
+            accept: true,
+            ..Toy::default()
+        });
+        assert!(matches!(
+            adapter.cb_check_found_model(&[1, -2]),
+            CheckFoundModelOutcome::Accept
+        ));
+        adapter.inner.accept = false;
+        adapter.inner.queue.push((vec![-1, 2], false));
+        match adapter.cb_check_found_model(&[1, -2]) {
+            CheckFoundModelOutcome::Reject(r) => assert_eq!(clauses(&r), [(vec![-1, 2], false)]),
+            CheckFoundModelOutcome::Accept => panic!("the model must be rejected"),
+        }
+        // A variable to observe alone is a non-empty response.
+        adapter.inner.pending_observed = vec![7];
+        match adapter.cb_check_found_model(&[1, -2]) {
+            CheckFoundModelOutcome::Reject(r) => assert_eq!(r.new_observed_vars, [7]),
+            CheckFoundModelOutcome::Accept => panic!("the model must be rejected"),
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "rejected a model without giving a clause")]
+    fn an_empty_reject_panics() {
+        let mut adapter = SunstoneAdapter::new(Toy::default());
+        let _ = adapter.cb_check_found_model(&[1]);
     }
 }

@@ -364,6 +364,22 @@ mod tests {
         assert!(err.contains("--lazy-dt false"), "{err:?}");
     }
 
+    /// Sunstone's `unsat` is outside the verified claim, so `--verified-fragment` rejects it.
+    #[test]
+    fn rejects_sunstone_backend() {
+        let argv = [
+            "--verified-fragment",
+            "--arithmetic",
+            "internalincremental",
+            "--sat-backend",
+            "sunstone",
+        ];
+        let err = check(&argv).expect_err("Sunstone must be rejected");
+        assert!(err.contains("--sat-backend sunstone"), "{err:?}");
+        // Without --verified-fragment, it is accepted.
+        assert_eq!(check(&argv[1..]), Ok(()));
+    }
+
     #[test]
     fn lists_every_violation() {
         let err = check(&[

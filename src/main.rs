@@ -121,8 +121,9 @@ fn main() -> Result<(), String> {
     );
 
     // Non-linear multiplication is the other input the solver cannot handle, and the arithmetic
-    // frontend reports it by panicking from inside a CaDiCaL callback, where cxx turns the panic
-    // into `abort()`. Catching it here instead keeps it a clean error. The check has to see the
+    // frontend reports it by panicking from inside a SAT-solver callback. Inside a CaDiCaL
+    // callback, cxx turns the panic into `abort()`; on Sunstone it unwinds and the process exits
+    // with status 101. Catching it here instead keeps it a clean error. The check has to see the
     // let-eliminated, globally substituted term, so it runs inside the loop below rather than
     // alongside `reject_unsupported_theories`.
     let mut nonlinearity = NonlinearityCheck::default();

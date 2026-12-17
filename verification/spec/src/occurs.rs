@@ -3,10 +3,10 @@
 
 //! Acyclicity of datatype values: a value is never a proper subterm of itself.
 //!
-//! Datatype values are finite constructor trees (`Value::Ctor`), so the height [`vheight`] of a
-//! field is below the height of the value ([`lemma_field_lower`]). Hence no cycle of values can
+//! Datatype values are finite constructor trees (`Value::Ctor`), so the height `vheight` of a
+//! field is below the height of the value (`lemma_field_lower`). Hence no cycle of values can
 //! go strictly down in height at every step and come back to where it started
-//! ([`lemma_no_descent_cycle`]). This is the claim of the occurs check: a cycle in the
+//! (`lemma_no_descent_cycle`). This is the claim of the occurs check: a cycle in the
 //! constructor graph, with the equalities that close it, has no model.
 
 use crate::semantics::*;

@@ -10,8 +10,21 @@ changes!**
 
 - yaspar
 - yaspar-ir
+- [CaDiCaL](https://github.com/arminbiere/cadical) (through `cadical-sys`), the default SAT
+  solver
+- Sunstone, a SAT solver verified with Verus, from a sibling checkout (see below)
 
 ## Building
+
+Sundance depends on Sunstone through a path dependency until Sunstone is published. Check
+it out next to this repository, at the commit named in `Cargo.toml`:
+
+```
+<parent>/Sundance-SMT
+<parent>/ArgAtsScienceSunstone
+```
+
+Then:
 
 ```
 git submodule init && git submodule update
@@ -44,6 +57,16 @@ To run the micro-benchmarks using [criterion](https://crates.io/crates/criterion
 cargo bench
 ```
 
+
+## SAT backends
+
+The SAT solver is selected with `--sat-backend <backend>`:
+
+| Backend | Description |
+|---|---|
+| `cadical` | CaDiCaL (default). The backend of the verified configuration (`--verified-fragment`) |
+| `sunstone` | Sunstone, a SAT solver verified with Verus. Supports `--proof` and `--partial-proof`; not yet accepted by `--verified-fragment` |
+| `minisat` | MiniSat with IPASIR-UP (requires `--features minisat`). No proofs |
 
 ## Arithmetic backends
 

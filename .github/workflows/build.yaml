@@ -51,7 +51,7 @@ jobs:
       matrix:
         os: [ ubuntu-latest, macos-latest ]
         arithmetic: [ internal, internalincremental, z3, z3incremental ]
-        sat_backend: [ cadical ]
+        sat_backend: [ cadical, sunstone ]
         include:
           - os: ubuntu-latest
             arithmetic: internal

@@ -1,7 +1,8 @@
 # Sunstone Integration Plan
 
-Status as of 2026-12-16: **A0–A4 done** (see the results at the end of A0, A3 and A4); A5 is
-next. Revised on 2026-12-16: hooking up Sunstone's proof tracer moves from B1 into part A
+Status as of 2026-12-17: **part A is done** (A0–A9; see the results at the end of A0, A3, A4,
+A5, A6, A7, A8 and A9). B0 is next.
+The user approved the T-C2 text on 2026-12-16. Revised on 2026-12-16: hooking up Sunstone's proof tracer moves from B1 into part A
 (A4), so that Sundance keeps producing proofs on the Sunstone backend. Revised on 2026-12-15: part A is
 now the smallest change that runs Sunstone, as an opt-in backend whose `unsat` is outside the
 verified claim. Making Sunstone the default moves to part B (§2, decisions 9 and 10).
@@ -103,6 +104,13 @@ The user decided on 2026-12-16:
 11. **Proofs on Sunstone in part A.** Sunstone's proof tracer is hooked up in part A (A4),
     not in B1, so that the Sunstone backend produces eDRAT proofs from the start. Proof output
     stays outside the verified claim.
+
+The user decided on 2026-12-17:
+
+12. **No Sundance workaround for Sunstone's larger proofs** (A7). Sunstone cites every
+    root-level reason in the empty clause's hint, so its trimmed proofs keep unused clauses.
+    An upstream Sunstone change is expected to fix this. Proof size and proof-generation time
+    are not a concern for now; overall solving time is.
 
 ## 3. Acceptance: tests and benchmarks
 
@@ -539,6 +547,22 @@ trimming and eDRAT output work on Sunstone as they do on CaDiCaL.
   Record the counts and the time, including Sunstone's share.
 - **Review:** show the user the T-C2 register text together with the diff (§2, decision 6).
 
+**Result (2026-12-16).**
+- The attributes were settled in A3. T-C2 is in the register of `VERIFICATION_PLAN.md` §2.1,
+  marked temporary and outside the claim, and approved by the user on 2026-12-16. It separates the exec parts of the
+  trait's postconditions (well-formed responses, filtered decisions), which hold by review and
+  run-time checks, from the ghost parts, which nothing maintains. So the Sunstone backend's
+  `unsat` rests on Sunstone's exec code, as MiniSat's does.
+- `VERIFICATION_PLAN.md` also lists Sunstone among the excluded backends (§2.1, and the
+  configuration-check row of §2), and gives the new solver count and the six T-C2 methods
+  outside the claim (§2). `SOUNDNESS_CLAIM.md` is unchanged.
+- `--verified-fragment --sat-backend sunstone` is rejected; `--sat-backend sunstone` alone
+  answers `unsat` on `(assert false)`.
+- `cargo verus verify`, cold, in a fresh target dir: vstd 2159, ipasir-spec 6, spec 359,
+  sunstone 824, solver 867, 0 errors, 80 s wall in total. Cargo-verus does not print
+  per-crate times. Sunstone alone took 36 s cold (A0), and a Sundance-only run takes about
+  20 s (A3). A warm run with Sunstone cached takes under 1 s.
+
 ### A6. Tests
 
 Part A only adds tests. It changes no existing test and gates none.
@@ -566,6 +590,29 @@ Part A only adds tests. It changes no existing test and gates none.
   - a datatype decision through `cb_decide`.
 - **Run the matrix (§3),** including item 3, the regression suite on Sunstone.
 
+**Result (2026-12-17).**
+- Adapter: six unit tests in `src/sunstone_adapter.rs` with a toy pull-style propagator (pull
+  order and flags, delivery after every callback, deduplicated observed variables, the
+  decision filter, accept/reject, the empty-reject panic).
+- Tracer: the four trimming tests, driven through `SunstoneTracer`, in
+  `src/sunstone_tracer.rs`. They have their own helpers, so B5's gating leaves them untouched.
+- Configuration: `rejects_sunstone_backend` in `src/config.rs`, and a binary-level test.
+- `tests/sunstone_backend_test.rs` (new, 8 tests): the configuration check; the
+  `edrat_proof_test` checks on Sunstone (a copy of `check_well_formed`, since the existing
+  test is not changed); `--partial-proof` on a `sat` input and on a timeout (`eq_diamond19`,
+  `--timeout 1`); and the four protocol inputs. Each protocol test also checks the answer on
+  CaDiCaL, and checks that the path ran: the debug line of a partial arithmetic conflict and
+  no checked model; a `t` line in `--trail-out` for the rejected model; `--stats`
+  instantiations for the batch; and a new level-7 debug line of the adapter,
+  `SUNSTONE: propagator decision`, for the datatype decision. (`--stats` goes to stderr, and
+  its `num_checks` is always 1, so it cannot show model checks.)
+- Trimmed proofs by hand (both `edrat_trimming` files): Sunstone's are 1–4 lines longer. They
+  keep the extra root input units noted in A4, and the unit for `true` twice, and go straight
+  from the inputs to the empty clause where CaDiCaL first derives units. Both are well formed.
+- Matrix: item 1 (lib 290 tests, 279 before; all test binaries pass), 2 (485 files, 0
+  incorrect), 3 (485 files, 0 incorrect), 5 (builds; 485 files, 0 incorrect), 6, 7 (solver 867
+  verified, 0 errors) and 8 pass.
+
 ### A7. Benchmarks after part A
 
 - **Runs.** Build with `--no-default-features` and copy the binary to `bench-results/partA/`.
@@ -588,6 +635,41 @@ Part A only adds tests. It changes no existing test and gates none.
 - **Optional tuning, Sundance side only, and only if it helps:** the adapter's clause order
   (LIFO or FIFO) and response batching. Any tuning must leave the answers unchanged.
 
+**Result (2026-12-17).** Details are in `bench-results/NOTES.md` (untracked).
+- **No failures** in either run: no answer flips, no new errors, and the comparison script
+  exits 0 for both.
+
+  | Run | UNSAT | UNKNOWN | TIMEOUT | ERROR | Differences |
+  |---|---|---|---|---|---|
+  | `baseline-cadical` | 3118 | 24 | 620 | 1 | – |
+  | `partA-cadical` | 3118 | 24 | 620 | 1 | 0 |
+  | `partA-sunstone` | 3146 | 26 | 590 | 1 | 54 |
+- **`partA-cadical`** has the same category as the baseline on every file. Over the common
+  `unsat` files, the total time ratio is 0.98 and the median per-file ratio is 1.00. So the
+  part A changes cost nothing on CaDiCaL. This also gives the noise floor: no timeout flips at
+  all.
+- **`partA-sunstone`:** TIMEOUT→UNSAT 36, UNSAT→TIMEOUT 8, TIMEOUT→UNKNOWN 6, UNKNOWN→TIMEOUT 4
+  (the splinterdb files appear twice, once under `anvil/`). Over the 3110 common `unsat` files,
+  the total time ratio is 0.92 and the median per-file ratio is 1.00. The one fast
+  UNKNOWN→TIMEOUT (`betree__FilteredBetreeRefinement_v.6`, 0.15 s on CaDiCaL) takes a
+  different search path on Sunstone: 80 instantiation rounds against 8. With `--timeout 10`
+  it answers `unknown`, so this is not a protocol error. The CDF is `bench-results/partA-cdf.png`.
+- **Proof spot check:** 50 files, 10 per directory, that are `unsat` in all three runs.
+  - On both backends, all 50 answer `unsat` with and without `--proof`, and all 50 trimmed
+    proofs are well formed and contain the empty clause.
+  - The `--proof` time overhead over the 50 files is ×1.02 on CaDiCaL (median per file ×1.05)
+    and ×1.11 on Sunstone (median ×1.18).
+  - Sunstone's trimmed proofs are much larger: median 305 KiB against 45 KiB, with a maximum
+    of 95 MiB against 2.1 MiB. The median ratio of clause lines is ×8.5 (range ×1.7–×252).
+  - **The cause is in Sunstone.** `finish_unsat` cites the reason of every root-level
+    assignment in the empty clause's LRUP hint, used or not. Trimming keeps every antecedent,
+    so it keeps all of them, together with the theory lemmas, instances and literal
+    definitions behind them. This is the effect noted in A4, at scale. A minimal reproducer
+    is `a ∧ b ∧ ¬b`: Sunstone's trimmed proof keeps the unused unit `a`. It was reported to
+    the user (§2, decision 3), who chose to leave it to an upstream Sunstone change
+    (§2, decision 12).
+- **Tuning:** none. Sunstone is already faster overall, and no answer differs.
+
 ### A8. Docs and CI
 
 - **Docs:**
@@ -604,16 +686,51 @@ Part A only adds tests. It changes no existing test and gates none.
     can reach it. The user accepted this (§2, decision 8).
   - Push only when the user asks.
 
+**Result (2026-12-17).**
+- `ARCHITECTURE.md`:
+  - the §2 diagram names Sunstone;
+  - §3 lists the adapter and the tracer files, and the `sunstone` and `ipasir-spec` crates;
+  - §5.1 describes the Sunstone backend and `run_sunstone`, and §5.2 the adapter;
+  - §10 describes `SunstoneTracer` and gives the proof-size limitation of A7;
+  - §11 and §12 cover panics on Sunstone and the `--sat-backend` and `--elevate` rows;
+  - §14 says that the verified configuration needs CaDiCaL, and that T-C2 is outside the claim.
+- `CLAUDE.md`: the Sunstone backend and its two files, the required sibling checkout, the
+  regression suite on Sunstone, and Sunstone's verification as a cached dependency.
+- `README.md`: the sibling checkout, and a table of the SAT backends.
+- `main.rs`: the comment on panics. A panic during the search (a negated `distinct` over
+  `Int`s) exits with status 134 (abort) on CaDiCaL and with 101 on Sunstone.
+- CI: `sat_backend: [ cadical, sunstone ]` in the test job. Not pushed.
+
 ### A9. Exit criteria for part A
 
-- [ ] The matrix passes (items 1–3 and 5–8), and every new file has the banner.
-- [ ] `--proof` and `--partial-proof` work on Sunstone; the proof tests pass on Sunstone, and
+- [x] The matrix passes (items 1–3 and 5–8), and every new file has the banner.
+- [x] `--proof` and `--partial-proof` work on Sunstone; the proof tests pass on Sunstone, and
       the proof spot check is reported.
-- [ ] No failures against the baseline in either `partA-sunstone` or `partA-cadical`; the
+- [x] No failures against the baseline in either `partA-sunstone` or `partA-cadical`; the
       timing report is written.
-- [ ] The docs are updated, and the user has seen the register text for T-C2.
+- [x] The docs are updated, and the user has seen the register text for T-C2.
 - [ ] Next step: B0, right away.
 - [ ] Commits only when the user asks.
+
+**Result (2026-12-17).** Logs: `bench-results/matrix/a9-*.log` (untracked).
+- Item 1: 318 tests passed, 0 failed (299 at the baseline).
+- Item 2: all test binaries pass; regression suite 485 files, 0 incorrect (477 correct,
+  6 over the suite's time limit, as at the baseline); 14 of 14 rejections.
+- Item 3, on Sunstone: 485 files, 0 incorrect (478 correct, 5 over the limit).
+- Item 5: `cargo check --features minisat` passes; item 2 on MiniSat: all pass, 485 files,
+  0 incorrect.
+- Item 6: clippy `-D warnings` is clean, also with `--features minisat`.
+- Item 7, cold for Sundance's crates: spec 359 and solver 867 verified, 0 errors.
+- Item 8: the copyright check passes.
+- Two of CI's lints are not in the matrix, so they were run as well:
+  - `cargo fmt --check` found formatting differences in the A6 tests (`src/sunstone_adapter.rs`,
+    `tests/sunstone_backend_test.rs`). `cargo fmt` fixed them, and items 1 and 6 and
+    `sunstone_backend_test` passed again afterwards.
+  - The rustdoc lint (`cargo doc --workspace … -D warnings`) fails on three unresolved links in
+    `verification/spec/src/occurs.rs`. That crate is unchanged since the baseline, so the
+    failure predates this work. At the user's request, the three links (to spec and proof
+    functions, which a doc build erases) became plain code spans; the lint now passes.
+- Nothing is committed.
 
 ## 6. Part B: Sunstone in the verified claim, then the default (M–L)
 

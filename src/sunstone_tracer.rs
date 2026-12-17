@@ -185,3 +185,176 @@ impl Tracer for SunstoneTracer {
 }
 
 } // verus!
+
+/// The trimming tests of `proof_tracer.rs`, with the SAT solver's events sent through
+/// [`SunstoneTracer`] instead of the `cadical_sys::ProofTracer` impl.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proof::ProofStepType;
+    use yaspar_ir::ast::{ACommand, Context, Repr, Term, Typecheck};
+    use yaspar_ir::untyped::UntypedAst;
+
+    /// The shared `SMTProofTracer` and the Sunstone tracer that forwards to it.
+    struct Fixture {
+        shared: Rc<RefCell<SMTProofTracer>>,
+        tracer: SunstoneTracer,
+        terms: Vec<Term>,
+    }
+
+    /// A tracer that tracks a core, with the Boolean constants `p`, `q`, `r` as literals 1, 2, 3.
+    fn pqr() -> Fixture {
+        let mut context = Context::new();
+        let commands = UntypedAst
+            .parse_script_str(
+                "(declare-const p Bool) (declare-const q Bool) (declare-const r Bool)
+                 (assert p) (assert q) (assert r)",
+            )
+            .unwrap()
+            .type_check(&mut context)
+            .unwrap();
+        let terms: Vec<Term> = commands
+            .iter()
+            .filter_map(|command| match command.repr() {
+                ACommand::Assert(term) => Some(term.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut shared = SMTProofTracer::new(
+            context
+                .expose_sorts()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            context
+                .expose_symbol_table()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        );
+        for (i, term) in terms.iter().enumerate() {
+            shared.register_term(i as i32 + 1, term, true);
+        }
+        shared.track_core();
+        let shared = Rc::new(RefCell::new(shared));
+        let tracer = SunstoneTracer::new(ProofHandle::new(Rc::clone(&shared)));
+        Fixture {
+            shared,
+            tracer,
+            terms,
+        }
+    }
+
+    impl Fixture {
+        /// Records `clause` the way `run_sunstone` does, then reports it to the tracer as
+        /// Sunstone would, under clause id `id`.
+        fn input(&mut self, id: i64, clause: &[i32]) {
+            {
+                let mut shared = self.shared.borrow_mut();
+                shared.add_original_clause(clause);
+                shared.register_clause_for_cadical_callback(clause);
+            }
+            self.tracer.add_original_clause(id, false, clause, false);
+        }
+
+        fn derived(&mut self, id: i64, clause: &[i32], antecedents: &[i64]) {
+            self.tracer
+                .add_derived_clause(id, false, 0, clause, antecedents);
+        }
+
+        fn trimmed(&self) -> String {
+            let mut out = Vec::new();
+            self.shared.borrow().write_edrat(&mut out, true).unwrap();
+            String::from_utf8(out).unwrap()
+        }
+    }
+
+    #[test]
+    fn trims_proof_to_lrat_core() {
+        let mut f = pqr();
+        f.input(1, &[1]);
+        f.input(2, &[-1, 2]);
+        f.input(3, &[3]);
+        f.input(4, &[-2]);
+        f.derived(5, &[], &[1, 2, 4]);
+        f.tracer.delete_clause(3, false, &[3]);
+        f.tracer.conclude_unsat(0, &[5]);
+
+        let full = f.shared.borrow().generate_edrat();
+        assert!(full.contains("a 3 0\n") && full.contains("(declare-fun r () Bool)"));
+
+        assert_eq!(
+            f.trimmed(),
+            "(declare-fun p () Bool)\n(declare-fun q () Bool)\n\
+             (edrat-literal 1 p)\na 1 0\n(edrat-literal 2 q)\na -1 2 0\na -2 0\n0\n"
+        );
+    }
+
+    #[test]
+    fn trimming_keeps_premises_of_derived_instances() {
+        let mut f = pqr();
+        // 1 => 2 is an instance, 2 <=> 3 its reduction; only 1 => 3 reaches Sunstone
+        {
+            let mut shared = f.shared.borrow_mut();
+            shared.push_skolem_or_instantiation_derivation(
+                1,
+                2,
+                &f.terms[1],
+                3,
+                &f.terms[2],
+                ProofStepType::Instantiation,
+            );
+            shared.register_clause_for_cadical_callback(&[-1, 3]);
+        }
+        f.tracer.add_original_clause(1, false, &[-1, 3], false);
+        f.input(2, &[1]);
+        f.input(3, &[-3]);
+        f.derived(4, &[], &[1, 2, 3]);
+        f.tracer.conclude_unsat(0, &[4]);
+
+        let proof = f.trimmed();
+        for line in [
+            "q -1 2 0\n",
+            "t b -2 3 0\n",
+            "\n-1 3 0\n",
+            "a 1 0\n",
+            "a -3 0\n",
+        ] {
+            assert!(proof.contains(line), "missing {line:?} in\n{proof}");
+        }
+        assert!(!proof.contains("\nd "), "deletions are dropped:\n{proof}");
+        assert!(proof.ends_with("\n0\n"));
+    }
+
+    #[test]
+    fn trimming_keeps_a_rederived_clause_only_under_its_own_id() {
+        let mut f = pqr();
+        // Sunstone derives `r` from `p` and `-p | r`, deletes both, then derives `r` again from
+        // `q` and `-q | r`. Only the second derivation is in the core, and the first one
+        // precedes the only kept definition of literal 3.
+        f.input(1, &[1]);
+        f.input(2, &[-1, 3]);
+        f.derived(3, &[3], &[1, 2]);
+        f.tracer.delete_clause(3, false, &[3]);
+        f.tracer.delete_clause(2, false, &[-1, 3]);
+        f.input(4, &[2]);
+        f.input(5, &[-2, 3]);
+        f.derived(6, &[3], &[4, 5]);
+        f.input(7, &[-3]);
+        f.derived(8, &[], &[6, 7]);
+        f.tracer.conclude_unsat(0, &[8]);
+
+        let proof = f.trimmed();
+        assert_eq!(proof.matches("\n3 0\n").count(), 1, "{proof}");
+        let definition = proof.find("(edrat-literal 3 ").unwrap();
+        let derivation = proof.find("\n3 0\n").unwrap();
+        assert!(definition < derivation, "{proof}");
+        assert!(!proof.contains("a -1 3 0\n"), "{proof}");
+    }
+
+    #[test]
+    fn trimming_falls_back_to_full_proof_without_core() {
+        let mut f = pqr();
+        f.input(1, &[1]);
+        // no conclude_unsat: nothing to trim against
+        assert_eq!(f.trimmed(), f.shared.borrow().generate_edrat());
+    }
+}
