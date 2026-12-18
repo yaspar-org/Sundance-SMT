@@ -35,6 +35,8 @@ use crate::verified::clause_buf::ClauseBuf;
 #[cfg(verus_only)]
 use crate::verified::clause_queue::clause_of;
 use crate::verified::cnf_cache::CNFCache;
+#[cfg(verus_only)]
+use crate::verified::cnf_cache::described;
 use crate::verified::glue::Glue;
 #[cfg(verus_only)]
 use crate::verified::instance::{is_quant, lemma_view_quant, qbody, qvars};
@@ -43,6 +45,8 @@ use crate::verified::nnf::lemma_view_not;
 use crate::verified::nnf::nnf;
 use crate::verified::solver_state_spec::*;
 use crate::verified::tseitin::tseitin;
+#[cfg(verus_only)]
+use crate::verified::sig_anchor::*;
 #[cfg(verus_only)]
 use crate::verified::view::*;
 use crate::verified::yaspar_spec::*;
@@ -66,6 +70,8 @@ use sundance_spec::syntax::{Sig, Sym, Term as STerm};
 use sundance_spec::tseitin::{lemma_entailed_extend, lemma_lits_extend_trans};
 #[cfg(verus_only)]
 use sundance_spec::typing::*;
+use crate::verified::sig_anchor::SigAnchor;
+use std::rc::Rc;
 use vstd::prelude::*;
 use yaspar_ir::ast::Sort as YSort;
 #[cfg(verus_only)]
@@ -239,6 +245,10 @@ impl Skolemization {
         &&& self.ks@.len() == vars.len()
         &&& self.ks@.no_duplicates()
         &&& skolem_names_fresh(self.ks@, self.strs@)
+        &&& self.skolem_vars@.len() == vars.len()
+        &&& forall|i: int| #![trigger self.skolem_vars@[i]]
+            0 <= i < vars.len() ==> Sym::Id(str_chars(self.skolem_vars@[i].0), Seq::empty())
+                == self.ks@[i] && sort_view(vsig, self.skolem_vars@[i].1) == vars[i].1
         &&& self.sigma@.dom() =~= binder_syms(vars)
         &&& forall|i: int| #![trigger vars[i]]
             0 <= i < vars.len() ==> self.sigma@[vars[i].0] == STerm::App(self.ks@[i], Seq::empty())
@@ -318,6 +328,9 @@ impl Skolemization {
                 binders_distinct(vars),
                 ks.len() == i,
                 skolem_vars@.len() == i,
+                forall|j: int| #![trigger skolem_vars@[j]]
+                    0 <= j < i ==> Sym::Id(str_chars(skolem_vars@[j].0), Seq::empty()) == ks[j]
+                        && skolem_vars@[j].1 == vbs@[j].2,
                 ctx_sig(*ctx) == csig,
                 interned(*ctx) =~= strs0 + sym_chars(ks),
                 skolem_names_fresh(ks, strs0),
@@ -389,6 +402,7 @@ impl Skolemization {
                 }
                 lemma_view_global(vsig, g, nc);
                 assert(ks[i as int] == Sym::Id(nc, Seq::<sundance_spec::syntax::IndexV>::empty()));
+                assert(skolem_vars@[i as int].1 == vbs@[i as int].2);
             }
             i = i + 1;
         }
@@ -509,6 +523,8 @@ pub proof fn lemma_view_global(sig: Sig, g: Term, nc: Seq<char>)
 #[allow(dead_code)]
 pub struct SkolemBatch {
     top: Vec<i32>,
+    /// The uids of `top`'s literals' terms (`CNFCache::describe`).
+    top_uids: Vec<u64>,
     rest: ClauseBuf,
     /// The NNF of the skolemized body, for proof output.
     nnf: Term,
@@ -524,6 +540,8 @@ pub struct SkolemBatch {
     pub skolem_lit: i32,
     sig_before: Ghost<Sig>,
     sig2: Ghost<Sig>,
+    /// `sig_before`, as exec data (`sig2`'s is `rest`'s).
+    before: Rc<SigAnchor>,
     ks: Ghost<Seq<Sym>>,
     vq: Ghost<STerm>,
     lits: Ghost<LitMap>,
@@ -531,6 +549,25 @@ pub struct SkolemBatch {
 }
 
 impl SkolemBatch {
+    /// The batch is never mutated after `skolem_clauses` builds it, so `wf()` is its type
+    /// invariant: verified code knows it of a batch that unverified code hands over.
+    #[verifier::type_invariant]
+    closed spec fn type_inv(&self) -> bool {
+        self.wf()
+    }
+
+    /// Every batch is well formed (the type invariant).
+    /// (No run-time effect.)
+    #[inline(always)]
+    pub fn lemma_wf(&self)
+        ensures
+            self.wf(),
+    {
+        proof {
+            use_type_invariant(self);
+        }
+    }
+
     pub closed spec fn sig_before(&self) -> Sig {
         self.sig_before@
     }
@@ -599,6 +636,85 @@ impl SkolemBatch {
         &&& forall|j: int| #![trigger self.rest.view()[j]]
             0 <= j < self.rest.view().len() ==> self.rest.view()[j]@ == self.rest_clauses()[j]
         &&& self.rest.proved_from(0)
+        &&& self.before.sig() == self.sig_before@
+        &&& described(self.lits@, self.top@, self.top_uids@)
+        &&& lits_wf(self.sig2@, self.lits@)
+    }
+
+    /// The description of the guarded clause.
+    pub fn top_uids(&self) -> (r: &Vec<u64>)
+        requires
+            self.wf(),
+        ensures
+            described(self.lits(), self.top_clause(), r@),
+    {
+        &self.top_uids
+    }
+
+    /// The descriptions of the definitional clauses.
+    pub closed spec fn rest_uids_spec(&self) -> Seq<Seq<u64>> {
+        self.rest.uids_spec()
+    }
+
+    /// Whether the definitional clauses carry descriptions.
+    pub fn rest_describing(&self) -> (r: bool)
+        requires
+            self.wf(),
+        ensures
+            r ==> forall|j: int| #![trigger self.rest_clauses()[j]]
+                0 <= j < self.rest_clauses().len() ==> described(
+                    self.rest_lits(),
+                    self.rest_clauses()[j],
+                    self.rest_uids_spec()[j],
+                ),
+    {
+        let r = self.rest.describing();
+        proof {
+            if r {
+                assert forall|j: int| #![trigger self.rest_clauses()[j]]
+                    0 <= j < self.rest_clauses().len() implies described(
+                    self.rest_lits(),
+                    self.rest_clauses()[j],
+                    self.rest.uids_spec()[j],
+                ) by {
+                    assert(self.rest.proved()[j]);
+                    assert(self.rest.view()[j]@ == self.rest_clauses()[j]);
+                    self.rest.lemma_described(j);
+                }
+            }
+        }
+        r
+    }
+
+    /// The description of definitional clause `j`.
+    pub fn rest_uids(&self, j: usize) -> (r: &Vec<u64>)
+        requires
+            self.wf(),
+            j < self.rest_clauses().len(),
+        ensures
+            r@ == self.rest_uids_spec()[j as int],
+    {
+        self.rest.uids(j)
+    }
+
+    /// The signature before the batch, as exec data.
+    pub fn anchor_before(&self) -> (r: &SigAnchor)
+        requires
+            self.wf(),
+        ensures
+            r.sig() == self.sig_before(),
+    {
+        &self.before
+    }
+
+    /// The signature after the batch, as exec data, shared.
+    pub fn anchor_after(&self) -> (r: Rc<SigAnchor>)
+        requires
+            self.wf(),
+        ensures
+            r.sig() == self.sig2(),
+    {
+        self.rest.anchor_rc()
     }
 
     /// Every definitional clause is proved.
@@ -677,6 +793,40 @@ impl SkolemBatch {
             lits2,
             clause_of(self.top_clause()),
         );
+    }
+
+    /// The guarded clause holds under any choice of witnesses, read through the batch's map.
+    pub proof fn lemma_top_cond(&self)
+        requires
+            self.wf(),
+        ensures
+            skolem_cond_clause(self.sig2(), self.vq(), self.ks(), self.lits(), clause_of(self.top_clause())),
+    {
+    }
+
+    /// The batch's literal maps stand for closed, well-sorted formulas.
+    pub proof fn lemma_lits_wf(&self)
+        requires
+            self.wf(),
+        ensures
+            lits_wf(self.sig2(), self.lits()),
+            lits_wf(self.sig2(), self.rest_lits()),
+    {
+        self.rest.lemma_lits_wf();
+    }
+
+    /// A proved definitional clause is valid under the definitions' own map.
+    pub proof fn lemma_rest_valid(&self, j: int)
+        requires
+            self.wf(),
+            0 <= j < self.rest_clauses().len(),
+            self.rest_proved(j),
+        ensures
+            valid_clause(self.sig2(), self.rest_lits(), clause_of(self.rest_clauses()[j])),
+    {
+        let cl = clause_of(self.rest_clauses()[j]);
+        self.rest.lemma_proved(j);
+        lemma_entailed_empty_valid(self.sig2(), self.rest_lits(), cl);
     }
 
     /// A proved definitional clause is valid, so it holds under any choice of witnesses.
@@ -793,10 +943,29 @@ pub fn skolem_clauses(
         lemma_skolem_names_interned(sig_b, sig2, ks, vars, sk.strs@);
         lemma_sig_extends_trans(csig, sig_b, sig2);
     }
+    let before = ss_cache_ref(ss).anchor();
     // The NNF of the skolemized body, under the extended signature.
     let n = {
         let (ctx, cache) = ss_parts(ss);
-        cache.extend_sig(Ghost(sig2));
+        proof {
+            // The exec constants of `sk` give exactly the extension `sig2`.
+            let es = entries_view(sk.skolem_vars@);
+            ss_cache(s0).lemma_anchored();
+            assert(entry_syms(es) =~= ks);
+            assert forall|i: int| #![trigger es[i]] 0 <= i < es.len() implies es[i].1 == vars[i].1 by {
+                assert(sk.skolem_vars@[i] == sk.skolem_vars@[i]);
+                lemma_sort_view_dt(input_sig(), sk.vsig(), sk.skolem_vars@[i].1);
+            }
+            lemma_skolem_sig_sorts(sig_b, ks, es, vars);
+            assert(consts_fresh(sig_b, es)) by {
+                assert forall|i: int| #![trigger es[i]] 0 <= i < es.len() implies !sig_b.funs.contains_key(
+                    es[i].0,
+                ) by {
+                    assert(entry_syms(es)[i] == ks[i]);
+                }
+            }
+        }
+        cache.extend_sig(&sk.skolem_vars);
         proof {
             lemma_sk_extend(sk, sig2);
             lemma_skolem_body_wf(sk, sig_b, sig2, ks, vars);
@@ -862,8 +1031,16 @@ pub fn skolem_clauses(
     rest.extend_guarded(cache, &inner, nnf_neg);
     rest.extend_guarded(cache, &side, nnf_neg);
     let ghost c5 = *cache;
+    proof {
+        lemma_skolem_cond_extend(sig2, vq, ks, c4.lits(), c5.lits(), clause_of(top@));
+    }
+    let top_uids = cache.describe(&top);
+    proof {
+        c5.lemma_inv_lits_wf();
+    }
     SkolemBatch {
         top,
+        top_uids,
         rest,
         nnf: n,
         skolem: term_clone(&sk.term),
@@ -873,6 +1050,7 @@ pub fn skolem_clauses(
         skolem_lit,
         sig_before: Ghost(sig_b),
         sig2: Ghost(sig2),
+        before,
         ks: Ghost(ks),
         vq: Ghost(vq),
         lits: Ghost(c5.lits()),

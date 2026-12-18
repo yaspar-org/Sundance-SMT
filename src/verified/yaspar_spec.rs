@@ -213,6 +213,12 @@ pub broadcast axiom fn axiom_depth(t: Term, i: int)
 /// the `Context` either; the ghost signature tracks them.
 pub uninterp spec fn ctx_sig(ctx: Context) -> Sig;
 
+/// TRUSTED (T-Y4, the signature anchor): the signature of the run's one `Context`.
+/// `CNFCache::new_for(ctx)` and `Glue::new(ctx, ..)` require `ctx_sig(ctx) == input_sig()`; every
+/// `Context` that reaches them in one run has the same `ctx_sig`, which this constant stands for.
+/// Every signature a `SigAnchor` carries is this one extended by Skolem constants.
+pub uninterp spec fn input_sig() -> Sig;
+
 /// TRUSTED (T-Y9): the strings interned in the `Context`'s arena. It only grows.
 pub uninterp spec fn interned(ctx: Context) -> Set<Seq<char>>;
 

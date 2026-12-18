@@ -12,7 +12,7 @@ homepage = "https://github.com/yaspar-org/Sundance-SMT"
 repository = "https://github.com/yaspar-org/Sundance-SMT"
 
 [workspace]
-members = [".", "verification/spec"]
+members = [".", "verification/spec", "verification/sunstone-proto"]
 
 [features]
 default = ["bundled-z3"]

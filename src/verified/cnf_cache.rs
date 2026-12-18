@@ -22,8 +22,23 @@
 //!   well-sorted and literals denote;
 //! * `vsig()`: the signature used to view terms (`ctx_sig(ctx)`). `view` reads only its
 //!   datatype part, which Skolem extension leaves unchanged.
+//!
+//! Both signatures are the one the cache's [`SigAnchor`] stands for: the input signature
+//! `input_sig()` extended by the Skolem constants the anchor lists (T-Y4). Values built from the
+//! cache (clause buffers, Skolem batches, the glue) share the anchor, so verified code can check
+//! at run time that two of them have the same signature.
+//!
+//! The cache also records, per variable, the uid of the term it was allocated for (`alloc`).
+//! Unlike `var_map_reverse`, which may be re-pointed to an equivalent term, this is exact: the
+//! term with that uid views as `lits()[v]` (`var_is`). [`CNFCache::describe`] reads it for the
+//! literals of a clause, so that verified code can compare literal maps of different origins.
 
 use crate::utils::FastDeterministicHashMap as HashMap;
+#[cfg(verus_only)]
+use crate::verified::clause_queue::clause_of;
+use crate::verified::sig_anchor::SigAnchor;
+#[cfg(verus_only)]
+use crate::verified::sig_anchor::*;
 #[cfg(verus_only)]
 use crate::verified::view::*;
 use crate::verified::yaspar_spec::*;
@@ -39,8 +54,10 @@ use sundance_spec::syntax::Sig;
 use sundance_spec::syntax::Term as STerm;
 #[cfg(verus_only)]
 use sundance_spec::typing::{lemma_sort_of_extends, wf_formula};
+use std::rc::Rc;
 use vstd::prelude::*;
-use yaspar_ir::ast::{Context, Term};
+use yaspar_ir::ast::Sort as YSort;
+use yaspar_ir::ast::{Context, Str, Term};
 
 verus! {
 
@@ -48,6 +65,53 @@ verus! {
 pub open spec fn nnf_entry_ok(vsig: Sig, t: Term, e: (Option<Term>, Option<Term>)) -> bool {
     &&& (e.0 matches Some(r) ==> nnf_rel(vsig, t, r, false))
     &&& (e.1 matches Some(r) ==> nnf_rel(vsig, t, r, true))
+}
+
+/// Variable `v` stands for the term with uid `u`: `lits[v]` is its view. Uids are injective
+/// (T-Y4), so two maps that both say this agree at `v`.
+pub open spec fn var_is(lits: LitMap, v: nat, u: u64) -> bool {
+    &&& lits.contains_key(v)
+    &&& exists|t: Term| #[trigger] uid_of(t) == u && lits[v] == view(input_sig(), t)
+}
+
+/// Two maps that give `v` the same uid agree at `v`.
+pub proof fn lemma_var_is_agree(l1: LitMap, l2: LitMap, v: nat, u: u64)
+    requires
+        var_is(l1, v, u),
+        var_is(l2, v, u),
+    ensures
+        l1[v] == l2[v],
+{
+    let t1 = choose|t: Term| #[trigger] uid_of(t) == u && l1[v] == view(input_sig(), t);
+    let t2 = choose|t: Term| #[trigger] uid_of(t) == u && l2[v] == view(input_sig(), t);
+    assert(t1 == t2);
+}
+
+/// `us[i]` is the uid of the term the variable of `c[i]` stands for.
+pub open spec fn described(lits: LitMap, c: Seq<i32>, us: Seq<u64>) -> bool {
+    &&& us.len() == c.len()
+    &&& forall|i: int| #![trigger us[i]] 0 <= i < c.len() ==> var_is(lits, var_of(c[i] as int), us[i])
+}
+
+/// A description stays one when the literal map grows.
+pub proof fn lemma_described_extend(lits: LitMap, lits2: LitMap, c: Seq<i32>, us: Seq<u64>)
+    requires
+        described(lits, c, us),
+        lits_extend(lits, lits2),
+    ensures
+        described(lits2, c, us),
+{
+    assert forall|i: int| #![trigger us[i]] 0 <= i < c.len() implies var_is(
+        lits2,
+        var_of(c[i] as int),
+        us[i],
+    ) by {
+        let v = var_of(c[i] as int);
+        assert(var_is(lits, v, us[i]));
+        assert(lits.contains_key(v));
+        let t = choose|t: Term| #[trigger] uid_of(t) == us[i] && lits[v] == view(input_sig(), t);
+        assert(uid_of(t) == us[i] && lits2[v] == view(input_sig(), t));
+    }
 }
 
 /// `l` is a non-zero literal over an allocated variable.
@@ -76,6 +140,12 @@ pub struct CNFCache {
     lits: Ghost<LitMap>,
     sig: Ghost<Sig>,
     vsig: Ghost<Sig>,
+    /// The Skolem constants so far; `sig` and `vsig` are its signature.
+    anchor: Rc<SigAnchor>,
+    /// Variable -> the uid of the term it was allocated for (`alloc[0]` is unused).
+    alloc: Vec<u64>,
+    /// Whether new clause buffers record literal descriptions (`ClauseBuf`).
+    describing: bool,
 }
 
 impl CNFCache {
@@ -125,6 +195,11 @@ impl CNFCache {
                 self.var_map_reverse@[k],
             )
         &&& sundance_spec::syntax::sig_extends(self.vsig@, self.sig@)
+        &&& self.sig@ == self.anchor.sig()
+        &&& self.vsig@ == self.anchor.sig()
+        &&& self.alloc@.len() == self.next_var as int
+        &&& forall|v: nat| #![trigger self.lits@.contains_key(v)]
+            1 <= v < self.next_var as int ==> var_is(self.lits@, v, self.alloc@[v as int])
         &&& forall|t: Term| #[trigger]
             self.nnf_cache@.contains_key(uid_of(t)) ==> nnf_entry_ok(
                 self.vsig@,
@@ -238,8 +313,11 @@ impl CNFCache {
             next_var: 1,
             nnf_cache: HashMap::default(),
             lits: Ghost(Map::empty()),
-            sig: Ghost(arbitrary()),
-            vsig: Ghost(arbitrary()),
+            sig: Ghost(input_sig()),
+            vsig: Ghost(input_sig()),
+            anchor: Rc::new(SigAnchor::base()),
+            alloc: vec![0],
+            describing: false,
         };
         proof {
             assert(r.vsig@ == r.sig@);
@@ -257,7 +335,11 @@ impl CNFCache {
     /// `Context` declares (`ctx_sig`, T-Y6). `SolverState::new` uses this. The verified entry
     /// point (`Glue::new`) needs `sig() == ctx_sig(ctx)`. No run-time cost beyond
     /// `new`.
+    ///
+    /// `ctx` is the run's one `Context`, whose signature `input_sig()` stands for (T-Y4).
     pub fn new_for(ctx: &Context) -> (r: Self)
+        requires
+            ctx_sig(*ctx) == input_sig(),
         ensures
             r.inv(),
             r.lits() == Map::<nat, STerm>::empty(),
@@ -274,6 +356,9 @@ impl CNFCache {
             lits: Ghost(Map::empty()),
             sig: Ghost(ctx_sig(*ctx)),
             vsig: Ghost(ctx_sig(*ctx)),
+            anchor: Rc::new(SigAnchor::base()),
+            alloc: vec![0],
+            describing: false,
         };
         proof {
             assert(r.sig@.funs.submap_of(r.sig@.funs));
@@ -283,7 +368,7 @@ impl CNFCache {
         r
     }
 
-    /// Grow the signature by Skolem constants.
+    /// Grow the signature by the Skolem constants `syms` (names and sorts, in order).
     ///
     /// The viewing signature grows with it. That is harmless because `view` reads only the
     /// datatype part of a signature, which the extension leaves unchanged (`lemma_view_dt`), so
@@ -295,14 +380,14 @@ impl CNFCache {
     /// well-sorted under the extension and not under the original. Dropping the entries costs
     /// only recomputation -- the NNF is a function of the term -- and this runs once per
     /// Skolemization.
-    pub fn extend_sig(&mut self, sig2: Ghost<Sig>)
+    pub fn extend_sig(&mut self, syms: &Vec<(Str, YSort)>)
         requires
             old(self).inv(),
-            sundance_spec::syntax::sig_extends(old(self).sig(), sig2@),
+            consts_fresh(old(self).sig(), entries_view(syms@)),
         ensures
             final(self).inv(),
-            final(self).sig() == sig2@,
-            final(self).vsig() == sig2@,
+            final(self).sig() == sig_ext(old(self).sig(), entries_view(syms@)),
+            final(self).vsig() == sig_ext(old(self).sig(), entries_view(syms@)),
             final(self).lits() == old(self).lits(),
             final(self).next_var_spec() == old(self).next_var_spec(),
             lits_extend(old(self).lits(), final(self).lits()),
@@ -310,9 +395,15 @@ impl CNFCache {
         let ghost sig = self.sig@;
         let ghost lits = self.lits@;
         let ghost vsig = self.vsig@;
+        let anchor2 = self.anchor.extend(syms);
+        let sig2: Ghost<Sig> = Ghost(anchor2.sig());
+        proof {
+            lemma_sig_ext_extends(sig, entries_view(syms@));
+        }
         self.nnf_cache = HashMap::default();
         self.sig = sig2;
         self.vsig = sig2;
+        self.anchor = Rc::new(anchor2);
         proof {
             assert(sundance_spec::syntax::sig_extends(sig2@, sig2@)) by {
                 assert(sig2@.funs.submap_of(sig2@.funs));
@@ -381,8 +472,23 @@ impl CNFCache {
         let ghost phi = view(vsig, *t);
         self.next_var = v + 1;
         self.lits = Ghost(lits.insert(v as nat, phi));
+        self.alloc.push(term_uid(t));
         proof {
             let lits2 = self.lits@;
+            self.anchor.lemma_dt();
+            lemma_view_dt(vsig, input_sig(), *t);
+            assert forall|w: nat| #![trigger lits2.contains_key(w)]
+                1 <= w < self.next_var as int implies var_is(lits2, w, self.alloc@[w as int]) by {
+                if w < v as nat {
+                    assert(old(self).lits@.contains_key(w));
+                    assert(self.alloc@[w as int] == old(self).alloc@[w as int]);
+                    assert(var_is(lits, w, self.alloc@[w as int]));
+                    let t2 = choose|t2: Term| #[trigger] uid_of(t2) == self.alloc@[w as int] && lits[w] == view(input_sig(), t2);
+                    assert(uid_of(t2) == self.alloc@[w as int] && lits2[w] == view(input_sig(), t2));
+                } else {
+                    assert(uid_of(*t) == self.alloc@[w as int] && lits2[w] == view(input_sig(), *t));
+                }
+            }
             assert(lits_extend(lits, lits2));
             assert(sundance_spec::syntax::sig_extends(sig, sig));
             lemma_denotes_var(sig, lits2, v as nat);
@@ -561,6 +667,119 @@ impl CNFCache {
         ensures
             sundance_spec::syntax::sig_extends(self.vsig(), self.sig()),
     {
+    }
+
+    /// Whether new clause buffers record literal descriptions.
+    pub fn describing(&self) -> bool {
+        self.describing
+    }
+
+    /// Make new clause buffers record literal descriptions (the verified shell of the Sunstone
+    /// backend checks them), or stop. No ghost effect.
+    pub fn set_describing(&mut self, on: bool)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).sig() == old(self).sig(),
+            final(self).vsig() == old(self).vsig(),
+            final(self).lits() == old(self).lits(),
+            final(self).next_var_spec() == old(self).next_var_spec(),
+    {
+        self.describing = on;
+    }
+
+    /// The uid of the term each literal of `c` stands for: a description of `c`, if `c` is
+    /// mapped. O(|c|).
+    pub fn describe(&self, c: &Vec<i32>) -> (r: Vec<u64>)
+        requires
+            self.inv(),
+        ensures
+            clause_mapped(self.lits(), clause_of(c@)) ==> described(self.lits(), c@, r@),
+    {
+        let mut us: Vec<u64> = Vec::with_capacity(c.len());
+        let mut i: usize = 0;
+        while i < c.len()
+            invariant
+                self.inv(),
+                i <= c@.len(),
+                us@.len() == i,
+                clause_mapped(self.lits(), clause_of(c@)) ==> forall|k: int| #![trigger us@[k]]
+                    0 <= k < i ==> var_is(self.lits(), var_of(c@[k] as int), us@[k]),
+            decreases c@.len() - i,
+        {
+            let x = c[i];
+            let ghost mapped = clause_mapped(self.lits(), clause_of(c@));
+            proof {
+                if mapped {
+                    assert(clause_of(c@)[i as int] == x as int);
+                }
+            }
+            let u = if x == 0 || x == i32::MIN {
+                0
+            } else {
+                let v: usize = if x > 0 { x as usize } else { (-x) as usize };
+                if v < self.alloc.len() {
+                    self.alloc[v]
+                } else {
+                    0
+                }
+            };
+            proof {
+                if mapped {
+                    assert(self.lits@.contains_key(var_of(x as int)));
+                }
+            }
+            us.push(u);
+            i = i + 1;
+        }
+        us
+    }
+
+    /// The uid of the term variable `v` was allocated for.
+    pub fn alloc_uid(&self, v: usize) -> (r: u64)
+        requires
+            self.inv(),
+            1 <= v < self.next_var_spec(),
+        ensures
+            var_is(self.lits(), v as nat, r),
+    {
+        proof {
+            assert(self.lits@.contains_key(v as nat));
+        }
+        self.alloc[v]
+    }
+
+    /// The allocated variables are `1 .. next_var`.
+    pub proof fn lemma_lits_dom(&self)
+        requires
+            self.inv(),
+        ensures
+            1 <= self.next_var_spec(),
+            forall|v: nat| #[trigger] self.lits().contains_key(v) <==> 1 <= v < self.next_var_spec(),
+    {
+    }
+
+    /// The cache's signature anchor, shared.
+    pub fn anchor(&self) -> (r: Rc<SigAnchor>)
+        requires
+            self.inv(),
+        ensures
+            r.sig() == self.sig(),
+    {
+        Rc::clone(&self.anchor)
+    }
+
+    /// Both signatures are the anchor's, with the input signature's datatypes.
+    pub proof fn lemma_anchored(&self)
+        requires
+            self.inv(),
+        ensures
+            self.vsig() == self.sig(),
+            self.sig().dt == input_sig().dt,
+            sundance_spec::syntax::sig_extends(input_sig(), self.sig()),
+    {
+        self.anchor.lemma_dt();
     }
 
     /// `grows_to` is reflexive and transitive.

@@ -150,7 +150,7 @@ T-S1–T-S3 and T-P1, and T-A1, T-A2), together with the P7.5 corrections of T-F
 T-Y7 (T-F1 and T-Y7 with the fixes in `main.rs` and `theory_check.rs`) and the shim
 obligations S17 and S18. P7.6 added the script clause of T-F2, approved by the user on 2026-12-04.
 P7.7 added one more check to T-F1's justification (recursive definitions), approved by the user
-on 2026-12-04. T-C2, which is outside the claim's TCB, was approved by the user on 2026-12-16.
+on 2026-12-04. T-C2, which is outside the claim's TCB, was approved by the user on 2026-12-16. The signature anchor of T-Y4 was approved by the user on 2026-12-18.
 **planned** means it is part of the agreed P1.3 design but not written yet.
 
 | ID | Assumption | Why we believe it | Status |
@@ -160,7 +160,7 @@ on 2026-12-04. T-C2, which is outside the claim's TCB, was approved by the user 
 | T-Y1 | Contents of opaque handles: `repr_of(t)` (a `Term`'s `ATerm`), `sort_repr_of(s)` (a `Sort`'s raw sort), `str_chars(s)` (a `Str`'s characters), and `const_view(c)` (`Numeral(n)` ↦ `Numeral(ubig_val(n))`, `Bool(b)` ↦ `Bool(b)`, else `Other`). **P5.2 wrappers:** `const_numeral` (`Constant::Numeral(n)` is `Some(&n)`, anything else `None`) and `qid_arith_op` (the `ArithOp` an identifier names: an unindexed `+`, `-`, `*`, `div`, `mod`, `abs`, `<=`, `<`, `>=`, `>`, exactly `qid_arith`). | Handles are immutable; `const_view` reads the `Constant` enum directly. `qid_arith_op` checks `indices.is_empty()` and matches `symbol.as_str()` against the ten names, the same reading `str_chars` gives `qid_arith`. | in code (P5.2 wrappers approved by the user 2026-11-30) |
 | T-Y2 | `term_repr` / `sort_repr` (`repr()`) return `repr_of` / `sort_repr_of`. | One-line wrappers. | in code |
 | T-Y3 | Allocators `mk_and`, `mk_or`, `mk_not`, `mk_eq`, `mk_ite`, `mk_app`, `mk_global`, `mk_skolem_const` (a `Global` of an unindexed name, P3.3) and `mk_bool` return a handle whose `repr_of` is the allocated `ATerm`. They change neither `ctx_sig` nor `interned` (`ctx_frame`). **P5.9:** `mk_int_sort` is the unindexed sort `Int` (`is_int_sort_repr`, like `mk_bool_sort`'s `is_bool_sort_repr`), and the identifiers `mk_qid_lt` / `mk_qid_gt` are the unindexed `<` / `>` (like `mk_qid_ge`, T-Y9: yaspar interns the `Ints` theory's names when the logic is set, `extend_theory_ints`; P7.5 corrected the earlier "when the `Context` is created": these allocators run only for `Int` terms, so in a logic with `Ints`, as `reject_reserved_names` keeps a logic without it from declaring `Int`). **P6.1:** `mk_is_symbol` is the string `is` (the head of a tester `(_ is C)`); it keeps `ctx_sig` and only grows `interned` (interning `is` may add it). | yaspar's `gen_ctors!` constructors are `allocate_term(ATerm::…)`; hash-consing returns a handle with equal contents; allocating terms interns no new strings. `int_sort` is `simple_sort("Int")`; the identifiers are `QualifiedIdentifier::simple(allocate_symbol(…))`. `mk_is_symbol` is `allocate_symbol("is")` (`strip_symbol_quote` leaves `is` alone). | in code (P5.9 and P6.1 additions approved by the user 2026-11-30) |
-| T-Y4 | Hash-consing is sound: `uid_of` and `repr_of` are each injective on handles (`axiom_uid_injective`, `axiom_repr_injective`), and `term_uid` returns `uid_of`. `term_clone` returns the same handle (P1.6); `str_clone` likewise for an interned string (P3.3). **P6.1:** `str_eq` (`a == b` on two `Str` handles) returning `true` means the same handle. This assumes Sundance's single `Context`/arena. The only other `Context::new()` calls (`lia/frontend.rs:375`, `:477`) only read sorts. | The `hashconsing` crate gives each distinct value one handle and one uid per consign. | in code |
+| T-Y4 | Hash-consing is sound: `uid_of` and `repr_of` are each injective on handles (`axiom_uid_injective`, `axiom_repr_injective`), and `term_uid` returns `uid_of`. `term_clone` returns the same handle (P1.6); `str_clone` likewise for an interned string (P3.3). **P6.1:** `str_eq` (`a == b` on two `Str` handles) returning `true` means the same handle. This assumes Sundance's single `Context`/arena. The only other `Context::new()` calls (`lia/frontend.rs:375`, `:477`) only read sorts. **Signature anchor:** `input_sig()` is an uninterpreted spec constant (`yaspar_spec.rs`) that stands for the signature of the run's one `Context`. `CNFCache::new_for(ctx)` and `Glue::new(ctx, …)` require `ctx_sig(ctx) == input_sig()`. The obligation on their callers (`SolverState::new` and `main`) is that every `Context` reaching these two constructors in one run has the same `ctx_sig`. If so, `input_sig()` can be read as that value, and nothing Verus derives from the requirement is false. `Glue::new` still ensures `sig0() == ctx_sig(ctx)`, so the theorem is still about the run's `Context`. | The `hashconsing` crate gives each distinct value one handle and one uid per consign. For the signature anchor: `main` typechecks into one `Context` and moves it into `SolverState::new`, which calls `new_for(&context)`. `main` then passes `&solver_state.context` to `Glue::new`. In between, the `Context` only allocates terms and interns strings (`let_elim`, `gsubst_all`; T-Y3, T-Y6), so its `ctx_sig` does not change. No other `Context` reaches either constructor in the solver binary. The two other `Context::new()` calls (`lia/frontend.rs:375`, `:477`) only read sorts. Unit tests that build their own `Context` (`proof_tracer.rs`, `nelsonoppen.rs`) are outside the claim. | in code (the signature anchor approved by the user 2026-12-18) |
 | T-Y5 | `depth`: a measure that decreases from a term to each of its `children` (`axiom_depth`). It is used to define `view` recursively. | Terms form finite DAGs. | in code |
 | T-Y6 | Sig view: `ctx_sig(ctx)` is the signature the `Context` declares: declared sorts → `Uninterp`; datatypes → `Datatype`, with constructors, selectors and testers `(_ is C)`; declared functions and constants → `funs`. It contains no theory symbols and no Skolems. `wf_sig(ctx_sig(ctx))` holds after typechecking, including well-founded datatypes; this is part of `input_ok`. | yaspar's typechecker and `check_dt_emptiness` (P0.4). | in code (`input_ok`) |
 | T-Y7 | Typechecked terms are well-sorted. The views of the assertions are `wf_formula`s (`inputs_wf`, part of `input_ok`), and `term_sort` (`get_sort`) returns the sort of the view, for closed, well-sorted terms in the fragment. Builtin names (`+`, `<=`, …) cannot be redefined, so `view` recognises them by name. **P3.3 extension:** the claim is made against any signature that extends the declared one and leaves its datatype part alone (in practice: plus the Skolem constants, which the `Context` does not declare). | yaspar's typechecker; SMT-LIB forbids redefining theory symbols. yaspar enforces that only for the theories of the logic: without `Ints` (`QF_UF`, `QF_BV`, `QF_UFLRA`, …) it accepts a declared `<`, `+`, `abs` or sort `Int`, which `view` and the solver read as integer arithmetic (P7.5 found a wrong `unsat` this way: `(declare-fun < (U U) Bool)` with `(< a b)` and `(< b a)`). `theory_check::reject_reserved_names` now rejects a declared sort named `Int` and a declared function, constant, constructor or selector named like one of the ten `Int` operators, in every configuration. `get_sort` is a structural computation: a `Global` or `App` node carries its sort annotation and a declared symbol is looked up in the `Context`, so neither reading depends on the extra symbols, and `sort_view` reads only the datatype part of the signature. | in code (P3.3 extension approved by the user 2026-11-30) |
@@ -188,7 +188,28 @@ comparison only), `--arithmetic none`, the MiniSat and Sunstone SAT backends, `-
 the search heuristics with other than their default values. The Sunstone backend
 (`--sat-backend sunstone`, since 2026-12-16) is opt-in: its `unsat` does not go through
 `Glue::unsat`, and its adapter's trusted methods (T-C2) are outside the claim's TCB.
-`SUNSTONE_PLAN.md` describes how it enters the claim. Proof output (`proof/`, `--proof`,
+`SUNSTONE_PLAN.md` describes how it enters the claim. Its type-invariant prototype stopped on
+2026-12-17 (the result is in `SUNSTONE_PLAN.md`, at the end of B0). Verus checks, without new
+trust, almost everything that a verified propagator shell needs:
+- the glue invariant through Sunstone's `solve`;
+- `solver.clauses() == base ++ delivered`;
+- the `cb_decide` postcondition;
+- the requests' `wf()`;
+- the literal-map part of `tracks(cache)`, by run-time checks against exec uids under T-Y4.
+
+The exception is the identity of the input signature. Two facts depend on it:
+- `sig0` cannot be carried through Sunstone, whose spec keeps only integer data of the
+  propagator across `solve`;
+- the signature equalities of `push_buffered`, `push_proved`, `push_skolem_batch` and
+  `tracks` cannot be checked at verified call sites, because every `Sig` is ghost-only
+  (`ctx_sig` is uninterpreted).
+
+On 2026-12-18 the user chose to anchor the input signature with a spec constant, through an
+extension of T-Y4 (the signature anchor, §2.1), whose text the user approved the same day. Its
+prototype is step B0e of `SUNSTONE_PLAN.md`; the anchor itself is in code (S3 now reads
+`cache.sig() == input_sig()`), and S2 and S4 stay as they are. Sunstone's `unsat` stays
+outside the claim until the shell of `SUNSTONE_PLAN.md` part B replaces the CaDiCaL-style
+propagator. Proof output (`proof/`, `--proof`,
 `--partial-proof`) is allowed but not verified: it does not affect the answer, and in-place
 verification replaces it as the trust story.
 
@@ -695,8 +716,8 @@ Effort is a rough size: S < 1 week, M 1–3 weeks, L > 3 weeks.
         `names_interned`. `tracks(cache)` says the cache has only grown since the last
         call (`cache.inv()`, same `sig`, `lits_extend`); every method that takes the cache
         first refreshes the `lits` snapshot (`lemma_extend_lits`). Methods:
-        - `new(ctx, cache, assertions)`: requires `input_ok(ctx, assertions)` and
-          `cache.sig() == ctx_sig(ctx)`; ensures `inv()`, `sig0 = ctx_sig(ctx)` and
+        - `new(ctx, cache, assertions)`: requires `input_ok(ctx, assertions)`,
+          `ctx_sig(ctx) == input_sig()` (T-Y4) and `cache.sig() == ctx_sig(ctx)`; ensures `inv()`, `sig0 = ctx_sig(ctx)` and
           `F = view_all(sig0, assertions)`.
         - `add_input_clause`, `add_side_clause`: wrap `cadical_spec::add_clause` and extend
           `base` (`lemma_add_entailed`/`lemma_add_valid`, then reorder `base ++ queued`).
@@ -748,7 +769,7 @@ Effort is a rough size: S < 1 week, M 1–3 weeks, L > 3 weeks.
           `verus!` there is its `Debug`). (P7.5: `SkolemBatch` has four `pub` fields,
           `quantifier`, `quantifier_lit`, `nnf_lit` and `skolem_lit`, which `wf()` does not
           mention; the clauses come from its private fields, and no batch is bound mutably.)
-        - **S3** `tracks(cache)` and `cache.sig() == ctx_sig(ctx)` (and, since P2.4, the term
+        - **S3** `tracks(cache)` and `cache.sig() == input_sig()` (the T-Y4 signature anchor; and, since P2.4, the term
           table's `inv()` at `make_eq` / `get_term_from_lit`: its fields are private, it is built
           by `TermTable::new`, and every `&mut` method ensures `grows_to`): the cache passed is
           always `solver_state.cnf_cache` (for `Glue::side_constraints`, P2.3, the `SolverState`

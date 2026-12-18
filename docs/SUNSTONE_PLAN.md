@@ -1,7 +1,13 @@
 # Sunstone Integration Plan
 
 Status as of 2026-12-17: **part A is done** (A0–A9; see the results at the end of A0, A3, A4,
-A5, A6, A7, A8 and A9). B0 is next.
+A5, A6, A7, A8 and A9). **B0 stopped on 2026-12-17**: every fact is established except the
+identity of the input signature `sig0` (see the result at the end of B0). The next steps
+suggested on 2026-12-18 are B0a–B0d, right after B0. **B0a was done on 2026-12-18 and is a
+no-go** for the ownership split as scoped (see its result). The user then chose to anchor the
+signature with a spec constant instead (decision 13). **B0e was done on 2026-12-18 and is a
+go**: the anchor and the real-type shell establish P1–P3 and every `push_*` precondition with
+no trust beyond the approved T-Y4 text (see its result). **The next step is B1.**
 The user approved the T-C2 text on 2026-12-16. Revised on 2026-12-16: hooking up Sunstone's proof tracer moves from B1 into part A
 (A4), so that Sundance keeps producing proofs on the Sunstone backend. Revised on 2026-12-15: part A is
 now the smallest change that runs Sunstone, as an opt-in backend whose `unsat` is outside the
@@ -44,7 +50,8 @@ comments and specs must not mention them. Register IDs (`T-…`, `S…`) are fin
     `cadical`, and its claim still rests on T-C1.
 
 Out of scope: `sat` soundness, panic freedom, verifying the eDRAT output, verifying MiniSat,
-and any change to Sunstone.
+and any change to Sunstone made by this plan. An upstream change, such as B0b's frame, is
+proposed to the user, who takes it to Sunstone (decision 3).
 
 ## 2. Decisions and constraints
 
@@ -111,6 +118,20 @@ The user decided on 2026-12-17:
     root-level reason in the empty clause's hint, so its trimmed proofs keep unused clauses.
     An upstream Sunstone change is expected to fix this. Proof size and proof-generation time
     are not a concern for now; overall solving time is.
+
+The user decided on 2026-12-18:
+
+13. **Anchor the input signature with a spec constant** (option 2 of B0a's result).
+    - The B0 blockers are P2's `sig0` and the signature preconditions of `push_*`. Both are
+      settled by an uninterpreted `input_sig()` and a type invariant tying each signature that
+      `push_*` reads to it, plus an exec list of Skolem constants.
+    - The ownership split (item 3), the upstream frame (B0b) and the `Sig` encoder (B0d) are
+      not pursued.
+    - It needs one register change: T-Y4's single-`Context` assumption, extended to signatures
+      (`ctx_sig(ctx) == input_sig()` at `CNFCache::new_for` and `Glue::new`). It is approved in
+      principle. The exact text is shown to the user before code relies on it (B0e).
+    - The producers stay at unverified call sites, so S3 at the producers and S5–S18 stay as
+      they are on CaDiCaL.
 
 ## 3. Acceptance: tests and benchmarks
 
@@ -709,7 +730,7 @@ Part A only adds tests. It changes no existing test and gates none.
 - [x] No failures against the baseline in either `partA-sunstone` or `partA-cadical`; the
       timing report is written.
 - [x] The docs are updated, and the user has seen the register text for T-C2.
-- [ ] Next step: B0, right away.
+- [x] Next step: B0, right away (done 2026-12-17; it stopped, see its result).
 - [ ] Commits only when the user asks.
 
 **Result (2026-12-17).** Logs: `bench-results/matrix/a9-*.log` (untracked).
@@ -861,6 +882,548 @@ afterward. It contains:
 
 **Exit.** Either every fact is established in an allowed way and B1 starts, or the work stops
 and the user gets the result and the prototype.
+
+**Result (2026-12-17): stop. Every fact except one is established in an allowed way. The one
+that is not is the identity of the input signature `sig0`.**
+
+The prototype was the scratch workspace crate `verification/sunstone-proto` (`proto.rs`, about
+2,100 lines, verified; `theory.rs`, unverified). Its verification result was 68 verified,
+0 errors. It had no `assume`, no `admit`, and no trusted `ensures`. Its only `external_body`
+items were the five theory hooks. They have no `requires` and no `ensures`, so they claim
+nothing. It was never committed. On 2026-12-18 it was moved out of the tree, and the root
+`Cargo.toml` was reverted.
+
+The prototype has these parts:
+- the real `sunstone::Solver`;
+- Sundance's real `ClauseQueue`;
+- a toy glue (`ToyGlue`). Its terms are `u64` uids, its literal map is `var → uid`, and its
+  signature is a `Vec<u64>` of symbols;
+- a toy validity notion. Like `valid_clause`, it is monotone in the signature and the literal
+  map, and local to a clause's variables.
+
+Eleven scenario tests run the driver on the real Sunstone, and all of them pass:
+- `unsat` from a lemma, from a buffer, from a Skolem batch, and after a rejected model;
+- `sat` after a rejected model;
+- `unknown` after a mismatched request, and after a silent refusal;
+- improper decisions filtered out;
+- variables observed from a callback.
+
+For each fact:
+
+- **P1, `inv()` at the end: established.**
+  - The shell is `Shell { live: Option<Box<Live>>, ghost frame, notifications, observed,
+    added, accepted }`. `Live` holds the glue, the theory state, the assignment mirror and a
+    `poisoned` flag.
+  - The type invariant says that if `live` is `Some`, then:
+    - the glue's `inv()` holds;
+    - the glue's frame equals the ghost frame;
+    - `emitted() == []`;
+    - the mirror's invariant holds;
+    - the `returned_clauses` equation below holds.
+  - Every trait method does the same steps in order:
+    1. swap the shell out (`take`);
+    2. `use_type_invariant`;
+    3. run the verified mirror update;
+    4. call the theory hook with `&glue` and `&mirror`;
+    5. apply the requests in `respond`;
+    6. write back a new `Shell`, whose invariant Verus checks.
+  - The driver calls `use_type_invariant` on the shell that
+    `disconnect_external_propagator` returns.
+  - The unwinding restriction never comes up.
+- **P2, `base` and `delivered`: established.** The shell's initial `external_clauses_added()`
+  is `[(frame_clause(frame), false)] ++ base`. The invariant keeps
+  `returned_clauses(added) == [frame_clause(frame)] ++ glue.base() ++ glue.delivered()`. Then:
+  - Sunstone's `added_grew` shows the initial sequence is a prefix of the final one;
+  - `returned_since` gives `solver.clauses() == base ++ delivered`;
+  - the injectivity of `frame_clause` gives back the frame.
+
+  `delivered()` is exactly what Sunstone received, because `respond` pulls each clause whole
+  with `next_lit` and the queue's `emitted()` is empty between callbacks.
+- **P2, `inputs`: established, provided they can be given as exec uids.** Only integer data
+  survives `solve` (see the next item). `inputs == view_all(sig0, assertions)`, and
+  `assertions` are exec `Term`s. So the frame can carry their uids, and the existing T-Y4
+  (`axiom_uid_injective`) gives back the same terms. That last step is not exercised, because
+  the toy's terms are uids. Even then, the `inputs` follow only once `sig0` does.
+- **P2, `sig0`: not established. This fact is what stops the work.**
+  - Sunstone relates the propagator it gives back to the one it was given only through the
+    four trait spec functions.
+  - `notifications_received` and `observed_variables` must be empty at connect, and
+    `accepted_model` is reset.
+  - `external_clauses_added` is the only one that keeps an arbitrary initial value, and it is
+    `Seq<(Seq<int>, bool)>`. So whatever must survive `solve` has to be encoded injectively
+    as integers.
+  - Ghost tokens do not help: an `InstanceId` (`Loc`) has no integer view.
+  - The prototype carries a toy `sig0: Seq<u64>` this way (`frame_clause`,
+    `lemma_frame_clause_injective`). The real `Sig` has no such encoding today.
+- **P3, `cb_decide`: established.**
+  - The assignment mirror is `Mirror { level, values: Vec<i32>, observed: Vec<bool> }`. Its
+    invariant is stated against `view_levels(notifications)`: every literal at level `k` has
+    `values[var] == ±(k+1)`, and the observed flags are exactly `observed_variables()`.
+  - `assign`, `new_level` and `backtrack` are verified. `backtrack` is the same full scan as
+    `CustomExternalPropagator::assignments` today.
+  - `may_decide` proves `cb_decide`'s ensures. A proposed decision that fails the check is
+    dropped.
+  - A level that would overflow `i32` kills the shell, and the driver then answers `unknown`.
+- **`wf()` of the requests: established.**
+  - `ToyInstance` and `ToySkolem` are never mutated, and they have type invariants.
+  - `ToyBuf` is mutated, and `ToyBuf::add` uses the swap-out pattern. Lending a field
+    directly fails with: "this function call takes a mutable reference to a field of a
+    datatype with a user-defined type invariant; thus, this function should be marked
+    `no_unwind`". Marking the hook `no_unwind` would be a trusted claim.
+- **`tracks(cache)`, literal part, and `lits_extend(b.lits(), cache.lits())`: established by
+  run-time checks.**
+  - A precondition that relates a request to the glue cannot be proved after unverified code
+    held the cache: the assertion fails, as expected.
+  - Instead, the glue keeps an exec mirror of its literal map (`var → uid`), and each request
+    carries the uid of each of its literals, tied to its ghost map by its type invariant.
+  - `push_checked` checks each literal: it either agrees with the mirror or extends it with a
+    new variable. On a mismatch it drops the clause and poisons the shell, and the driver then
+    answers `unknown`, never `sat`. Dropping a clause is sound for `unsat`.
+  - The cost is O(|clause|) per clause. In the real code, `CNFCache` already anchors `lits()`
+    to exec uids (`var_map_reverse`, `denotes_uid`, T-Y4).
+- **The signature preconditions: not established in the real code. They have the same cause as
+  `sig0`.** The preconditions are:
+  - `b.sig() == glue.sig()` for `push_buffered` and `push_proved`;
+  - `batch.sig_before() == glue.sig()` for `push_skolem_batch`;
+  - `cache.sig() == glue.sig()` in `tracks`.
+
+  The toy checks these at run time, by a prefix comparison of exec symbol lists. That works
+  only because the toy's signature is exec data. In Sundance every signature is ghost:
+  `sig0 = ctx_sig(ctx)` with `ctx_sig` uninterpreted, and `Sig` is a ghost field of `Glue`,
+  `CNFCache`, `ClauseBuf` and `SkolemBatch`. Verified code cannot check ghost provenance of a
+  value that unverified code hands it, so a request built from another cache or context
+  cannot be detected.
+- **Producer call-site obligations** (S3 at the producers, S6, S11, S12, `inst_pre`) are
+  unchanged. They are not part of the `push_*` list.
+
+**What would unblock it.** Both blocked facts need an anchor for the signature. The user
+decides which, if any:
+1. **For P2 only, an upstream Sunstone spec change.** For example, an associated ghost
+   `Frame` type on `ExternalPropagator`, kept by every method, with `solve` and `disconnect`
+   ensuring it is unchanged. This is clean and small in Sundance, but Sunstone is read-only
+   here.
+2. **For P2 only, a verified structural encoder of `Sig` into `Seq<int>`, with an
+   injectivity proof.** It adds no trust:
+   - vstd's `Set` and `Map` are finite, and `to_seq().to_set()` is the identity;
+   - `Sym` is characters and nats.
+
+   It covers about ten types: `IndexV`, `Sym`, `Sort`, `FunDecl`, `CtorDecl`, `DtFun`,
+   `DtSig`, `Map`, `Set` and `Sig`. Estimated at several hundred lines of proof. It does
+   nothing for the request preconditions.
+3. **For the request preconditions, the verified shell owns the cache, and the requests are
+   built inside the shell.**
+   - The unverified code returns raw descriptions (instances, conflicts, Skolemization
+     requests), and the verified shell builds the `Instance`, `ClauseBuf` and `SkolemBatch`
+     values against its own cache and signature.
+   - `tracks` and the signature equalities then become unary invariants of the live state.
+   - Today the callback code needs `&mut` access to the context and the cache, for example
+     to allocate terms and Tseitin variables, so this is a re-architecture of the callback
+     path beyond the split in item 3 of the design above.
+4. **An exec mirror of the signature, tied to `ctx_sig`.** This would need `ctx_sig` to be
+   computable from the exec `Context`, or a stronger input precondition. Both widen a
+   register item, which is not allowed without the user's approval.
+
+Items 1 or 2 settle P2, and item 3 or 4 is still needed for the signature preconditions.
+Without one of items 3 and 4, those preconditions stay reviewed (S3, S4), which B0 rules out.
+
+### Next steps after B0 (suggested 2026-12-18, to pick up in a later session)
+
+**Superseded on 2026-12-18 by decision 13** (after B0a's result): the signature is anchored
+with a spec constant, and the next step is B0e. The text below up to B0a's result is kept as
+the reasoning that led there.
+
+On 2026-12-18 the user said they prefer item 1 (the upstream frame) for P2. The suggestion
+below follows that preference. It was not formally decided.
+
+- **Items 1 and 2 both add no trust.** Sunstone would verify the upstream change, and Verus
+  would check the encoder. So the choice between them comes down to cost and ownership.
+- **Item 1 is preferred.** It is general, and on Sundance's side it shrinks to a few lines.
+  Item 2 is kept as a fallback.
+- **The real risk is the signature preconditions** (items 3 and 4), not P2. To add no trust,
+  that has to be item 3. Item 4 widens a register item.
+- **The order matters.** If item 3 turns out to be infeasible, Sunstone's `unsat` stays
+  outside the claim however P2 is solved. So item 3 is scoped first, before any work on P2.
+
+The steps, in order:
+
+1. **B0a. Scoping study of the ownership split (item 3).** This is a read-only survey, with no
+   code change.
+   - **List every place the callback path mutates the following:**
+     - the yaspar `Context`, for example term allocation in instantiation, the datatype
+       axioms, and the Skolem symbols;
+     - the `CNFCache`, for example Tseitin variables for new instances, and the NNF cache;
+     - anything else that feeds a `Sig` or a `LitMap` that a request records.
+
+     Start from `cadical_propagator.rs`, `quantifiers/`, `datatypes/`, `egraphs/` and
+     `arithmetic/nelsonoppen.rs`, and the verified producers in `src/verified/` (`instance.rs`,
+     `skolem.rs`, `clause_buf.rs`, the EUF conflict, `cnf_cache.rs`).
+   - **For each request kind** (an instance, an EUF conflict, a Skolem batch, an arithmetic
+     conflict, a buffered clause), record three things:
+     - which verified constructor builds it today;
+     - what that constructor needs `&mut` access to;
+     - which raw description the unverified code could return instead, so that the verified
+       shell builds the request against its own cache and signature.
+   - **Settle where the `Context` lives.** One option is that the shell owns the cache, and the
+     context stays outside the shell. Then the shell's signature is `sig0` plus the Skolem
+     constants it added itself, not `ctx_sig` of the current context. Check whether
+     `skolem_clauses` and `encode_input` can be restated that way (they relate
+     `ctx_sig(ctx)` to `cache.vsig()` today). The other option is that the shell also owns the
+     context, and the callback code reads it through `&`.
+   - **Look for read-only callback code** that needs `&` access to the shell's cache or
+     context.
+   - **Deliverable:** a written result in this section. It gives:
+     - the list above;
+     - a proposed split;
+     - an estimate of the change, in files and in lines;
+     - the expected cost at run time, measured under the zero-overhead rule by B8;
+     - a go or no-go for the ownership split.
+
+     The user decides.
+
+   **Result (2026-12-18): no-go for the ownership split as scoped. The user decides how to go
+   on.** It was a read-only survey, and no code changed.
+
+   Building the requests inside the verified shell does turn the frame facts (`tracks`,
+   `ss_ok`, the signature equalities, the translator's `tracks`) into unary invariants of the
+   live state. But it also moves every producer call to a verified call site. Then the
+   producers' own call-site obligations (S5, S6, S7, S8, S10, S13, S17 and S18) must be
+   proved. B0 assumed they would stay as they are. They are facts about the e-graph and the
+   term table, which unverified theory code builds and mutates through `&mut`. So item 3 works
+   only together with two more changes:
+   - the e-graph's registration, union and disequality paths, and the literal
+     classification of `process_assignment`, are verified;
+   - the shell owns the whole `SolverState`.
+
+   **What the callback path mutates.** This is for the verified configuration
+   (`--arithmetic internalincremental`, `lazy_dt`, no `--ddsmt`).
+   - **The `CNFCache`.** No unverified callback code mutates it directly. Every change is in
+     verified code: the producers below, `term_lits::make_eq` (from `explanation_lits` and
+     `push_merges`), and the hook `ss_insert_predecessor`. The unverified mutators are reached
+     only from tests or outside the verified configuration:
+     - `get_or_allocate_lit_for_term` (tests only);
+     - `SolverState`'s `CNFConversion` impl and the eager datatype axioms of `axioms.rs`, behind
+       `ss_unverified_side` and `ss_eager_ctor_selectors` (`requires false`);
+     - `lp.rs`'s `make_eq` (the other `--arithmetic` backends).
+   - **The `Context`** allocates terms in these places:
+     - in the producers;
+     - in `Instance::new` and `Skolemization::new`, both called from the unverified e-matching
+       in `instantiate_quantifiers` (`Skolemization::new` also interns the fresh names);
+     - in `term_of_lit`, which allocates negations. `get_term_from_lit` calls it, also for
+       debug output and `--trail-out`;
+     - in `Term::get_sort(&mut context)`, the sort check in e-matching.
+   - **The term table** changes only in `insert_predecessor` (`set_term`, `map_id`), which the
+     producers reach through `ss_insert_predecessor` (T-S2).
+   - **The e-graph**, with the verified `ProofForest` inside it, changes in these places:
+     - `process_assignment` (`assert_equal`, `assert_disequal`, `assert_distinct`);
+     - the Nelson–Oppen probe (speculative merges and backtracks);
+     - `notify_new_decision_level` and `notify_backtrack`;
+     - `drain_arithmetic_equalities`;
+     - registration through `insert_predecessor`.
+   - **Other unverified bookkeeping:**
+     - `term_constructors`, written directly by `process_assignment` and through the T-S2
+       hooks;
+     - `added_instantiations` and `quantifiers[i].skolemized`;
+     - `hash_at_level` and `current_hash`;
+     - `nelson_oppen_ineq_literals`;
+     - the statistics.
+
+   **The request kinds.** The last column lists the producer obligations that become proof
+   obligations in the shell.
+
+   | Request | Verified producer | Needs `&mut` to | Raw description | Obligations to prove |
+   |---|---|---|---|---|
+   | E-graph conflict (`process_assignment`, the probe) | `euf::conflict_clause` | `Context`, cache (`make_eq`) | the `EufConflict` (verified; `wf()` can be a type invariant) | S6 `slots_link` over the whole forest; S7 `claims_ok`; `pairs_ok`/`pair_ok` (each class has one sort) |
+   | Tester exclusion | `dt_lazy::tester_exclusion` | `Context`, cache, term table and e-graph (`ss_insert_predecessor`) | the uids of the two testers | S13 |
+   | Constructor–selector axiom | `dt_lazy::ctor_selector_axiom` | the same, and the T-S2 bookkeeping hooks | the tester's uid | S13. S11 becomes a run-time check |
+   | Arithmetic conflict (partial, final) | `ArithTranslator::check_partial`, `check_backend` | nothing (`&SolverState`). Only `push_merges`, from `drain_merges`, needs it, for `make_eq` | none: the shell owns the translator | S8b becomes an invariant and S8c a run-time check. S8d (each merge pair has one sort) is an e-graph fact |
+   | Trichotomy | `trichotomy::trichotomy_clause` | `Context`, cache, term table and e-graph | the two uids | S10 (S13 for both terms; the `Int` sort is already checked) |
+   | Occurs-check conflict | `dt_occurs::occurs_clause` | `Context`, cache | the cycle: parents, children, testers, and the `Link`s from `Egraph::explain_link` | S6 per link; `pairs_ok`; S13 (`eid_closed`) |
+   | Deferred split | `dt_lazy::deferred_split` | `Context`, cache, term table and e-graph | the uid | S13 (`stored_closed`) |
+   | Quantifier instance | `Instance::new`, `instance_clauses`, `instance_side` | `Context`, cache, term table and e-graph | the quantifier's uid, and the matched term uid of each binder | S17 (its term part is S13). S12 becomes automatic, and S11 a run-time check |
+   | Skolem batch | `Skolemization::new`, `skolem_clauses` | `Context` (fresh names), cache (`extend_sig`), term table and e-graph | the quantifier's uid | S18. S5 becomes provable if the shell owns the queue of pending Skolemizations |
+
+   **Where the `Context` lives: in the shell.**
+   - Keeping it outside does not work. Every producer allocates terms through `ss_parts` and
+     the hooks, and Skolem freshness (`interned(ctx)`, S5) is a fact about the `Context`'s
+     string table. `ss_ok` and `skolem_grows` could be restated against `sig0` plus the
+     shell's own Skolem constants, but the allocation would still have to happen in the shell.
+   - The shell in fact has to own the whole `SolverState`. The producers take
+     `&mut SolverState`, and `ss_insert_predecessor` writes the e-graph and the term table
+     together.
+   - The unverified theory code would get `&mut` only to the rest: the e-graph's search state
+     and the bookkeeping. That needs a split `SolverState`, with T-S1 and T-S2 restated over
+     the split, which is a register change.
+
+   **Read-only callback code.** `&` access is enough for:
+   - `sync_new_vars` and `add_lit_to_proof_tracer`;
+   - the decision heuristic and the occurs-check search;
+   - the probe's `value_of_root`;
+   - e-matching's term reads;
+   - debug output.
+
+   Two uses need a read-only variant: `get_sort(&mut context)` in e-matching, and
+   `get_term_from_lit`.
+
+   **Why it is a no-go.** The obligations in the last column rest on three facts about the
+   e-graph and the term table, which unverified code builds:
+   - **F1:** every term with an e-graph id, a literal or a model variable is a closed term of
+     the fragment (S10, S13, S17, S18);
+   - **F2:** every e-graph slot matches its term (S6);
+   - **F3:** the disequality claims are true, and every e-graph class has one sort (S7,
+     `eq_ok`, S8d).
+
+   `insert_predecessor` and `build_pattern_tree` establish F1 and F2. `process_assignment`,
+   `find_if_eq_diseq` and the e-graph's assertion and union code establish F3. A verified call
+   site can rely on these facts in only two ways:
+   - **(a) They are invariants of a structure that only verified code mutates.**
+     - This means verifying those paths of `solver_state.rs` and `egraphs/basic/egraph.rs`.
+     - The shell must also own the e-graph, and the theory code reaches it only through
+       verified methods.
+     - F1–F3 mention the viewing signature. So while unverified code holds the e-graph by
+       `&mut`, B0's signature-identity problem comes back for the e-graph.
+   - **(b) They are checked at run time.** This is cheap for only some of them:
+     - S11, S8c and the per-pair sort checks are O(1);
+     - closedness (F1) is O(|t|) per new term, with memoization;
+     - `slots_link` (F2) quantifies over the whole forest. A per-conflict check would mean
+       re-proving the e-graph lemmas from a local premise.
+
+   **Estimate of item 3 with (a).** About 5,000–8,000 lines changed or added, in about 15
+   files. The size is that of phases 4 and 6 of `VERIFICATION_PLAN.md` together (L–XL):
+   - the shell and the driver (B0's toy needed 2,100 lines);
+   - most of `cadical_propagator.rs` (1,156 lines);
+   - about 450 lines of `solver_state.rs` moved into `verus!`: `insert_predecessor`, the
+     pattern and quantifier registration, `process_assignment` and `find_if_eq_diseq`;
+   - most of `egraph.rs` (1,469 lines): registration, assertions, union and backtracking;
+   - `quantifiers/quantifier.rs`, where e-matching returns descriptions;
+   - `cdcl.rs` and `main.rs`, for the ownership;
+   - T-S1 and T-S2, restated over a split `SolverState`.
+
+   **Expected cost at run time.** The swap-out pattern and the requests cost little, since the
+   requests are the buffers built today. Two risks remain open:
+   - building `Instance` and `Skolemization` values in the shell, at materialization, changes
+     the order in which terms and names are allocated, so the search can change;
+   - verifying `egraph.rs` may force changes to its data structures (its hash maps,
+     `bimap`). B8 would measure them under the zero-overhead rule.
+
+   **A cheaper alternative, which changes the register.** Both B0 blockers come from one gap:
+   every `Sig` is ghost and unanchored. The fix would be a spec constant for the input
+   signature (e.g. `uninterp spec fn input_sig() -> Sig`), plus a type invariant on every
+   object that carries a signature: its signature is `input_sig()` extended by the Skolem
+   constants in an exec list it holds. Then:
+   - **P2's `sig0`** holds of the shell that Sunstone returns, by `use_type_invariant`. No
+     upstream change is needed, so neither B0b nor B0d is.
+   - **The `inputs`** follow by comparing the returned glue's assertion handles with the
+     driver's copy (T-Y4).
+   - **The signature preconditions of `push_*`** become an exec comparison of two Skolem lists,
+     O(number of Skolem constants), as in B0's toy. B0's run-time check covers the literal
+     part.
+   - **The producers stay at unverified call sites**, so S5–S18 stay as they are on CaDiCaL,
+     as B0 assumed.
+
+   The price is one trusted fact: the one `Context` of the run has `ctx_sig == input_sig()`.
+   - It is required at `CNFCache::new_for` and `Glue::new`, which `SolverState::new` and
+     `main` call.
+   - T-Y4 already assumes the single `Context`. This states the same assumption for
+     signatures, so it widens T-Y4 (or adds a T-Y entry). B0's rules need the user's approval
+     for that.
+   - The type invariant on the cache's signature part meets the unwinding restriction only in
+     `extend_sig` (once per Skolemization), where the swap-out pattern works.
+
+   Estimate: B0's design against the real types, about 2,000–3,000 lines, then B1–B4 as
+   planned. A prototype like B0c would confirm it.
+
+   **For the user to decide:**
+   1. Item 3 at full scope: verify the e-graph registration and the literal classification.
+      L–XL, then B0c.
+   2. The signature constant above: a register change, then a prototype in place of B0b–B0d.
+   3. Stop part B here: Sunstone stays an opt-in backend outside the claim.
+
+   The recommendation is option 2. It is the smallest change that settles both P2 and the
+   `push_*` preconditions, and its one trusted fact restates what T-Y4 already assumes.
+
+   **The user chose option 2 on 2026-12-18** (§2, decision 13). B0b–B0d below are not
+   pursued; B0e replaces them.
+2. **B0b. Propose the upstream frame (item 1). Not pursued (decision 13).** It was a proposal
+   for Sunstone's maintainers: an associated `type Frame` on `ExternalPropagator`, with a
+   `spec fn frame`, kept by every trait method and by `Solver::solve`. With the signature
+   constant of B0e, P2 needs no frame. The idea can still be offered upstream later, as a
+   general improvement, if the user wants.
+3. **B0c. A second prototype of the ownership split. Not pursued (decision 13).** B0a found
+   the ownership split infeasible at a reasonable size.
+4. **B0d. A structural encoder of `Sig` into `Seq<int>`. Not pursued (decision 13).** B0e's
+   signature constant makes it unnecessary for P2, and it never helped with the `push_*`
+   preconditions.
+5. **B0e. Prototype: anchor the signature with a spec constant (option 2 of B0a).** This step
+   starts in a fresh session.
+   - **The register text comes first** (decision 13). Draft the T-Y4 extension (or a new T-Y
+     entry), and show the user its exact text before any code relies on it. Its substance:
+     - `input_sig()` is an uninterpreted spec constant;
+     - `CNFCache::new_for(ctx)` and `Glue::new(ctx, …)` require `ctx_sig(ctx) ==
+       input_sig()`. Their unverified callers (`SolverState::new`, `main`) pass the run's one
+       `Context`, the one that typechecked the input;
+     - the argument: `input_sig()` is unconstrained, so it can stand for the signature of
+       that `Context`. The obligation is that no other `Context` reaches these constructors.
+       That is T-Y4's existing single-`Context` assumption, stated for signatures.
+   - **The anchor** (in `src/verified/`, on a new branch, e.g. `bfj/sunstone-anchor`):
+     - **A spec function** `sig_ext(base, syms)`: `base` extended by Skolem constants, and the
+       lemmas that `extend_sig` needs (it extends `sig_ext(input_sig(), syms)` by appending to
+       `syms`).
+     - **A small immutable type** with a Verus type invariant. A suggested name is `SigAnchor`.
+       It holds an exec list of the Skolem constants (their names and sorts, or their constant
+       terms) and a ghost `Sig`, and its invariant is `sig == sig_ext(input_sig(), syms@)`.
+       It is never mutated after it is built, so the unwinding restriction does not apply. Only
+       `CNFCache::extend_sig` replaces it, by building a new one.
+     - **The objects whose signature `push_*` reads** keep a `SigAnchor`, and their ghost
+       signature becomes the anchor's: `CNFCache` (`sig` and `vsig`), `ClauseBuf`
+       (`ClauseBuf::new(cache)` copies the cache's anchor), `SkolemBatch` (`sig_before` and
+       `sig2`), and `Glue` (`sig`; `sig0` becomes `input_sig()`). The other types keep their
+       ghost signatures, because the producers stay at unverified call sites (S3 at the
+       producers, and S5–S18, are unchanged).
+     - **An exec comparison** of two anchors (lists of the same length, element by element:
+       `str_eq`, T-Y4, and hash-consed sorts). It proves the ghost signatures equal.
+   - **The shell**, against the real types. Restore B0's toy shell, which the user moved out of
+     the tree, and replace the toy glue with the real `Glue`:
+     - **`push_checked`** for a `ClauseBuf` and for a `SkolemBatch`. It compares the request's
+       anchor with the glue's, and checks each literal against an exec mirror of the literal
+       map (`var → uid`, tied to `CNFCache`'s `var_map_reverse` and `denotes_uid`, T-Y4), as
+       in B0. A mismatch drops the request and poisons the shell, so the driver answers
+       `unknown`.
+     - **`ClauseBuf::proved()[j]`** must be known of a buffer that unverified code hands over.
+       A suggested way: an exec flag that `extend_unproved` clears, with a type invariant (or
+       the anchor's) saying that if it is set, every clause is proved.
+     - **P2:** the shell's type invariant gives `glue.sig0() == input_sig()` on the shell
+       Sunstone returns. The `inputs` follow by comparing the returned glue's assertion handles
+       with the driver's copy (T-Y4). `base` and `delivered` go through
+       `external_clauses_added`, as in B0.
+     - **The real `sunstone::Solver`**, with an unverified stub hook that calls one real
+       producer (an e-graph conflict or an instance) and one `skolem_clauses`, and returns the
+       requests.
+   - **Cost.** The CaDiCaL path uses these types too:
+     - measure what the anchor adds: a list copy per `ClauseBuf::new` and a comparison per
+       push. If the copies matter, share the list (e.g. `Rc`);
+     - `cargo verus verify` and the unit tests must still pass on the CaDiCaL path;
+     - B8 does the full benchmark.
+   - **Deliverable:** a written result here, with how each of P1–P3 and each `push_*`
+     precondition is established. The register text goes in `VERIFICATION_PLAN.md` once the
+     user has approved it.
+   - **Exit:** either everything is established, with no trust beyond the approved register
+     text, and B1 starts; or the work stops and goes to the user, as in B0. Commits only when
+     the user asks.
+
+Where the B0 prototype is now: the user moved it out of the tree on 2026-12-18, and back to
+`verification/sunstone-proto` the same day (untracked; `Cargo.toml`, `src/lib.rs`,
+`src/proto.rs`, `src/theory.rs`). It is back in the root `Cargo.toml`'s workspace `members`,
+and it verifies as in B0 (68 verified, 0 errors; 11 tests pass). B0e starts from these files.
+
+#### B0e result (2026-12-18): go
+
+**Everything is established, with no trust beyond the approved T-Y4 text.** The anchor is in
+`src/verified/` on the branch `bfj/sunstone-anchor` (uncommitted). The shell against the real
+types is in the scratch crate `verification/sunstone-proto` (`src/real.rs`, verified;
+`src/real_theory.rs`, the unverified theory and the tests).
+
+- **Verification:** Sundance's library verifies with 946 items (867 before), 0 errors. The
+  prototype crate verifies with 99 items (B0's 68, plus 31 for the real-type shell), 0 errors.
+  Its only `external_body` items are the five theory hooks and `make_theory`, which claim
+  nothing. The only axiom it calls is T-Y4's `axiom_uid_injective`.
+- **Tests:** clippy is clean, and Sundance's 318 unit tests pass. The prototype's 17 tests pass:
+  B0's 11, and 6 on the real `sunstone::Solver` with Sundance's real front end
+  (`Glue::new`, `encode_input`, `side_constraints`) and producers:
+  - an EUF conflict (`a = b`, `b = c`, `a ≠ c` over an uninterpreted sort) is `unsat` through
+    `process_assignment`'s conflict buffer, and `sat` without the e-graph;
+  - `∃x. p(x) ∧ ¬p(x)` is `unsat` through `Skolemization::new` and `skolem_clauses`, and
+    `sat` without them;
+  - `(assert p)` is `sat`;
+  - a buffer built against a second `CNFCache` (`[¬v]` with `v` standing for `false` there, but
+    for `p` in the solver's cache) is refused, and the answer is `unknown`, not `unsat`.
+
+**The anchor** (`src/verified/sig_anchor.rs`, `yaspar_spec.rs`):
+- `input_sig()` is the uninterpreted spec constant of the approved T-Y4 text.
+  `CNFCache::new_for` and `Glue::new` require `ctx_sig(ctx) == input_sig()`.
+- `sig_ext(base, entries)` is `skolem_sig` over a list of `(name, sort)` entries, with the
+  lemmas `extend_sig` needs (`lemma_sig_ext_append`, `lemma_sig_ext_extends`,
+  `lemma_skolem_sig_sorts`).
+- `SigAnchor` holds the exec list of Skolem constants (`Vec<(Str, YSort)>`). It is never
+  mutated: `extend` builds a new one. Its type invariant is that the names are pairwise
+  distinct, and `sig()` is `sig_ext(input_sig(), entries)`. `same` compares two lists element by
+  element with `str_eq` and `sort_eq` (T-Y4) and ensures equal signatures.
+- `CNFCache`, `ClauseBuf`, `SkolemBatch` (`before`, and `rest`'s anchor for `sig2`) and `Glue`
+  hold an `Rc<SigAnchor>`, and their invariants tie their ghost signatures to it.
+  `Glue::inv()` now also says `sig0 == input_sig()`. `Skolemization::wf` records the exec
+  entries of its constants, so that `skolem_clauses` can call `extend_sig` with them.
+- S3 now reads `cache.sig() == input_sig()` (`VERIFICATION_PLAN.md`).
+
+**P1–P3:**
+- **P1, the glue invariant at the end:** as in B0. The shell's type invariant (`live_ok`)
+  holds `glue.inv()`, `emitted` empty, and `returned_clauses(external_clauses_added()) ==
+  base ++ delivered`. `solve_real` reads it back from the shell that
+  `disconnect_external_propagator` returns.
+- **P2, the frame:** no frame clause is needed.
+  - `sig0 == input_sig()` is part of `Glue::inv()`.
+  - `inputs`: `Glue::assertions()` ensures `inputs() == view_all(input_sig(), assertions)`.
+    The driver keeps a copy of the assertion handles before `solve()` and compares uids with
+    the returned glue's (`same_terms`, `axiom_uid_injective`, T-Y4). A mismatch gives
+    `unknown`.
+  - `base`: not needed. `solver.clauses()` is `glue.base() ++ delivered` of the returned glue,
+    directly from `returned_clauses` (P1), and the new `Glue::lemma_unsat_delivered` turns
+    `prop_unsat(base ++ delivered)` into `unsat_sound(sig0, inputs)` for whatever `base` the
+    returned glue has.
+- **P3, the decisions:** B0's assignment `Mirror`, unchanged.
+
+**The `push_*` preconditions.** The shell pushes through three new `Glue` methods,
+`push_buf_lits`, `push_skolem_batch_lits` and `push_valid_lits`. They take the literal map as
+a ghost argument checked by the shell, instead of `tracks(cache)`:
+- **`wf()` of the request: type invariants.**
+  - `SkolemBatch` is never mutated after `skolem_clauses` builds it, so `wf()` is its type
+    invariant.
+  - `ClauseBuf` is mutated. It is now a wrapper around its old fields (`BufParts`) with
+    `wf()` as its type invariant. Each of its six mutators uses B0's swap-out pattern
+    (`take_parts`): it swaps the parts out for an empty buffer with the same snapshot,
+    changes them, and writes a new buffer back. The verified bodies are unchanged.
+  - Both invariants hold as long as each constructor's and mutator's preconditions hold at
+    its unverified call sites. These are the producer obligations S3 and S5–S18, unchanged.
+    What S2 says by review (requests are not mutated outside their methods) is now checked
+    for these two types.
+- **No hypotheses (`hyps() == []`) and every clause proved (`proved()[j]`):** exec flags of
+  `ClauseBuf`. `no_hyps` is set by `new` and clear for `new_with_hyps`; `all_proved` is set by
+  both constructors and cleared by the unproved pushes (and by `extend_guarded` from a buffer
+  whose flag is clear). The shell refuses a buffer if either flag is clear.
+- **The signature equalities** (`b.sig() == glue.sig()`, `glue.sig() == batch.sig_before()`):
+  `SigAnchor::same` on the request's anchor and the glue's.
+- **The literal part of `tracks(cache)`** (`agree_on`, `lits_extend`, `lits_wf`,
+  `lits_ok`): run-time checks, as in B0, against an exec literal mirror (`LitMirror`,
+  `var → uid`).
+  - A `describing` `CNFCache` records, per variable, the uid of the term it was allocated
+    for (`alloc`). Its invariant ties each to the literal map (`var_is`). Buffers made from a
+    describing cache record the uids of each proved clause's literals (`describe`), and
+    `SkolemBatch` records them for its guarded clause.
+  - **Finding:** the mirror cannot use `var_map_reverse`. It is re-pointed to equivalent
+    terms, so its uid is not the one the variable's literal-map entry was made from. The exact
+    allocation uids are needed.
+  - The shell checks each literal's uid against the mirror, or extends the mirror with a
+    variable the glue does not have yet. Agreement at the clause's variables is enough, by
+    locality (`lemma_valid_agree`, `lemma_skolem_cond_agree`).
+  - The CaDiCaL path leaves `describing` off and pays nothing for it.
+- **A failed check poisons the shell.** It drops that request and every later one, and the
+  driver answers `unknown`, never `sat`. This replaces B0's per-clause drop: it is simpler, and
+  dropping clauses is sound for `unsat`.
+- **Before `solve()`:** the new `Glue::add_buffered_sunstone` gives a buffered clause to
+  `sunstone::Solver::add_clause`, with `solver.clauses() == glue.base()` as the loop
+  invariant. On this backend S4 is proved. The driver's own precondition, `glue.tracks(cache)`
+  with `sig() == sig0()` before `solve()`, is what `main` establishes today (S3).
+
+**Cost on the CaDiCaL path:** none measurable. On the 485 files of `tests/regression/smt_files`
+(release builds, `--no-default-features`, best of 3 per file, the anchored build against
+`HEAD`), every answer is the same. The 472 files that both builds answer (the other 13 end
+the same way on both, in an error or the 20 s timeout) take 25.94 s before and 25.98 s after
+(+0.13%, within noise; per file from −0.6% to +1.3% on the largest ones). The anchor adds one
+`Rc` clone per `ClauseBuf` and per `take_parts` swap, and the run-time checks, the comparisons
+and the descriptions run only on the Sunstone path. B8 does the full benchmark.
+
+**For B1:** the driver and the shell of `real.rs` are the starting point. What is left is the
+real callback code (the push-request split of B1, with the cache made `describing` on the
+Sunstone path), the proof tracer, and the stats.
+
 
 ### B1. A verified driver on Sunstone's API, replacing `run_sunstone`
 
@@ -1052,7 +1615,11 @@ the glue built by `Glue::new`.
 
     `lrat.rs`, Sunstone's unverified LRAT writer, is not on Sundance's path.
   - Add nothing else (B0's rule). The only exception is an entry the user explicitly approved
-    after seeing B0's result, worded as they approved it.
+    after seeing B0's result, worded as they approved it. Decision 13's signature anchor is
+    such an entry: the T-Y4 extension, worded as approved in B0e.
+  - **S3:** its push-side part (`tracks(cache)` and the signature equalities at `push_*`) is
+    no longer needed for the default configuration, because the shell checks it at run time
+    against the anchor (B0e). Its producer-side part stays, as do S5–S18.
 - **Existing items:**
   - **S4:** no longer needed for the default configuration, because the driver discharges it.
     It stays for the `cadical` and MiniSat paths.
@@ -1108,6 +1675,8 @@ the glue built by `Glue::new`.
 - **Part A:** A0 → A1 → A2 with A3 (they compile together) → A4 → A5 → A6 → A7 → A8.
 - **Part B:**
   - **B0 comes first, right after A9.** It gates the rest of part B.
+  - After B0's stop: B0a (scoping, done: a no-go) → user decision (decision 13) → B0e (the
+    signature-anchor prototype). B0b–B0d are not pursued.
   - Then B1 → B2 → B4 → B5 → B6 → B7 → B8.
   - B3 is independent, and is done after B0.
 - **Natural checkpoints:**
@@ -1117,7 +1686,12 @@ the glue built by `Glue::new`.
   4. A5: verification passes, and the T-C2 register text.
   5. A6.
   6. The A7 report.
-  7. **The B0 result: go, or stop and decide.**
+  7. **The B0 result: go, or stop and decide.** Stopped on 2026-12-17, on the signature
+     anchor (see the result at the end of B0).
+  7a. The B0a result: is the ownership split feasible? Done on 2026-12-18: a no-go as scoped,
+      with three options for the user (see B0a's result).
+  7b. The register text for the signature anchor (approved by the user), then the B0e result:
+      go, or stop and decide. Done on 2026-12-18: a go (see B0e's result).
   8. B1–B4: Sunstone's `unsat` is in the claim.
   9. B5: Sunstone is the default.
   10. B6.
@@ -1129,7 +1703,25 @@ the glue built by `Glue::new`.
   - the swap-out pattern does not get past the unwinding restriction;
   - a `push_*` precondition cannot be machine-checked. `tracks(cache)` is the most likely one.
 
-  There is no fallback to a reviewed argument.
+  B0 stopped on the second condition. The literal part of `tracks(cache)` is checked at run
+  time. The signature equalities, and P2's `sig0`, need an anchor for the signature (B0's
+  result).
+- **The ownership split (B0a)** is not pursued. B0a found it infeasible as scoped: moving the
+  producers into the shell also makes their call-site obligations (S5–S18) proof obligations
+  about the unverified e-graph and term registration.
+- **The signature anchor (B0e)** is now the main risk of part B. Three things can go wrong:
+  - the anchor may not fit the real types without a type invariant on a mutated value (the
+    unwinding restriction);
+  - `ClauseBuf::proved` may not be knowable of a buffer that unverified code hands over;
+  - copying and comparing the Skolem lists may cost too much on the CaDiCaL path.
+
+  If any of these happens, the work stops and goes to the user. The one trusted fact it adds
+  (decision 13) needs the user's approval of its exact text. There is no fallback to a reviewed
+  argument.
+
+  None of the three happened (B0e's result): `ClauseBuf` takes a type invariant with the
+  swap-out pattern, its `proved` flags are known through an exec flag, and the lists are shared
+  (`Rc`) and compared only on the Sunstone path.
 - **Restructuring the callback code** (B1) to use push requests instead of direct pushes
   touches every theory path. It must keep the clause order, and it is benchmarked.
 - **CI and the path dependency.** From A1 on, Sunstone is a non-optional path dependency, so

@@ -71,6 +71,8 @@ use sundance_spec::top::*;
 use sundance_spec::tseitin::*;
 #[cfg(verus_only)]
 use sundance_spec::typing::lemma_sort_of_extends;
+use crate::verified::sig_anchor::SigAnchor;
+use std::rc::Rc;
 use vstd::prelude::*;
 use yaspar_ir::ast::{Context, Term};
 
@@ -99,6 +101,8 @@ pub struct Glue {
     strs: Ghost<Set<Seq<char>>>,
     /// The clauses given to CaDiCaL directly (`added(s)`).
     base: Ghost<Seq<Clause>>,
+    /// `sig`, as exec data.
+    anchor: Rc<SigAnchor>,
 }
 
 impl Glue {
@@ -147,6 +151,37 @@ impl Glue {
         &&& self.input.proved_from(0)
         &&& self.buf_ok(&self.side)
         &&& self.side.proved_from(0)
+        &&& self.sig0@ == input_sig()
+        &&& self.sig@ == self.anchor.sig()
+    }
+
+    /// The current signature, as exec data.
+    pub fn anchor(&self) -> (r: &SigAnchor)
+        requires
+            self.inv(),
+        ensures
+            r.sig() == self.sig(),
+    {
+        &self.anchor
+    }
+
+    /// Every variable stands for a closed, well-sorted formula of the current signature.
+    pub proof fn lemma_lits_wf(&self)
+        requires
+            self.inv(),
+        ensures
+            lits_wf(self.sig(), self.lits()),
+            wf_sig(self.sig()),
+    {
+    }
+
+    /// The input signature is the anchored one (T-Y4).
+    pub proof fn lemma_sig0(&self)
+        requires
+            self.inv(),
+        ensures
+            self.sig0() == input_sig(),
+    {
     }
 
     /// `b` collects clauses entailed by the input, under an older snapshot of the cache. The
@@ -202,8 +237,11 @@ impl Glue {
     /// `cache.sig() == cache.vsig() == ctx_sig(ctx)` holds because `SolverState::new` builds the
     /// cache with `CNFCache::new_for(ctx)`, nothing changes its signatures before `solve()`, and
     /// the `Context` declares nothing after typechecking.
+    ///
+    /// `ctx` is the run's one `Context`, whose signature `input_sig()` stands for (T-Y4).
     pub fn new(ctx: &Context, cache: &CNFCache, fs: Vec<Term>) -> (r: Self)
         requires
+            ctx_sig(*ctx) == input_sig(),
             input_ok(*ctx, fs@),
             cache.inv(),
             cache.sig() == ctx_sig(*ctx),
@@ -234,6 +272,7 @@ impl Glue {
             lits: Ghost(cache.lits()),
             strs: Ghost(interned(*ctx)),
             base: Ghost(Seq::empty()),
+            anchor: cache.anchor(),
         };
         proof {
             cache.lemma_inv_lits_wf();
@@ -253,7 +292,7 @@ impl Glue {
 
     /// Refresh the `lits` snapshot from the cache (ghost only).
     #[inline(always)]
-    fn sync(&mut self, cache: &CNFCache)
+    pub fn sync(&mut self, cache: &CNFCache)
         requires
             old(self).inv(),
             old(self).tracks(cache),
@@ -299,6 +338,8 @@ impl Glue {
             old(self).side.sig() == old(self).sig0(),
             old(self).side.tracks(cache),
             old(self).side.proved_from(0),
+            old(self).sig0@ == input_sig(),
+            old(self).sig@ == old(self).anchor.sig(),
         ensures
             final(self).inv(),
             final(self).same_top(*old(self)),
@@ -793,6 +834,7 @@ impl Glue {
         self.sig = Ghost(sig2);
         self.lits = Ghost(lits2);
         self.strs = Ghost(batch.strs2());
+        self.anchor = batch.anchor_after();
         proof {
             // The buffered input clauses are unchanged; they are read only before `solve()`.
             lemma_lits_extend_trans(self.input.lits(), old(self).lits@, lits2);
@@ -847,6 +889,345 @@ impl Glue {
         }
     }
 
+    // ---------------------------------------------------------------------------------
+    // The Sunstone backend
+    // ---------------------------------------------------------------------------------
+
+    /// The input assertions, for comparing two glues' inputs (`term_uid`, T-Y4).
+    pub fn assertions(&self) -> (r: &Vec<Term>)
+        requires
+            self.inv(),
+        ensures
+            self.inputs() == view_all(input_sig(), r@),
+    {
+        &self.assertions
+    }
+
+    /// `add_buffered` for Sunstone: give buffered clause `j` to the solver `s`, before `solve()`.
+    pub fn add_buffered_sunstone<P: sunstone::ExternalPropagator>(
+        &mut self,
+        s: &mut sunstone::Solver<P>,
+        cache: &CNFCache,
+        side: bool,
+        j: usize,
+    )
+        requires
+            old(self).inv(),
+            old(self).tracks(cache),
+            old(self).sig() == old(self).sig0(),
+            old(s).solver_invariant(),
+            old(s).clauses() == old(self).base(),
+            j < (if side { old(self).side_buf().view().len() } else { old(self).input_buf().view().len() }),
+        ensures
+            final(self).inv(),
+            final(self).same_top(*old(self)),
+            final(self).same_bufs(*old(self)),
+            final(self).tracks(cache),
+            final(self).queue() == old(self).queue(),
+            final(s).solver_invariant(),
+            final(s).clauses() == final(self).base(),
+            final(s).assumptions() == old(s).assumptions(),
+            final(s).is_external_propagator_connected() == old(s).is_external_propagator_connected(),
+            ipasir_spec::protocol::transition(
+                old(s).control(),
+                ipasir_spec::protocol::Event::AddClause,
+                final(s).control(),
+            ),
+    {
+        self.sync(cache);
+        let ghost b = if side { self.side } else { self.input };
+        let ghost cl = clause_of(b.view()[j as int]@);
+        let ghost db = self.db();
+        let ghost base = self.base@;
+        let ghost queued = self.queue.queued();
+        proof {
+            assert(b.proved()[j as int]);
+            b.lemma_proved(j as int);
+            lemma_entailed_extend(self.sig@, self.inputs@, b.lits(), self.lits@, cl);
+            lemma_clause_lits_ok(cache, b.view()[j as int]@);
+            lemma_add_entailed(self.sig0@, self.inputs@, self.sig@, self.lits@, db, cl);
+            assert(cl =~= ipasir_spec::satisfiability::view_clause(b.view()[j as int]@));
+        }
+        if side {
+            s.add_clause(self.side.get(j).as_slice());
+        } else {
+            s.add_clause(self.input.get(j).as_slice());
+        }
+        self.base = Ghost(base.push(cl));
+        proof {
+            lemma_reorder_base_push(self.sig0@, self.inputs@, self.sig@, self.lits@, base, queued, cl);
+            assert(self.db() =~= base.push(cl) + queued);
+        }
+    }
+
+    /// The `unsat` exit for Sunstone: if the base plus the delivered clauses are
+    /// propositionally unsatisfiable, the input is unsatisfiable.
+    pub proof fn lemma_unsat_delivered(&self)
+        requires
+            self.inv(),
+            prop_unsat(self.base() + self.queue().delivered()),
+        ensures
+            unsat_sound(self.sig0(), self.inputs(), SolveResult::Unsat),
+    {
+        self.queue.lemma_unsat_transfer(self.base@);
+        theorem_top_level_unsat(self.sig0@, self.inputs@, self.ghost());
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Pushes against a checked literal map (the Sunstone shell)
+    // ---------------------------------------------------------------------------------
+
+    /// Queue a clause that is valid under `lits2`: an extension of the glue's literal map that
+    /// the caller checked at the clause's variables. The glue's map becomes `lits2`. This is the
+    /// endpoint of the verified Sunstone shell, which cannot rely on `tracks(cache)` because
+    /// unverified code holds the cache between its steps.
+    pub fn push_valid_lits(&mut self, lits2: Ghost<LitMap>, c: Vec<i32>)
+        requires
+            old(self).inv(),
+            lits_extend(old(self).lits(), lits2@),
+            lits_wf(old(self).sig(), lits2@),
+            valid_clause(old(self).sig(), lits2@, clause_of(c@)),
+            lits_ok(c@),
+        ensures
+            final(self).inv(),
+            final(self).same_top(*old(self)),
+            final(self).base() == old(self).base(),
+            final(self).lits() == lits2@,
+            final(self).queue().queued() == old(self).queue().queued().push(clause_of(c@)),
+            final(self).queue().delivered() == old(self).queue().delivered(),
+            final(self).queue().emitted() == old(self).queue().emitted(),
+    {
+        let ghost lits = self.lits@;
+        proof {
+            lemma_extend_lits(self.sig0@, self.inputs@, self.sig@, lits, lits2@, self.db());
+            lemma_lits_extend_trans(self.input.lits(), lits, lits2@);
+            lemma_lits_extend_trans(self.side.lits(), lits, lits2@);
+        }
+        self.lits = lits2;
+        let ghost db = self.db();
+        proof {
+            lemma_add_valid(self.sig0@, self.inputs@, self.sig@, self.lits@, db, clause_of(c@));
+        }
+        self.queue.push(c);
+        proof {
+            assert(self.db() =~= db.push(clause_of(c@)));
+        }
+    }
+
+    /// Queue clause `j` of a buffer of proved clauses without hypotheses, checked against
+    /// `lits2` at the clause's variables (see [`Glue::push_valid_lits`]).
+    pub fn push_buf_lits(&mut self, lits2: Ghost<LitMap>, b: &ClauseBuf, j: usize)
+        requires
+            old(self).inv(),
+            b.wf(),
+            b.hyps() == Seq::<STerm>::empty(),
+            b.sig() == old(self).sig(),
+            j < b.view().len(),
+            b.proved()[j as int],
+            agree_on(b.lits(), lits2@, clause_of(b.view()[j as int]@)),
+            lits_extend(old(self).lits(), lits2@),
+            lits_wf(old(self).sig(), lits2@),
+            lits_ok(b.view()[j as int]@),
+        ensures
+            final(self).inv(),
+            final(self).same_top(*old(self)),
+            final(self).base() == old(self).base(),
+            final(self).lits() == lits2@,
+            final(self).queue().queued() == old(self).queue().queued().push(
+                clause_of(b.view()[j as int]@),
+            ),
+            final(self).queue().delivered() == old(self).queue().delivered(),
+            final(self).queue().emitted() == old(self).queue().emitted(),
+    {
+        let c = b.get(j).clone();
+        let ghost cl = clause_of(c@);
+        proof {
+            b.lemma_proved(j as int);
+            lemma_entailed_empty_valid(self.sig@, b.lits(), cl);
+            lemma_valid_agree(self.sig@, b.lits(), lits2@, cl);
+        }
+        self.push_valid_lits(lits2, c);
+    }
+
+    /// Queue a clause whose soundness the database already covers, under the glue's own map
+    /// (the checked-map counterpart of `push_covered`).
+    #[allow(unused_variables)]
+    fn push_covered_lits(&mut self, c: Vec<i32>, cs: Ghost<Seq<Clause>>)
+        requires
+            old(self).inv(),
+            lits_ok(c@),
+            clause_mapped(old(self).lits(), clause_of(c@)),
+            cs@.contains(clause_of(c@)),
+            db_sound(
+                old(self).sig0(),
+                old(self).inputs(),
+                old(self).sig(),
+                old(self).lits(),
+                old(self).db() + cs@,
+            ),
+        ensures
+            final(self).inv(),
+            final(self).same_top(*old(self)),
+            final(self).base() == old(self).base(),
+            final(self).lits() == old(self).lits(),
+            final(self).queue().queued() == old(self).queue().queued().push(clause_of(c@)),
+            final(self).queue().delivered() == old(self).queue().delivered(),
+            final(self).queue().emitted() == old(self).queue().emitted(),
+            db_sound(
+                final(self).sig0(),
+                final(self).inputs(),
+                final(self).sig(),
+                final(self).lits(),
+                final(self).db() + cs@,
+            ),
+    {
+        let ghost db = self.db();
+        let ghost cl = clause_of(c@);
+        proof {
+            lemma_sub_covered(self.sig0@, self.inputs@, self.sig@, self.lits@, db, cs@, cl);
+        }
+        self.queue.push(c);
+        proof {
+            assert(self.db() =~= db.push(cl));
+            lemma_covered_push(self.sig0@, self.inputs@, self.sig@, self.lits@, db, cs@, cl);
+        }
+    }
+
+    /// The Skolemization choke point against a checked literal map: `lits2` extends the glue's
+    /// map and agrees with the batch's at the variables of each of its clauses. Otherwise as
+    /// [`Glue::push_skolem_batch`].
+    pub fn push_skolem_batch_lits(&mut self, lits2: Ghost<LitMap>, batch: &SkolemBatch)
+        requires
+            old(self).inv(),
+            batch.wf(),
+            old(self).sig() == batch.sig_before(),
+            lits_extend(old(self).lits(), lits2@),
+            lits_wf(batch.sig2(), lits2@),
+            agree_on(batch.lits(), lits2@, clause_of(batch.top_clause())),
+            lits_ok(batch.top_clause()),
+            forall|k: int| #![trigger batch.rest_clauses()[k]]
+                0 <= k < batch.rest_clauses().len() ==> agree_on(
+                    batch.rest_lits(),
+                    lits2@,
+                    clause_of(batch.rest_clauses()[k]),
+                ) && lits_ok(batch.rest_clauses()[k]),
+        ensures
+            final(self).inv(),
+            final(self).sig() == batch.sig2(),
+            final(self).sig0() == old(self).sig0(),
+            final(self).inputs() == old(self).inputs(),
+            final(self).num_inputs_spec() == old(self).num_inputs_spec(),
+            final(self).base() == old(self).base(),
+            final(self).lits() == lits2@,
+            final(self).queue().queued() == old(self).queue().queued() + batch.clauses_spec(),
+            final(self).queue().delivered() == old(self).queue().delivered(),
+            final(self).queue().emitted() == old(self).queue().emitted(),
+    {
+        let ghost sig_b = self.sig@;
+        let ghost sig2 = batch.sig2();
+        let ghost l2 = lits2@;
+        let ghost db = self.db();
+        let ghost q0 = self.queue().queued();
+        let ghost cs = batch.clauses_spec();
+        proof {
+            batch.lemma_step_facts();
+            batch.lemma_clauses_index();
+            assert forall|k: int| #![trigger cs[k]]
+                0 <= k < cs.len() implies skolem_cond_clause(sig2, batch.vq(), batch.ks(), l2, cs[k]) by {
+                if k == 0 {
+                    batch.lemma_top_cond();
+                    lemma_skolem_cond_agree(sig2, batch.vq(), batch.ks(), batch.lits(), l2, cs[0]);
+                } else {
+                    let cl = clause_of(batch.rest_clauses()[k - 1]);
+                    batch.lemma_rest_proved(k - 1);
+                    batch.lemma_rest_valid(k - 1);
+                    lemma_valid_agree(sig2, batch.rest_lits(), l2, cl);
+                    lemma_valid_skolem_cond(sig2, batch.vq(), batch.ks(), l2, cl);
+                }
+            }
+            lemma_skolem_batch_ok(sig2, batch.vq(), batch.ks(), l2, cs);
+            lemma_add_skolem(
+                self.sig0@,
+                self.inputs@,
+                sig_b,
+                self.lits@,
+                db,
+                batch.vq(),
+                batch.ks(),
+                sig2,
+                l2,
+                cs,
+            );
+        }
+        self.sig = Ghost(sig2);
+        self.lits = lits2;
+        self.strs = Ghost(batch.strs2());
+        self.anchor = batch.anchor_after();
+        proof {
+            lemma_lits_extend_trans(self.input.lits(), old(self).lits@, l2);
+            lemma_lits_extend_trans(self.side.lits(), old(self).lits@, l2);
+            assert(db_includes(db + cs, db)) by {
+                assert forall|k: int| #![trigger db[k]] 0 <= k < db.len() implies (db + cs).contains(
+                    db[k],
+                ) by {
+                    assert((db + cs)[k] == db[k]);
+                }
+            }
+            lemma_db_sound_sub(self.sig0@, self.inputs@, sig2, l2, db + cs, db);
+            assert(cs[0] == clause_of(batch.top_clause()));
+            assert(cs.contains(clause_of(batch.top_clause())));
+            assert(clause_mapped(l2, cs[0]));
+        }
+        self.push_covered_lits(batch.top(), Ghost(cs));
+        let n = batch.rest_len();
+        let mut j: usize = 0;
+        while j < n
+            invariant
+                j <= n,
+                n == batch.rest_clauses().len(),
+                cs == batch.clauses_spec(),
+                batch.wf(),
+                cs.len() == 1 + n,
+                forall|k: int| #![trigger batch.rest_clauses()[k]]
+                    0 <= k < n ==> cs[1 + k] == clause_of(batch.rest_clauses()[k]),
+                forall|k: int| #![trigger cs[k]]
+                    0 <= k < cs.len() ==> clause_mapped(l2, cs[k]),
+                forall|k: int| #![trigger batch.rest_clauses()[k]]
+                    0 <= k < n ==> lits_ok(batch.rest_clauses()[k]),
+                self.inv(),
+                self.lits() == l2,
+                self.sig() == sig2,
+                self.sig0() == old(self).sig0(),
+                self.inputs() == old(self).inputs(),
+                self.num_inputs_spec() == old(self).num_inputs_spec(),
+                self.base() == old(self).base(),
+                self.queue().queued() == q0 + cs.subrange(0, 1 + j as int),
+                self.queue().delivered() == old(self).queue().delivered(),
+                self.queue().emitted() == old(self).queue().emitted(),
+                db_sound(self.sig0(), self.inputs(), sig2, l2, self.db() + cs),
+            decreases n - j,
+        {
+            let c = batch.rest_clause(j);
+            proof {
+                assert(cs[1 + j as int] == clause_of(c@));
+                assert(cs.contains(clause_of(c@)));
+            }
+            self.push_covered_lits(c, Ghost(cs));
+            proof {
+                assert(cs.subrange(0, 1 + j as int + 1) =~= cs.subrange(0, 1 + j as int).push(
+                    cs[1 + j as int],
+                ));
+                assert(q0 + cs.subrange(0, 1 + j as int + 1) =~= (q0 + cs.subrange(0, 1 + j as int)).push(
+                    cs[1 + j as int],
+                ));
+            }
+            j = j + 1;
+        }
+        proof {
+            assert(cs.subrange(0, 1 + n as int) =~= cs);
+        }
+    }
+
     /// Whether no external clause is waiting (`cb_has_external_clause`).
     pub fn is_empty(&self) -> bool {
         self.queue.is_empty()
@@ -872,6 +1253,15 @@ impl Glue {
             final(self).same_top(*old(self)),
             final(self).lits() == old(self).lits(),
             final(self).base() == old(self).base(),
+            final(self).queue().queued() == old(self).queue().queued(),
+            r == 0 ==> final(self).queue().delivered() == old(self).queue().delivered().push(
+                old(self).queue().emitted(),
+            ) && final(self).queue().emitted() == Seq::<int>::empty(),
+            r != 0 ==> lit_ok(r as int) && final(self).queue().delivered() == old(
+                self,
+            ).queue().delivered() && final(self).queue().emitted() == old(self).queue().emitted().push(
+                r as int,
+            ),
     {
         let r = self.queue.next_lit();
         proof {
@@ -904,6 +1294,75 @@ impl Glue {
             }
         }
         r
+    }
+}
+
+/// `l2` gives every variable of `c` the term `l1` gives it.
+pub open spec fn agree_on(l1: LitMap, l2: LitMap, c: Clause) -> bool {
+    forall|i: int| #![trigger c[i]]
+        0 <= i < c.len() ==> l1.contains_key(var_of(c[i])) && l2.contains_key(var_of(c[i]))
+            && l2[var_of(c[i])] == l1[var_of(c[i])]
+}
+
+/// A clause is satisfied by the assignments two literal maps induce alike, if they agree at its
+/// variables.
+pub proof fn lemma_induced_agree(dt: sundance_spec::syntax::DtSig, I: Interp, l1: LitMap, l2: LitMap, c: Clause)
+    requires
+        agree_on(l1, l2, c),
+    ensures
+        clause_sat(induced(dt, I, l1), c) == clause_sat(induced(dt, I, l2), c),
+{
+    let a1 = induced(dt, I, l1);
+    let a2 = induced(dt, I, l2);
+    assert forall|i: int| #![trigger c[i]] 0 <= i < c.len() implies lit_true(a1, c[i]) == lit_true(
+        a2,
+        c[i],
+    ) by {
+        assert(l2[var_of(c[i])] == l1[var_of(c[i])]);
+    }
+    if clause_sat(a1, c) {
+        let i = choose|i: int| #![trigger c[i]] 0 <= i < c.len() && lit_true(a1, c[i]);
+        assert(lit_true(a2, c[i]));
+    }
+    if clause_sat(a2, c) {
+        let i = choose|i: int| #![trigger c[i]] 0 <= i < c.len() && lit_true(a2, c[i]);
+        assert(lit_true(a1, c[i]));
+    }
+}
+
+/// Validity of a clause reads the literal map only at the clause's variables.
+pub proof fn lemma_valid_agree(sig: Sig, l1: LitMap, l2: LitMap, c: Clause)
+    requires
+        valid_clause(sig, l1, c),
+        agree_on(l1, l2, c),
+    ensures
+        valid_clause(sig, l2, c),
+{
+    assert forall|I: Interp| #![trigger induced(sig.dt, I, l2)] wf_interp(sig, I) implies clause_sat(
+        induced(sig.dt, I, l2),
+        c,
+    ) by {
+        assert(clause_sat(induced(sig.dt, I, l1), c));
+        lemma_induced_agree(sig.dt, I, l1, l2, c);
+    }
+}
+
+/// Likewise for a clause that holds under any choice of Skolem witnesses.
+pub proof fn lemma_skolem_cond_agree(sig: Sig, q: STerm, ks: Seq<sundance_spec::syntax::Sym>, l1: LitMap, l2: LitMap, c: Clause)
+    requires
+        skolem_cond_clause(sig, q, ks, l1, c),
+        agree_on(l1, l2, c),
+    ensures
+        skolem_cond_clause(sig, q, ks, l2, c),
+{
+    assert forall|I: Interp| #![trigger induced(sig.dt, I, l2)] wf_interp(sig, I) && skolem_chosen(
+        sig.dt,
+        I,
+        q,
+        ks,
+    ) implies clause_sat(induced(sig.dt, I, l2), c) by {
+        assert(clause_sat(induced(sig.dt, I, l1), c));
+        lemma_induced_agree(sig.dt, I, l1, l2, c);
     }
 }
 

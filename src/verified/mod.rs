@@ -35,6 +35,8 @@ pub mod view;
 // and the UNSAT certificate go through `glue`.
 #[allow(dead_code)]
 pub mod cadical_spec;
+// The signature anchor: the Skolem constants as exec data, determining a ghost signature.
+pub mod sig_anchor;
 // The verified CNF cache: SAT literal <-> term, with the ghost literal map.
 pub mod cnf_cache;
 // The verified negation normal form, the Tseitin encoding, and the buffer of
