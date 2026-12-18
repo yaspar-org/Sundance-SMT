@@ -17,7 +17,6 @@ mod quantifiers;
 pub mod solver_state;
 pub mod solver_types;
 pub mod stats;
-mod sunstone_adapter;
 mod sunstone_tracer;
 pub mod theory_check;
 pub mod verified;

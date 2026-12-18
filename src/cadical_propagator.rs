@@ -19,15 +19,18 @@ use crate::quantifiers::quantifier::{
 };
 use crate::solver_state::{AssignmentLemmas, SolverState, process_assignment};
 use crate::stats::SolverStats;
-use crate::sunstone_adapter::PendingObservedVars;
 use crate::utils::{DeterministicHashMap, DeterministicHashSet};
 use crate::verified::clause_buf::ClauseBuf;
+use crate::verified::cnf_cache::CNFCache;
 use crate::verified::euf::dedup_proved;
 use crate::verified::glue::Glue;
+use crate::verified::sunstone_shell::Req;
 use cadical_sys::{CaDiCal, ExternalPropagator};
 use dashu::integer::IBig;
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
+use sunstone::ExternalClause;
 
 #[derive(Clone, Copy)]
 pub(crate) enum EagerQiMode {
@@ -90,20 +93,132 @@ pub enum ObservedSink {
     #[cfg(feature = "minisat")]
     Minisat(*mut sat_interface::minisat::MiniSat),
     /// Collected for a response-style solver (Sunstone), which takes them after each callback
-    /// (`PendingObservedVars`).
+    /// (`CustomExternalPropagator::take_observed_vars`).
     Pending(Vec<i32>),
 }
 
-/// Our implementation of an IPASIR-UP external propagator
+/// Where the callback code puts the clauses it produces. The callback code reads the glue only
+/// through [`ClauseSink::glue`].
+pub(crate) trait ClauseSink {
+    /// The solver's glue, for the clause producers (which use it in their specifications only).
+    fn glue(&self) -> &Glue;
+    /// Whether no external clause is waiting: none queued in the glue and none requested.
+    fn is_empty(&self) -> bool;
+    /// Queue (or request) the clauses of `req`. `cache` is the solver state's cache.
+    fn push(&mut self, cache: &CNFCache, req: Req);
+}
+
+/// CaDiCaL and MiniSat: the glue itself, which queues each request right away, for the SAT
+/// solver to pull.
+impl ClauseSink for Glue {
+    fn glue(&self) -> &Glue {
+        self
+    }
+
+    fn is_empty(&self) -> bool {
+        Glue::is_empty(self)
+    }
+
+    fn push(&mut self, cache: &CNFCache, req: Req) {
+        match req {
+            // Every clause of the buffer is proved (S12 for an instance).
+            Req::Buffer(b) => {
+                for j in 0..b.len() {
+                    self.push_proved(cache, &b, j);
+                }
+            }
+            Req::Skolem(batch) => self.push_skolem_batch(cache, &batch),
+            Req::Unverified(c) => self.push_unverified(cache, c),
+        }
+    }
+}
+
+/// Sunstone: the requests of one callback, which the verified shell checks and pushes after
+/// the callback returns, in order.
+pub(crate) struct Deferred<'g> {
+    glue: &'g Glue,
+    reqs: Vec<Req>,
+}
+
+impl<'g> Deferred<'g> {
+    fn new(glue: &'g Glue) -> Self {
+        Deferred {
+            glue,
+            reqs: Vec::new(),
+        }
+    }
+}
+
+impl ClauseSink for Deferred<'_> {
+    fn glue(&self) -> &Glue {
+        self.glue
+    }
+
+    fn is_empty(&self) -> bool {
+        self.glue.is_empty() && self.reqs.is_empty()
+    }
+
+    fn push(&mut self, _cache: &CNFCache, req: Req) {
+        self.reqs.push(req);
+    }
+}
+
+/// Everything the callback code needs besides the solver state.
+pub struct PropagatorSetup {
+    pub proof_tracer: Rc<RefCell<SMTProofTracer>>,
+    pub observed_sink: ObservedSink,
+    pub arithmetic: ArithSolver,
+    pub stats: SolverStats,
+    pub eager_qi: i32,
+    pub max_arith_conflicts_per_round: usize,
+    pub batch_cap: usize,
+    pub arith: Option<ArithTranslator>,
+    pub lia_config: SolverConfig,
+    pub trail_file: Option<PathBuf>,
+}
+
+impl PropagatorSetup {
+    /// Record buffered clause `j` (`side`: a side constraint, else a clause of the input CNF)
+    /// with the proof tracer, before the SAT solver can simplify or delete it.
+    pub(crate) fn record_buffered(&self, clause: &[i32], side: bool, j: usize) {
+        record_buffered_clause(&self.proof_tracer, clause, side, j);
+    }
+}
+
+/// Record buffered clause `j` with the proof tracer: an original clause of the input CNF, or a
+/// side constraint (`side`), which goes in as a theory lemma so that it appears as such in the
+/// proof.
+pub(crate) fn record_buffered_clause(
+    proof_tracer: &RefCell<SMTProofTracer>,
+    clause: &[i32],
+    side: bool,
+    j: usize,
+) {
+    debug_println!(11, 2, "Adding clause #{}: {:?}", j + 1, clause);
+    let mut proof_tracer = proof_tracer.borrow_mut();
+    if side {
+        proof_tracer.add_theory_clause(clause, Theory::Datatypes);
+    } else {
+        proof_tracer.add_original_clause(clause);
+    }
+    proof_tracer.register_clause_for_cadical_callback(clause);
+}
+
+/// Debug output at the start of the search on Sunstone.
+pub(crate) fn report_sunstone_start(clauses: usize) {
+    debug_println!(2, 0, "CDCL: Starting CDCL solver (Sunstone)");
+    debug_println!(1, 1, "Adding {} clauses to solver", clauses);
+}
+
+/// The theory side of the CDCL(T) loop: the callback code. It reads the glue only through a
+/// [`ClauseSink`] and the assignment through a slice (`(level + 1) * sign` per variable, `0` if
+/// unassigned), so that the same code runs behind CaDiCaL ([`CadicalPropagator`]) and behind
+/// Sunstone's verified shell (`verified::sunstone_shell`).
 pub struct CustomExternalPropagator<'a> {
     pub decision_level: usize,
     pub solver_state: &'a mut SolverState,
-    /// External clauses waiting for CaDiCaL, with the ghost state of the soundness proof
-    /// (verified, `src/verified/glue.rs`). Every external clause is queued through it.
-    pub glue: Glue,
     pub fixed_literals: DeterministicHashSet<i32>,
     pub proof_tracer: Rc<RefCell<SMTProofTracer>>,
-    pub assignments: Vec<i32>, // maps abs(literal) -> (decision level assigned + 1) * sgn(literal)
     pub observed_sink: ObservedSink,
     pub arithmetic: ArithSolver, // whether we are doing arithmetic solving or not
     pub stats: SolverStats,
@@ -132,7 +247,39 @@ pub struct CustomExternalPropagator<'a> {
 }
 
 impl<'a> CustomExternalPropagator<'a> {
-    fn check_partial_arithmetic_trail(&mut self) {
+    pub fn new(solver_state: &'a mut SolverState, setup: PropagatorSetup) -> Self {
+        CustomExternalPropagator {
+            decision_level: 0,
+            solver_state,
+            fixed_literals: DeterministicHashSet::default(),
+            proof_tracer: setup.proof_tracer,
+            observed_sink: setup.observed_sink,
+            arithmetic: setup.arithmetic,
+            stats: setup.stats,
+            pending: None,
+            eager_qi: EagerQiMode::new(setup.eager_qi),
+            materializing_quantifiers: false,
+            max_arith_conflicts_per_round: setup.max_arith_conflicts_per_round,
+            last_observed_var: 1,
+            batch_cap: setup.batch_cap,
+            arith: setup.arith,
+            lia_config: setup.lia_config,
+            arith_incomplete: false,
+            trail_writer: setup
+                .trail_file
+                .as_ref()
+                .and_then(|p| match std::fs::File::create(p) {
+                    Ok(f) => Some(std::io::BufWriter::new(f)),
+                    Err(e) => {
+                        debug_println!(2, 0, "Failed to open trail log {}: {}", p.display(), e);
+                        None
+                    }
+                }),
+            trail_atoms: std::collections::HashMap::new(),
+        }
+    }
+
+    fn check_partial_arithmetic_trail(&mut self, sink: &mut dyn ClauseSink) {
         let Some(arith) = self.arith.as_mut() else {
             return;
         };
@@ -150,7 +297,7 @@ impl<'a> CustomExternalPropagator<'a> {
                     "PROPAGATOR: Partial arithmetic inconsistency detected: {:?}",
                     clause.get(0)
                 );
-                self.queue_proved_clause(&clause, Theory::QfLia);
+                self.queue_proved_clause(sink, clause, Theory::QfLia);
                 self.stats.conflicts += 1;
             }
             // Another backend's conflict (outside the verified configuration).
@@ -162,7 +309,7 @@ impl<'a> CustomExternalPropagator<'a> {
                     "PROPAGATOR: Partial arithmetic inconsistency detected: {:?}",
                     clause
                 );
-                self.queue_unverified_clause(clause, Theory::QfLia);
+                self.queue_unverified_clause(sink, clause, Theory::QfLia);
                 self.stats.conflicts += 1;
             }
         }
@@ -319,10 +466,10 @@ impl<'a> CustomExternalPropagator<'a> {
     /// registered as dynamic terms — they may exist elsewhere in the egraph and
     /// we want congruence to find them. Proved valid (`trichotomy::trichotomy_clause`),
     /// so it is queued without an admit.
-    fn emit_trichotomy_for_pair(&mut self, x: u64, y: u64) {
+    fn emit_trichotomy_for_pair(&mut self, sink: &mut dyn ClauseSink, x: u64, y: u64) {
         if let Some(clause) = nelson_oppen_trichotomy(x, y, self.solver_state) {
             self.sync_new_vars();
-            self.queue_proved_clause(&clause, Theory::QfLia);
+            self.queue_proved_clause(sink, clause, Theory::QfLia);
         }
     }
 
@@ -330,30 +477,46 @@ impl<'a> CustomExternalPropagator<'a> {
     /// backends, the from-scratch `Internal` backend), with its proof step. `Glue::push_unverified`
     /// requires `false`: this is never reached with the default `--arithmetic`, whose conflicts
     /// are proved (`queue_proved_clause`).
-    fn queue_unverified_clause(&mut self, clause: Vec<i32>, theory: Theory) {
+    fn queue_unverified_clause(
+        &mut self,
+        sink: &mut dyn ClauseSink,
+        clause: Vec<i32>,
+        theory: Theory,
+    ) {
         let mut proof_tracer = self.proof_tracer.borrow_mut();
         proof_tracer.add_theory_clause(&clause, theory);
         proof_tracer.register_clause_for_cadical_callback(&clause);
         drop(proof_tracer);
-        self.glue
-            .push_unverified(&self.solver_state.cnf_cache, clause);
+        sink.push(&self.solver_state.cnf_cache, Req::Unverified(clause));
     }
 
     /// Queue the proved clause of a one-clause buffer (an e-graph conflict, a trichotomy, a
     /// datatype lemma), with its proof step (no admit: `Glue::push_proved`).
-    fn queue_proved_clause(&mut self, clause: &ClauseBuf, theory: Theory) {
-        self.queue_proved_clause_at(clause, 0, theory);
+    fn queue_proved_clause(
+        &mut self,
+        sink: &mut dyn ClauseSink,
+        clause: ClauseBuf,
+        theory: Theory,
+    ) {
+        debug_assert_eq!(clause.len(), 1, "a one-clause buffer");
+        self.queue_proved_buffer(sink, clause, theory);
     }
 
-    /// Queue proved clause `j` of `clauses`, with its proof step (no admit:
+    /// Queue every proved clause of `clauses`, with their proof steps (no admit:
     /// `Glue::push_proved`).
-    fn queue_proved_clause_at(&mut self, clauses: &ClauseBuf, j: usize, theory: Theory) {
+    fn queue_proved_buffer(
+        &mut self,
+        sink: &mut dyn ClauseSink,
+        clauses: ClauseBuf,
+        theory: Theory,
+    ) {
         let mut proof_tracer = self.proof_tracer.borrow_mut();
-        proof_tracer.add_theory_clause(clauses.get(j), theory);
-        proof_tracer.register_clause_for_cadical_callback(clauses.get(j));
+        for j in 0..clauses.len() {
+            proof_tracer.add_theory_clause(clauses.get(j), theory);
+            proof_tracer.register_clause_for_cadical_callback(clauses.get(j));
+        }
         drop(proof_tracer);
-        self.glue
-            .push_proved(&self.solver_state.cnf_cache, clauses, j);
+        sink.push(&self.solver_state.cnf_cache, Req::Buffer(clauses));
     }
 
     pub fn sync_external_stats(&mut self) {
@@ -367,7 +530,8 @@ impl<'a> CustomExternalPropagator<'a> {
 
     fn apply_instances(
         &mut self,
-        instances: &[crate::quantifiers::quantifier::QuantifierInstance],
+        sink: &mut dyn ClauseSink,
+        instances: Vec<crate::quantifiers::quantifier::QuantifierInstance>,
     ) {
         // The proof steps of instance clauses were recorded by `materialize_next`.
         for inst in instances {
@@ -378,10 +542,9 @@ impl<'a> CustomExternalPropagator<'a> {
                         self.proof_tracer
                             .borrow_mut()
                             .register_clause_for_cadical_callback(clauses.get(j));
-                        let cache = &self.solver_state.cnf_cache;
-                        // Every clause of an instance buffer is proved (S12).
-                        self.glue.push_buffered(cache, clauses, j);
                     }
+                    // Every clause of an instance buffer is proved (S12).
+                    sink.push(&self.solver_state.cnf_cache, Req::Buffer(clauses));
                 }
                 Skolemization { batch } => {
                     self.proof_tracer
@@ -392,14 +555,13 @@ impl<'a> CustomExternalPropagator<'a> {
                             .borrow_mut()
                             .register_clause_for_cadical_callback(batch.rest_ref(j));
                     }
-                    let cache = &self.solver_state.cnf_cache;
-                    self.glue.push_skolem_batch(cache, batch);
+                    sink.push(&self.solver_state.cnf_cache, Req::Skolem(batch));
                 }
             }
         }
         // Materializing an instance can enqueue arithmetic merges (via
         // `insert_predecessor`'s congruence closure). Drain them so the queue is
-        // empty before control returns to CaDiCaL, as `notify_new_decision_level`
+        // empty before control returns to the SAT solver, as `notify_new_decision_level`
         // requires.
         if let Some(arith) = self.arith.as_mut() {
             arith.drain_merges(self.solver_state);
@@ -409,7 +571,7 @@ impl<'a> CustomExternalPropagator<'a> {
 
     /// Materialize up to `cap` items from the current matching round.
     /// A zero cap is unbounded.
-    fn materialize_pending(&mut self, cap: usize) -> usize {
+    fn materialize_pending(&mut self, sink: &mut dyn ClauseSink, cap: usize) -> usize {
         let Some(mut pending) = self.pending.take() else {
             return 0;
         };
@@ -422,10 +584,10 @@ impl<'a> CustomExternalPropagator<'a> {
                 &mut pending,
                 self.solver_state,
                 &self.proof_tracer,
-                &self.glue,
+                sink.glue(),
             )
         {
-            self.apply_instances(&instances);
+            self.apply_instances(sink, instances);
             count += 1;
         }
 
@@ -443,10 +605,13 @@ impl<'a> CustomExternalPropagator<'a> {
 
     /// Refresh trigger matches only after every item from the previous matching
     /// round has been materialized.
-    fn start_quantifier_instantiation_round(&mut self, allow_skolemization: bool) -> bool {
+    fn start_quantifier_instantiation_round(
+        &mut self,
+        assignments: &[i32],
+        allow_skolemization: bool,
+    ) -> bool {
         debug_assert!(self.pending.is_none());
-        let pending =
-            instantiate_quantifiers(self.solver_state, &self.assignments, allow_skolemization);
+        let pending = instantiate_quantifiers(self.solver_state, assignments, allow_skolemization);
         if pending.is_empty() {
             return false;
         }
@@ -465,8 +630,8 @@ impl<'a> CustomExternalPropagator<'a> {
     /// Add instances from the current partial assignment according to the
     /// configured per-level eager mode. Skolemization remains a complete-model
     /// operation.
-    fn eagerly_instantiate_quantifiers(&mut self) {
-        if self.materializing_quantifiers || !self.glue.is_empty() {
+    fn eagerly_instantiate_quantifiers(&mut self, sink: &mut dyn ClauseSink, assignments: &[i32]) {
+        if self.materializing_quantifiers || !sink.is_empty() {
             return;
         }
 
@@ -475,24 +640,33 @@ impl<'a> CustomExternalPropagator<'a> {
             Some(EagerQiAction::FullRound) => {
                 // Work from an earlier matching round must not be discarded or
                 // mixed with the one fresh round for this level.
-                self.materialize_pending(0);
-                if self.start_quantifier_instantiation_round(false) {
-                    self.materialize_pending(0);
+                self.materialize_pending(sink, 0);
+                if self.start_quantifier_instantiation_round(assignments, false) {
+                    self.materialize_pending(sink, 0);
                 }
             }
             Some(EagerQiAction::Bounded(budget)) => {
-                if self.pending.is_none() && !self.start_quantifier_instantiation_round(false) {
+                if self.pending.is_none()
+                    && !self.start_quantifier_instantiation_round(assignments, false)
+                {
                     return;
                 }
-                let materialized = self.materialize_pending(budget);
+                let materialized = self.materialize_pending(sink, budget);
                 self.eager_qi.consume(materialized);
             }
         }
     }
 }
 
-impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
-    fn notify_assignment(&mut self, lits: &[i32]) {
+/// The callbacks, with the clause sink and the assignment they read.
+impl<'a> CustomExternalPropagator<'a> {
+    /// `assignments` already records `lits`.
+    pub(crate) fn notify_assignment(
+        &mut self,
+        sink: &mut dyn ClauseSink,
+        assignments: &[i32],
+        lits: &[i32],
+    ) {
         debug_println!(
             22,
             0,
@@ -511,15 +685,6 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
                 self.solver_state.get_term_from_lit(*lit)
             );
 
-            // adding the literal to the assignment
-            // add with level (negatively if we learn its negation)
-            while self.assignments.len() <= lit.unsigned_abs() as usize {
-                self.assignments.resize(2 * self.assignments.len(), 0);
-            }
-            let lit_sign = if *lit > 0 { 1 } else { -1 };
-            self.assignments[lit.unsigned_abs() as usize] =
-                ((self.decision_level + 1) as i32) * lit_sign;
-
             if self.fixed_literals.contains(lit) {
                 debug_println!(6, 0, "Skipping literal {lit} because it is fixed");
                 continue;
@@ -528,7 +693,7 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
             self.add_lit_to_proof_tracer(*lit);
 
             let negated_model_or_datatype_constraints_opt =
-                process_assignment(*lit, self.solver_state, self.decision_level, &self.glue);
+                process_assignment(*lit, self.solver_state, self.decision_level, sink.glue());
 
             // Drain merges triggered by this assignment, then push the lit
             // itself if it's arithmetic.
@@ -543,7 +708,7 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
             self.sync_new_vars();
 
             if let Some(AssignmentLemmas::Conflict(conflict)) =
-                &negated_model_or_datatype_constraints_opt
+                negated_model_or_datatype_constraints_opt
             {
                 // An e-graph conflict: proved valid, repeated literals already dropped
                 // (`euf::conflict_clause`).
@@ -558,9 +723,8 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
                     debug_println!(11, 1, "  {}", self.solver_state.get_term_from_lit(*lit));
                 }
                 self.sync_new_vars();
-                self.queue_proved_clause(conflict, Theory::QfUf);
-            }
-            if let Some(AssignmentLemmas::Lemmas(lemmas)) =
+                self.queue_proved_clause(sink, conflict, Theory::QfUf);
+            } else if let Some(AssignmentLemmas::Lemmas(lemmas)) =
                 negated_model_or_datatype_constraints_opt
             {
                 // Datatype lemmas: proved valid (`dt_lazy`), each queued without repeated
@@ -601,15 +765,15 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
                         14 - 3,
                         0,
                         "In case 1 currently queued clauses: {:?}",
-                        self.glue
+                        sink.glue()
                     );
 
-                    self.queue_proved_clause(&shrunk, Theory::Datatypes);
+                    self.queue_proved_clause(sink, shrunk, Theory::Datatypes);
                     debug_println!(
                         14 - 3,
                         0,
                         "We have the following queued clauses: {:?}",
-                        self.glue
+                        sink.glue()
                     );
                 }
             }
@@ -618,11 +782,11 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
         // Trigger matching, like incremental arithmetic above, can use a
         // partial assignment. Existing pending work is always consumed before
         // another matching round is created.
-        self.eagerly_instantiate_quantifiers();
-        self.check_partial_arithmetic_trail();
+        self.eagerly_instantiate_quantifiers(sink, assignments);
+        self.check_partial_arithmetic_trail(sink);
     }
 
-    fn notify_new_decision_level(&mut self) {
+    pub(crate) fn notify_new_decision_level(&mut self) {
         self.stats.decisions += 1;
         debug_println!(
             11,
@@ -648,7 +812,8 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
         }
     }
 
-    fn notify_backtrack(&mut self, level: usize) {
+    /// The assignment has already been reset to `level`.
+    pub(crate) fn notify_backtrack(&mut self, level: usize) {
         self.stats.backtracks += 1;
         debug_println!(
             23,
@@ -657,13 +822,6 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
             self.decision_level,
             level
         );
-
-        // Reset solver-level assignments
-        for i in 1..self.assignments.len() {
-            if self.assignments[i].abs() > (level + 1) as i32 {
-                self.assignments[i] = 0;
-            }
-        }
 
         // Bump solver hash on backtrack and invalidate higher levels
         self.solver_state.current_hash += 1;
@@ -695,7 +853,12 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
         debug_println!(11, 0, "{}", self.solver_state.egraph);
     }
 
-    fn cb_check_found_model(&mut self, model: &[i32]) -> bool {
+    pub(crate) fn cb_check_found_model(
+        &mut self,
+        sink: &mut dyn ClauseSink,
+        assignments: &[i32],
+        model: &[i32],
+    ) -> bool {
         // --trail-out: every model seen here in a non-SAT run is refuted;
         // note any new literals in the atom map and stream the trail line.
         if self.trail_writer.is_some() {
@@ -720,7 +883,7 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
                 .collect::<Vec<_>>(),
         );
 
-        if !self.glue.is_empty() {
+        if !sink.is_empty() {
             debug_println!(
                 24,
                 0,
@@ -732,7 +895,7 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
 
         // If we have pending instantiations from a previous round, materialize one
         // immediately without redoing arithmetic or datatype checks.
-        if self.pending.is_some() && self.materialize_pending(1) > 0 {
+        if self.pending.is_some() && self.materialize_pending(sink, 1) > 0 {
             self.stats.conflicts += 1;
             return false;
         }
@@ -786,7 +949,7 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
                     "PROPAGATOR: Arithmetic inconsistency detected: {:?}",
                     clause.get(0)
                 );
-                self.queue_proved_clause(&clause, Theory::QfLia);
+                self.queue_proved_clause(sink, clause, Theory::QfLia);
                 self.stats.conflicts += 1;
                 return false;
             }
@@ -804,7 +967,7 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
                         "PROPAGATOR: Arithmetic inconsistency detected: {:?}",
                         arithmetic_literals
                     );
-                    self.queue_unverified_clause(arithmetic_literals, Theory::QfLia);
+                    self.queue_unverified_clause(sink, arithmetic_literals, Theory::QfLia);
                     self.stats.conflicts += 1;
                     return false;
                 }
@@ -900,7 +1063,7 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
                             .contains(&(x_uid, y_uid)),
                         "re-probed a pair whose trichotomy was already emitted"
                     );
-                    self.emit_trichotomy_for_pair(x_uid, y_uid);
+                    self.emit_trichotomy_for_pair(sink, x_uid, y_uid);
                 }
 
                 for conflict in &conflicts {
@@ -923,14 +1086,14 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
                             }
                         });
                     if let Some((x_uid, y_uid)) = fresh_probe_pair {
-                        self.emit_trichotomy_for_pair(x_uid, y_uid);
+                        self.emit_trichotomy_for_pair(sink, x_uid, y_uid);
                     }
 
                     // Proved valid (`euf::conflict_clause`): the probe merge is an
                     // `Equality` edge, so if the explanation uses it, its equation is
                     // among the negated hypotheses of the clause.
                     let clause = self.solver_state.conflict_clause(conflict);
-                    self.queue_proved_clause(&clause, Theory::Background);
+                    self.queue_proved_clause(sink, clause, Theory::Background);
                 }
                 self.sync_new_vars();
 
@@ -954,7 +1117,7 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
             ArithResult::Unknown => self.arith_incomplete = true,
         }
 
-        if !self.glue.is_empty() {
+        if !sink.is_empty() {
             self.stats.conflicts += 1;
             return false;
         }
@@ -962,11 +1125,12 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
         // Occurs check for recursive datatypes (well-foundedness). The conflict is proved
         // valid (`dt_occurs::occurs_clause`), so it is queued without an admit.
         if self.solver_state.datatype_info.has_recursive_datatype() {
-            if let Some(conflict_clause) =
-                crate::datatypes::occurs_check::datatype_occurs_check(self.solver_state, &self.glue)
-            {
+            if let Some(conflict_clause) = crate::datatypes::occurs_check::datatype_occurs_check(
+                self.solver_state,
+                sink.glue(),
+            ) {
                 self.sync_new_vars();
-                self.queue_proved_clause(&conflict_clause, Theory::Datatypes);
+                self.queue_proved_clause(sink, conflict_clause, Theory::Datatypes);
                 self.stats.conflicts += 1;
                 return false;
             }
@@ -975,12 +1139,10 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
             // valid, `dt_lazy::deferred_split`)
             let new_clauses = crate::datatypes::occurs_check::generate_deferred_tester_clauses(
                 self.solver_state,
-                &self.glue,
+                sink.glue(),
             );
             if new_clauses.len() > 0 {
-                for j in 0..new_clauses.len() {
-                    self.queue_proved_clause_at(&new_clauses, j, Theory::Datatypes);
-                }
+                self.queue_proved_buffer(sink, new_clauses, Theory::Datatypes);
                 self.sync_new_vars();
                 self.stats.conflicts += 1;
                 return false;
@@ -988,15 +1150,15 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
         }
 
         debug_println!(11, 0, "Starting quantifier instantiations");
-        if !self.start_quantifier_instantiation_round(true) {
+        if !self.start_quantifier_instantiation_round(assignments, true) {
             debug_println!(10, 0, "{}", self.solver_state.egraph);
-            assert!(self.glue.is_empty());
+            assert!(sink.is_empty());
             return true;
         }
 
         // Materialize up to `batch_cap` pending instances in this single check.
         // batch_cap == 0 means unbounded (materialize all).
-        let materialized = self.materialize_pending(self.batch_cap);
+        let materialized = self.materialize_pending(sink, self.batch_cap);
         assert!(
             materialized > 0,
             "a new quantifier instantiation round materialized nothing"
@@ -1007,23 +1169,184 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
         false
     }
 
-    fn cb_decide(&mut self) -> i32 {
+    pub(crate) fn cb_decide(&mut self, assignments: &[i32]) -> i32 {
         debug_println!(7, 0, "PROPAGATOR: Decision callback invoked");
 
         // For recursive datatypes, prefer base-case constructors to avoid infinite expansion
         if self.solver_state.datatype_info.has_recursive_datatype() {
             for &lit in &self.solver_state.base_case_tester_lits {
                 let idx = lit.unsigned_abs() as usize;
-                while idx >= self.assignments.len() {
-                    self.assignments.resize(self.assignments.len() * 2, 0);
-                }
-                if self.assignments[idx] == 0 {
+                if assignments.get(idx).copied().unwrap_or(0) == 0 {
                     return lit;
                 }
             }
         }
 
         0
+    }
+
+    /// The variables (positive) asked to be observed since the last call, in order, for a
+    /// response-style solver (Sunstone).
+    pub(crate) fn take_observed_vars(&mut self) -> Vec<i32> {
+        match &mut self.observed_sink {
+            ObservedSink::Pending(vars) => std::mem::take(vars),
+            _ => Vec::new(),
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // The hooks of Sunstone's verified shell (`verified::sunstone_shell`). Each returns the
+    // requests of the callback and the variables to observe.
+    // ---------------------------------------------------------------------------------------------
+
+    pub(crate) fn sunstone_assignment(
+        &mut self,
+        glue: &Glue,
+        assignments: &[i32],
+        lits: &[i32],
+    ) -> (Vec<Req>, Vec<i32>) {
+        let mut sink = Deferred::new(glue);
+        self.notify_assignment(&mut sink, assignments, lits);
+        (sink.reqs, self.take_observed_vars())
+    }
+
+    pub(crate) fn sunstone_new_level(&mut self, glue: &Glue) -> (Vec<Req>, Vec<i32>) {
+        let sink = Deferred::new(glue);
+        self.notify_new_decision_level();
+        (sink.reqs, self.take_observed_vars())
+    }
+
+    pub(crate) fn sunstone_backtrack(&mut self, glue: &Glue, level: usize) -> (Vec<Req>, Vec<i32>) {
+        let sink = Deferred::new(glue);
+        self.notify_backtrack(level);
+        (sink.reqs, self.take_observed_vars())
+    }
+
+    pub(crate) fn sunstone_check_model(
+        &mut self,
+        glue: &Glue,
+        assignments: &[i32],
+        model: &[i32],
+    ) -> (bool, Vec<Req>, Vec<i32>) {
+        let mut sink = Deferred::new(glue);
+        let accept = self.cb_check_found_model(&mut sink, assignments, model);
+        let reqs = sink.reqs;
+        // An accepted model carries no response: the variables to observe wait for the next
+        // callback, as they do on CaDiCaL.
+        let vars = if accept && reqs.is_empty() {
+            Vec::new()
+        } else {
+            self.take_observed_vars()
+        };
+        (accept, reqs, vars)
+    }
+
+    pub(crate) fn sunstone_decide(&mut self, assignments: &[i32]) -> (i32, Vec<i32>) {
+        let lit = self.cb_decide(assignments);
+        (lit, self.take_observed_vars())
+    }
+
+    /// The decision the shell passed on (debug output).
+    pub(crate) fn sunstone_decided(&self, lit: Option<i32>) {
+        match lit {
+            Some(lit) => debug_println!(7, 0, "SUNSTONE: propagator decision {}", lit),
+            None => debug_println!(7, 0, "SUNSTONE: no propagator decision"),
+        }
+    }
+
+    /// The clauses the shell delivers, as CaDiCaL pulls them: each is counted, and each literal
+    /// is registered with the proof tracer.
+    pub(crate) fn sunstone_delivered(&mut self, clauses: &[ExternalClause]) {
+        for c in clauses {
+            self.count_external_clause(c.lits.len());
+            debug_println!(
+                4,
+                0,
+                "SUNSTONE: delivering the external clause {:?}",
+                c.lits
+            );
+            for &lit in &c.lits {
+                self.add_lit_to_proof_tracer(lit);
+            }
+        }
+    }
+
+    /// The variables to observe at the start, registered with the proof tracer.
+    pub(crate) fn sunstone_initial_vars(&mut self) -> Vec<i32> {
+        self.sync_new_vars();
+        debug_println!(2, 1, "All clauses added, starting solver");
+        self.take_observed_vars()
+    }
+
+    /// Count an external clause of `len` literals (unit and empty clauses are not counted).
+    fn count_external_clause(&mut self, len: usize) {
+        match len {
+            0 | 1 => {}
+            2 => self.stats.binary_clauses += 1,
+            _ => self.stats.clauses += 1,
+        }
+    }
+}
+
+/// The propagator behind CaDiCaL and MiniSat: the callback code, the glue it queues clauses in
+/// right away, and the assignment it reads. The SAT solver pulls the queued clauses one literal
+/// at a time.
+pub struct CadicalPropagator<'a> {
+    pub callbacks: CustomExternalPropagator<'a>,
+    /// External clauses waiting for the SAT solver, with the ghost state of the soundness proof
+    /// (verified, `src/verified/glue.rs`). Every external clause is queued through it.
+    pub glue: Glue,
+    /// Maps abs(literal) -> (decision level assigned + 1) * sgn(literal), `0` if unassigned.
+    assignments: Vec<i32>,
+}
+
+impl<'a> CadicalPropagator<'a> {
+    pub fn new(callbacks: CustomExternalPropagator<'a>, glue: Glue) -> Self {
+        CadicalPropagator {
+            callbacks,
+            glue,
+            assignments: vec![0, 0],
+        }
+    }
+}
+
+impl<'a> ExternalPropagator for CadicalPropagator<'a> {
+    fn notify_assignment(&mut self, lits: &[i32]) {
+        // Add each literal to the assignment, with its level (negatively if its negation is
+        // learnt).
+        let level = (self.callbacks.decision_level + 1) as i32;
+        for lit in lits {
+            while self.assignments.len() <= lit.unsigned_abs() as usize {
+                self.assignments.resize(2 * self.assignments.len(), 0);
+            }
+            let lit_sign = if *lit > 0 { 1 } else { -1 };
+            self.assignments[lit.unsigned_abs() as usize] = level * lit_sign;
+        }
+        self.callbacks
+            .notify_assignment(&mut self.glue, &self.assignments, lits);
+    }
+
+    fn notify_new_decision_level(&mut self) {
+        self.callbacks.notify_new_decision_level();
+    }
+
+    fn notify_backtrack(&mut self, level: usize) {
+        // Reset solver-level assignments
+        for i in 1..self.assignments.len() {
+            if self.assignments[i].abs() > (level + 1) as i32 {
+                self.assignments[i] = 0;
+            }
+        }
+        self.callbacks.notify_backtrack(level);
+    }
+
+    fn cb_check_found_model(&mut self, model: &[i32]) -> bool {
+        self.callbacks
+            .cb_check_found_model(&mut self.glue, &self.assignments, model)
+    }
+
+    fn cb_decide(&mut self) -> i32 {
+        self.callbacks.cb_decide(&self.assignments)
     }
 
     fn cb_propagate(&mut self) -> i32 {
@@ -1058,12 +1381,7 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
         } else {
             // this is basically saying that the clause is not forgettable; cvc5 also does false
             *is_forgettable = false;
-            let clause_len = self.glue.next_len();
-            match clause_len {
-                0 | 1 => {} // don't count unit or empty clauses
-                2 => self.stats.binary_clauses += 1,
-                _ => self.stats.clauses += 1,
-            }
+            self.callbacks.count_external_clause(self.glue.next_len());
             debug_println!(
                 4,
                 0,
@@ -1079,9 +1397,9 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
         // Verified: the literals returned, split at `0`, are the queued clauses (reversed).
         let literal = self.glue.next_lit();
         if literal != 0 {
-            self.add_lit_to_proof_tracer(literal);
+            self.callbacks.add_lit_to_proof_tracer(literal);
         }
-        if let Some(term) = self.solver_state.get_term_from_lit_safe(literal) {
+        if let Some(term) = self.callbacks.solver_state.get_term_from_lit_safe(literal) {
             debug_println!(
                 11,
                 0,
@@ -1093,23 +1411,14 @@ impl<'a> ExternalPropagator for CustomExternalPropagator<'a> {
             debug_println!(11, 0, "END OF CLAUSE");
             assert!(literal == 0);
         }
-        debug_println!(4, 0, "{}", self.solver_state.egraph);
+        debug_println!(4, 0, "{}", self.callbacks.solver_state.egraph);
         literal
-    }
-}
-
-impl<'a> PendingObservedVars for CustomExternalPropagator<'a> {
-    fn take_observed_vars(&mut self) -> Vec<i32> {
-        match &mut self.observed_sink {
-            ObservedSink::Pending(vars) => std::mem::take(vars),
-            _ => Vec::new(),
-        }
     }
 }
 
 /// The MiniSat feature uses the IPASIR-UP trait defined in `sat_interface`
 #[cfg(feature = "minisat")]
-impl<'a> sat_interface::ExternalPropagator for CustomExternalPropagator<'a> {
+impl<'a> sat_interface::ExternalPropagator for CadicalPropagator<'a> {
     fn is_lazy(&mut self) -> bool {
         ExternalPropagator::is_lazy(self)
     }

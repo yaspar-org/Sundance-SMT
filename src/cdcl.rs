@@ -7,19 +7,21 @@ use crate::arithmetic::incremental_solver::IncrementalArithSolver;
 use crate::arithmetic::incremental_solver::translation::ArithTranslator;
 use crate::arithmetic::lia::config::SolverConfig;
 use crate::arithmetic::lp::ArithSolver;
-use crate::cadical_propagator::{CustomExternalPropagator, EagerQiMode, ObservedSink};
+use crate::cadical_propagator::{
+    CadicalPropagator, CustomExternalPropagator, ObservedSink, PropagatorSetup,
+    record_buffered_clause,
+};
 use crate::config::SatBackend;
 use crate::debug_println;
 use crate::egraphs::EgraphTrait;
-use crate::proof::{SMTProofTracer, Theory};
+use crate::proof::SMTProofTracer;
 use crate::solver_state::SolverState;
 use crate::stats::SolverStats;
-use crate::sunstone_adapter::{PendingObservedVars, SunstoneAdapter};
 use crate::sunstone_tracer::{ProofHandle, SunstoneTracer};
-use crate::utils::DeterministicHashSet;
 use crate::verified::cadical_spec;
 use crate::verified::cnf_cache::CNFCache;
 use crate::verified::glue::Glue;
+use crate::verified::sunstone_driver::{Verdict, solve_sunstone};
 use cadical_sys::{CaDiCal, Status, Terminator};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -57,8 +59,8 @@ enum Backend {
     Cadical(Box<CaDiCal>),
     #[cfg(feature = "minisat")]
     Minisat(Box<sat_interface::minisat::MiniSat>),
-    /// The Sunstone solver owns its propagator, so `run_sunstone` builds it after the
-    /// propagator.
+    /// The Sunstone solver owns its propagator, so it is built after the propagator, just before
+    /// the verified driver `solve_sunstone` runs.
     Sunstone,
 }
 
@@ -68,7 +70,8 @@ enum Backend {
 /// let-elimination and `define-fun` inlining). It holds the input CNF and the side constraints.
 /// With the CaDiCaL backend, an `UNSATISFIABLE` result is produced only by the verified exit
 /// `Glue::unsat`, whose postcondition is that the assertions are unsatisfiable
-/// (`VERIFICATION_PLAN.md`).
+/// (`VERIFICATION_PLAN.md`). With the Sunstone backend, it is produced by the verified driver
+/// `solve_sunstone`, whose `Verdict::Unsat` has the same postcondition.
 ///
 /// todo: reduce the number of arguments
 #[allow(clippy::too_many_arguments)]
@@ -129,8 +132,12 @@ pub fn cdcl_decision_procedure(
                 panic!("--sat-backend minisat requires building with `--features minisat`")
             }
         }
-        // The proof tracer is connected in `run_sunstone`, once the solver exists.
-        SatBackend::Sunstone => Backend::Sunstone,
+        // The proof tracer is connected in `solve_sunstone`, once the solver exists.
+        SatBackend::Sunstone => {
+            // The shell checks each clause buffer's literal descriptions.
+            solver_state.cnf_cache.set_describing(true);
+            Backend::Sunstone
+        }
     };
 
     let deadline = (timeout > 0).then(|| Instant::now() + std::time::Duration::from_secs(timeout));
@@ -140,7 +147,7 @@ pub fn cdcl_decision_procedure(
             Backend::Cadical(cadical) => cadical.connect_terminator(t),
             #[cfg(feature = "minisat")]
             Backend::Minisat(minisat) => minisat.connect_terminator(t),
-            // Connected in `run_sunstone`, once the solver exists.
+            // Connected below, once the solver exists.
             Backend::Sunstone => {}
         }
     }
@@ -181,42 +188,54 @@ pub fn cdcl_decision_procedure(
         _ => None,
     };
 
-    let mut propagator = CustomExternalPropagator {
-        decision_level: 0,
-        solver_state,
-        glue,
-        fixed_literals: DeterministicHashSet::default(),
+    let mut stats = SolverStats::new();
+    // The side constraints are counted as clauses, as the external clauses are
+    for j in 0..glue.buffered_len(true) {
+        match glue.buffered(true, j).len() {
+            0 | 1 => {}
+            2 => stats.binary_clauses += 1,
+            _ => stats.clauses += 1,
+        }
+    }
+    // On Sunstone, the arithmetic conflicts of a backend outside the verified configuration are
+    // delivered, outside the verified claim; with the verified one, there are none.
+    let allow_unverified = !matches!(arithmetic, ArithSolver::InternalIncremental);
+    let setup = PropagatorSetup {
         proof_tracer: Rc::clone(&proof_tracer),
-        assignments: vec![0, 0],
         observed_sink,
         arithmetic,
-        stats: SolverStats::new(),
-        pending: None,
-        eager_qi: EagerQiMode::new(eager_qi),
-        materializing_quantifiers: false,
+        stats,
+        eager_qi,
         max_arith_conflicts_per_round,
-        last_observed_var: 1,
         batch_cap,
         arith: arith_translator,
         lia_config,
-        arith_incomplete: false,
-        trail_writer: trail_file
-            .as_ref()
-            .and_then(|p| match std::fs::File::create(p) {
-                Ok(f) => Some(std::io::BufWriter::new(f)),
-                Err(e) => {
-                    debug_println!(2, 0, "Failed to open trail log {}: {}", p.display(), e);
-                    None
-                }
-            }),
-        trail_atoms: std::collections::HashMap::new(),
+        trail_file: trail_file.clone(),
     };
 
-    let result = if let Backend::Sunstone = solver {
-        let (status, p) = run_sunstone(propagator, &proof_tracer, terminator.as_mut());
-        propagator = p;
-        status
+    let (result, mut propagator) = if let Backend::Sunstone = solver {
+        // Built here because the `connect_*` methods take a `dyn` of a Sunstone trait, which
+        // Verus rejects in this crate. Declared before the solver, which borrows them.
+        let mut tracer = SunstoneTracer::new(ProofHandle::new(Rc::clone(&proof_tracer)));
+        let mut sunstone_solver = sunstone::Solver::new(&[]);
+        // Before any clause: Sunstone accepts a tracer only while its proof is empty.
+        sunstone_solver.connect_proof_tracer(&mut tracer);
+        if let Some(t) = terminator.as_mut() {
+            sunstone_solver.connect_terminator(t);
+        }
+        let (verdict, propagator) =
+            solve_sunstone(sunstone_solver, glue, solver_state, setup, allow_unverified);
+        let status = match verdict {
+            Verdict::Sat => Status::SATISFIABLE,
+            Verdict::Unsat | Verdict::UnsatUnverified => Status::UNSATISFIABLE,
+            Verdict::Unknown => Status::UNKNOWN,
+        };
+        let propagator =
+            propagator.expect("the Sunstone shell gave up (a decision level overflowed i32)");
+        (status, propagator)
     } else {
+        let mut propagator =
+            CadicalPropagator::new(CustomExternalPropagator::new(solver_state, setup), glue);
         match &mut solver {
             Backend::Cadical(cadical) => cadical.connect_external_propagator(&mut propagator),
             #[cfg(feature = "minisat")]
@@ -236,41 +255,25 @@ pub fn cdcl_decision_procedure(
 
         // Add all clauses to the solver: the input CNF, then the side constraints (added as theory
         // lemmas so that they appear as such in the proof)
-        for (side, theory) in [(false, None), (true, Some(Theory::Datatypes))] {
+        for side in [false, true] {
             for j in 0..propagator.glue.buffered_len(side) {
-                debug_println!(
-                    11,
-                    2,
-                    "Adding clause #{}: {:?}",
-                    j + 1,
-                    propagator.glue.buffered(side, j)
-                );
                 add_clause_to_proof_and_solver(
                     &mut solver,
                     &mut propagator.glue,
-                    &propagator.solver_state.cnf_cache,
+                    &propagator.callbacks.solver_state.cnf_cache,
                     &proof_tracer,
                     side,
                     j,
-                    theory,
                 );
             }
         }
 
         // Observe all known CNF variables at startup
-        propagator.sync_new_vars();
+        propagator.callbacks.sync_new_vars();
 
         debug_println!(2, 1, "All clauses added, starting solver");
 
-        for j in 0..propagator.glue.buffered_len(true) {
-            match propagator.glue.buffered(true, j).len() {
-                0 | 1 => {}
-                2 => propagator.stats.binary_clauses += 1,
-                _ => propagator.stats.clauses += 1,
-            }
-        }
-
-        match &mut solver {
+        let result = match &mut solver {
             Backend::Cadical(cadical) => {
                 let status = cadical_spec::solve(cadical);
                 // The verified `unsat` exit: `unsat` is answered only if `Glue::unsat` proves it.
@@ -298,7 +301,8 @@ pub fn cdcl_decision_procedure(
                 result
             }
             Backend::Sunstone => unreachable!(),
-        }
+        };
+        (result, propagator.callbacks)
     };
 
     // An accepted model is not known to be a model of the input if an arithmetic check gave up
@@ -397,8 +401,7 @@ fn write_partial_proof(path: &std::path::Path, result: Status, proof_tracer: &SM
 }
 
 /// Records buffered clause `j` (`side`: side constraint `j`, else input clause `j`) before the
-/// SAT solver can synchronously simplify or delete it, then adds it. A missing `theory` denotes an
-/// original CNF clause; `Some` a side constraint.
+/// SAT solver can synchronously simplify or delete it, then adds it.
 fn add_clause_to_proof_and_solver(
     solver: &mut Backend,
     glue: &mut Glue,
@@ -406,18 +409,8 @@ fn add_clause_to_proof_and_solver(
     proof_tracer: &RefCell<SMTProofTracer>,
     side: bool,
     j: usize,
-    theory: Option<Theory>,
 ) {
-    {
-        let clause = glue.buffered(side, j);
-        let mut proof_tracer = proof_tracer.borrow_mut();
-        if let Some(theory) = theory {
-            proof_tracer.add_theory_clause(clause, theory);
-        } else {
-            proof_tracer.add_original_clause(clause);
-        }
-        proof_tracer.register_clause_for_cadical_callback(clause);
-    }
+    record_buffered_clause(proof_tracer, glue.buffered(side, j), side, j);
 
     match solver {
         // TODO `clause1()`, `clause2()`, etc. might be more efficient
@@ -427,89 +420,6 @@ fn add_clause_to_proof_and_solver(
             let _ = cache;
             minisat.add_clause(glue.buffered(side, j))
         }
-        Backend::Sunstone => unreachable!("run_sunstone adds the clauses itself"),
+        Backend::Sunstone => unreachable!("solve_sunstone adds the clauses itself"),
     }
-}
-
-/// Runs the search on Sunstone, which owns `propagator` during `solve()` and gives it back for
-/// the post-processing. Sunstone's `unsat` does not go through the verified exit
-/// `Glue::unsat`, so it is outside the verified claim (`--verified-fragment` rejects it).
-///
-/// The clauses go in before the propagator is connected, unlike on CaDiCaL: once connected, the
-/// solver owns the propagator, and with it the glue.
-///
-/// The proof tracer is connected in every run, as on CaDiCaL: the registration protocol of
-/// `SMTProofTracer` consumes a registration when Sunstone echoes the clause.
-fn run_sunstone<'p>(
-    propagator: CustomExternalPropagator<'p>,
-    proof_tracer: &Rc<RefCell<SMTProofTracer>>,
-    terminator: Option<&mut DeadlineTerminator>,
-) -> (Status, CustomExternalPropagator<'p>) {
-    let mut propagator = propagator;
-    // Declared before the solver, which borrows it, so that it outlives it.
-    let mut tracer = SunstoneTracer::new(ProofHandle::new(Rc::clone(proof_tracer)));
-    let mut solver: sunstone::Solver<SunstoneAdapter<CustomExternalPropagator<'p>>> =
-        sunstone::Solver::new(&[]);
-    // Before any clause: Sunstone accepts a tracer only while its proof is empty.
-    solver.connect_proof_tracer(&mut tracer);
-    if let Some(t) = terminator {
-        solver.connect_terminator(t);
-    }
-
-    debug_println!(2, 0, "CDCL: Starting CDCL solver (Sunstone)");
-    debug_println!(
-        1,
-        1,
-        "Adding {} clauses to solver",
-        propagator.glue.buffered_len(false)
-    );
-
-    // The input CNF, then the side constraints, each recorded with the proof tracer first, as on
-    // the other backends
-    for (side, theory) in [(false, None), (true, Some(Theory::Datatypes))] {
-        for j in 0..propagator.glue.buffered_len(side) {
-            let clause = propagator.glue.buffered(side, j);
-            debug_println!(11, 2, "Adding clause #{}: {:?}", j + 1, clause);
-            {
-                let mut proof_tracer = proof_tracer.borrow_mut();
-                if let Some(theory) = theory {
-                    proof_tracer.add_theory_clause(clause, theory);
-                } else {
-                    proof_tracer.add_original_clause(clause);
-                }
-                proof_tracer.register_clause_for_cadical_callback(clause);
-            }
-            solver.add_clause(clause);
-        }
-    }
-
-    // Observe all known CNF variables at startup
-    propagator.sync_new_vars();
-    let observed = propagator.take_observed_vars();
-
-    debug_println!(2, 1, "All clauses added, starting solver");
-
-    for j in 0..propagator.glue.buffered_len(true) {
-        match propagator.glue.buffered(true, j).len() {
-            0 | 1 => {}
-            2 => propagator.stats.binary_clauses += 1,
-            _ => propagator.stats.clauses += 1,
-        }
-    }
-
-    solver.connect_external_propagator(SunstoneAdapter::new(propagator));
-    for var in observed {
-        solver.add_observed_var(var);
-    }
-
-    let status = match solver.solve() {
-        sunstone::SolveResult::Sat => Status::SATISFIABLE,
-        sunstone::SolveResult::Unsat => Status::UNSATISFIABLE,
-        sunstone::SolveResult::Unknown => Status::UNKNOWN,
-    };
-    let propagator = solver
-        .disconnect_external_propagator()
-        .expect("the propagator was connected")
-        .into_inner();
-    (status, propagator)
 }

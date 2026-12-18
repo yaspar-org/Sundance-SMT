@@ -88,6 +88,13 @@ pub mod term_lits;
 pub mod glue;
 // The verified external-clause queue, used by the propagator.
 pub mod clause_queue;
+// The verified propagator shell of the Sunstone backend, and the driver that runs Sunstone with
+// it and gives its verified `unsat`.
+// The ghost arguments are erased by `cargo build`, and `verus!` expands field patterns.
+#[allow(dead_code, unused_variables, non_shorthand_field_patterns)]
+pub(crate) mod sunstone_shell;
+#[allow(dead_code, non_shorthand_field_patterns)]
+pub(crate) mod sunstone_driver;
 // Specs for the collections verified code uses, and verified smoke tests for them.
 #[cfg(verus_only)]
 mod collections_check;

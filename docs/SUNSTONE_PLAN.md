@@ -7,7 +7,11 @@ suggested on 2026-12-18 are B0a–B0d, right after B0. **B0a was done on 2026-12
 no-go** for the ownership split as scoped (see its result). The user then chose to anchor the
 signature with a spec constant instead (decision 13). **B0e was done on 2026-12-18 and is a
 go**: the anchor and the real-type shell establish P1–P3 and every `push_*` precondition with
-no trust beyond the approved T-Y4 text (see its result). **The next step is B1.**
+no trust beyond the approved T-Y4 text (see its result). **B1 and B2 were done on 2026-12-18**
+(see the result at the end of B1); a Verus bug added the call-site obligation S19, which needs
+the user's review. B3's lemmas (`lemma_bridge`) and B4's theorem are in the driver already;
+**the next step is the rest of B4**: accepting Sunstone under `--verified-fragment`, after the
+review of S19.
 The user approved the T-C2 text on 2026-12-16. Revised on 2026-12-16: hooking up Sunstone's proof tracer moves from B1 into part A
 (A4), so that Sundance keeps producing proofs on the Sunstone backend. Revised on 2026-12-15: part A is
 now the smallest change that runs Sunstone, as an opt-in backend whose `unsat` is outside the
@@ -1461,6 +1465,59 @@ Sunstone path), the proof tracer, and the stats.
     reviewed obligations as before.
   - **Order and cost:** the clause order must not change, and the cost is benchmarked (the
     zero-overhead rule).
+
+**Result (2026-12-18): done, together with B2.** The driver needs the verified shell, so B2
+landed in the same change.
+
+- **Files:** `src/verified/sunstone_driver.rs` (`solve_sunstone`, `Verdict`) and
+  `src/verified/sunstone_shell.rs` (the shell, the mirror, `LitMirror`, the push requests
+  `Req` and `respond`). `src/sunstone_adapter.rs` and its six unit tests are deleted, and with
+  them T-C2. `run_sunstone` is gone from `cdcl.rs`.
+- **The theorem:** `solve_sunstone` ensures
+  `r.0 is Unsat ==> unsat_sound(glue.sig0(), glue.inputs(), Answer::Unsat)`. It needs no
+  trusted item beyond the approved T-Y4 anchor. Its hooks claim nothing.
+- **A Verus bug moved the connections out of the driver.** Verus rejects a `dyn` of a trait
+  from another crate with "trait … not declared to Verus". The delayed dyn-compatibility check
+  (`finish_dyn_compatability_checks`, `vir/src/well_formed.rs`) builds its trait map from the
+  local crate's traits only. Upstream `main` (`f049e6dc1`) still has it. A `dyn` of a local
+  trait passes. `connect_proof_tracer` and `connect_terminator` take
+  `&mut dyn sunstone::Tracer` and `&mut dyn Terminator`, so on 2026-12-18 the user chose this
+  layout:
+  - `cdcl.rs` builds the solver (`Solver::new(&[])`) and connects the tracer and the
+    terminator;
+  - the driver takes the solver and requires its state (the invariant, no propagator, no
+    assumptions, `clauses() == glue.base()`);
+  - that call-site obligation is the new S19 (register review). It is outside the claim, like
+    the backend.
+- **The push-request split:**
+  - The callback code (`CustomExternalPropagator`) pushes through a `ClauseSink`.
+  - On CaDiCaL and MiniSat, the sink is the glue itself. The new `CadicalPropagator` owns the
+    glue and the assignment vector, and it applies each request right away, in the same order
+    as before.
+  - On Sunstone, the hooks collect `Req`s, and the shell applies them with the verified
+    `push_buffer` and `push_skolem`.
+  - Unverified clauses (arithmetic backends outside the verified configuration) are delivered
+    in their queue order and taint the shell. Its `unsat` is then `UnsatUnverified`, which is
+    never claimed. With the default arithmetic they would poison the shell instead.
+  - The mirror's `values()` replaces the assignment vector on Sunstone, so the vector is not
+    duplicated.
+- **B3 and B4:** the bridge lemmas are `lemma_bridge` in the driver, not in a separate
+  `sunstone_bridge.rs`. The driver proves B4's theorem, but `--verified-fragment` still rejects
+  Sunstone (the rest of B4, after the review of S19). Sunstone is still opt-in (B5).
+- **Checks:**
+  - Verus: 1001 verified, 0 errors (946 before).
+  - clippy `--tests -D warnings`, the copyright check and rustfmt on the changed unverified
+    files pass. `--workspace` clippy and `cargo fmt --check` still report the earlier findings
+    in `verification/sunstone-proto` and in `src/verified/`.
+  - Unit tests: 312 pass (318 before, minus the adapter's 6).
+  - `tests/sunstone_backend_test.rs`: 8 pass.
+  - Regression suite, 485 files: 0 incorrect on CaDiCaL (477 correct) and on Sunstone (478
+    correct, 5 over the limit), as in part A.
+- **Cost on the CaDiCaL path:** none measurable. The setup is the B0e one: 485 files, release
+  builds, `--no-default-features`, best of 3 per file, this change against `HEAD`. Every answer
+  is the same. 13 files end the same way on both builds: 8 in an error and 5 at the 20 s
+  timeout. The other 472 take 25.92 s before and 25.96 s after (+0.19%, within noise). On the
+  largest files the change is between −0.7% and +0.7%.
 
 ### B2. Verified trait methods of `SunstonePropagator`
 
