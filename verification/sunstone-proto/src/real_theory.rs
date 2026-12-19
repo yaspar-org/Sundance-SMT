@@ -32,7 +32,15 @@ pub struct RealTheory {
 impl RealTheory {
     pub fn new(ss: SolverState, skolemize: Option<Term>, euf: bool, tamper: bool) -> Self {
         let observed_up_to = ss.cnf_cache.next_var();
-        RealTheory { ss, skolemize, euf, tamper, level: 0, started: false, observed_up_to }
+        RealTheory {
+            ss,
+            skolemize,
+            euf,
+            tamper,
+            level: 0,
+            started: false,
+            observed_up_to,
+        }
     }
 
     /// Ask the shell to observe the variables allocated since the last call.
@@ -146,9 +154,15 @@ mod tests {
         assertions.push(not_f);
         let mut ss = SolverState::new(context, true, false, false, false);
         ss.cnf_cache.set_describing(true);
-        let let_free: Vec<Term> = assertions.iter().map(|a| a.let_elim(&mut ss.context)).collect();
+        let let_free: Vec<Term> = assertions
+            .iter()
+            .map(|a| a.let_elim(&mut ss.context))
+            .collect();
         let expanded = let_free.gsubst_all(&mut ss.context);
-        let expanded: Vec<Term> = expanded.iter().map(|t| t.let_elim(&mut ss.context)).collect();
+        let expanded: Vec<Term> = expanded
+            .iter()
+            .map(|t| t.let_elim(&mut ss.context))
+            .collect();
         let mut glue = Glue::new(&ss.context, &ss.cnf_cache, expanded.clone());
         let mut nnfs = Vec::new();
         for (i, e) in expanded.iter().enumerate() {
@@ -166,7 +180,10 @@ mod tests {
     #[test]
     fn plain_sat() {
         let (glue, ss, _) = setup("(declare-const p Bool) (assert p)");
-        assert!(matches!(solve_real(glue, ss, None, true, false), Verdict::Sat));
+        assert!(matches!(
+            solve_real(glue, ss, None, true, false),
+            Verdict::Sat
+        ));
     }
 
     #[test]
@@ -175,7 +192,10 @@ mod tests {
         let src = "(declare-sort U 0) (declare-const a U) (declare-const b U) (declare-const c U)
                    (assert (= a b)) (assert (= b c)) (assert (not (= a c)))";
         let (glue, ss, _) = setup(src);
-        assert!(matches!(solve_real(glue, ss, None, true, false), Verdict::Unsat));
+        assert!(matches!(
+            solve_real(glue, ss, None, true, false),
+            Verdict::Unsat
+        ));
     }
 
     #[test]
@@ -183,7 +203,10 @@ mod tests {
         let src = "(declare-sort U 0) (declare-const a U) (declare-const b U) (declare-const c U)
                    (assert (= a b)) (assert (= b c)) (assert (not (= a c)))";
         let (glue, ss, _) = setup(src);
-        assert!(matches!(solve_real(glue, ss, None, false, false), Verdict::Sat));
+        assert!(matches!(
+            solve_real(glue, ss, None, false, false),
+            Verdict::Sat
+        ));
     }
 
     #[test]
@@ -194,7 +217,10 @@ mod tests {
                    (assert (exists ((x U)) (and (p x) (not (p x)))))";
         let (glue, ss, nnfs) = setup(src);
         let q = nnfs[0].clone();
-        assert!(matches!(solve_real(glue, ss, Some(q), false, false), Verdict::Unsat));
+        assert!(matches!(
+            solve_real(glue, ss, Some(q), false, false),
+            Verdict::Unsat
+        ));
     }
 
     #[test]
@@ -202,7 +228,10 @@ mod tests {
         let src = "(declare-sort U 0) (declare-fun p (U) Bool)
                    (assert (exists ((x U)) (and (p x) (not (p x)))))";
         let (glue, ss, _) = setup(src);
-        assert!(matches!(solve_real(glue, ss, None, false, false), Verdict::Sat));
+        assert!(matches!(
+            solve_real(glue, ss, None, false, false),
+            Verdict::Sat
+        ));
     }
 
     #[test]
@@ -211,6 +240,9 @@ mod tests {
         // but in the solver's cache its variable stands for `p`: pushing it would refute a
         // satisfiable input. The shell refuses it and does not answer `sat`.
         let (glue, ss, _) = setup("(declare-const p Bool) (assert p)");
-        assert!(matches!(solve_real(glue, ss, None, false, true), Verdict::Unknown));
+        assert!(matches!(
+            solve_real(glue, ss, None, false, true),
+            Verdict::Unknown
+        ));
     }
 }

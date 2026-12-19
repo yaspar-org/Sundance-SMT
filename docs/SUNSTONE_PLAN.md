@@ -13,7 +13,10 @@ the user's review. B3's lemmas (`lemma_bridge`) and B4's theorem are in the driv
 **The user approved S19 on 2026-12-19, and B4 was finished the same day**: `--verified-fragment`
 accepts Sunstone (see B4's result). **B5 was done on 2026-12-19**: Sunstone is the default, and
 CaDiCaL is behind the `cadical` feature (see B5's result). **B6 was done on 2026-12-19**: the user approved
-the register text (see B6's result). **The next step is B7.**
+the register text (see B6's result). **B7 was done on 2026-12-19**: everything verifies with
+0 errors in both feature sets, and Sunstone verifies at the pin (see B7's result). **B8 was
+done on 2026-12-19**: the matrix passes, the benchmarks have no failures, and part B costs
+nothing measurable at run time (see B8's result). **Part B is done**: B9's criteria are met.
 The user approved the T-C2 text on 2026-12-16. Revised on 2026-12-16: hooking up Sunstone's proof tracer moves from B1 into part A
 (A4), so that Sundance keeps producing proofs on the Sunstone backend. Revised on 2026-12-15: part A is
 now the smallest change that runs Sunstone, as an opt-in backend whose `unsat` is outside the
@@ -1832,6 +1835,28 @@ the glue built by `Glue::new`.
 - Record the counts and the times.
 - GitHub CI gets no changes beyond A8 and B5 (§2, decision 8).
 
+**Result (2026-12-19): done.** Verus `0.2026.11.04.f049e6d` (the local Verus, as accepted in
+A0). Cold runs used a fresh target dir each, one after the other on the same host.
+
+| Run | vstd | ipasir-spec | spec | sunstone | solver | Errors | Wall (cold) |
+|---|---|---|---|---|---|---|---|
+| Sundance, default | 2159 | 6 | 359 | 824 | 998 | 0 | 56 s |
+| Sundance, `--features cadical` | 2159 | 6 | 359 | 824 | 1001 | 0 | 69 s |
+| Sunstone at `4131da4` (T-SS1) | 2159 | 6 | – | 824 | – | 0 | 35 s |
+
+- Each run also prints `0 verified, 0 errors` for a target with no `verus!` code: the
+  `sundance-smt` binary, or Sunstone's binary.
+- **Warm runs** (all dependencies cached, nothing changed): under 1 s. Re-verifying only
+  `sundance-smt` takes 19 s (default) and 20 s (`cadical`).
+- **The prototype crate** `verification/sunstone-proto`, which the root run does not cover:
+  99 verified, 0 errors, as in B0e.
+- **No `admit()` and no `assume(`** in `src/`, `verification/spec` or
+  `verification/sunstone-proto` (B9's first item).
+- **One fix:** the first run warned that `lemma_induced_agree` in `src/verified/glue.rs` had a
+  parameter named `I` (`non_snake_case`), added in B0. It is now `interp`, and both feature sets
+  re-verify with the same counts and no warnings.
+- CI is unchanged.
+
 ### B8. Re-run the tests and benchmarks
 
 - Run the whole matrix (items 1, 2 and 4–8).
@@ -1844,14 +1869,61 @@ the glue built by `Glue::new`.
 - **Expected result:** no failures under the §3 criterion.
 - **Zero-overhead check:** the run-time cost of these changes is measured here.
 
+**Result (2026-12-19): done.** Details are in `bench-results/NOTES.md` (untracked); the logs
+are `bench-results/matrix/b8-*.log`.
+
+- **Matrix:** every item passes.
+  - Item 1: 303 tests. Item 4 (unit, `cadical`): 313 tests.
+  - Item 2, and items 4 and 5 for the release tests on CaDiCaL and MiniSat: every test binary
+    passes, and the regression suite has 485 files and 0 incorrect on each backend.
+  - Item 5: `cargo check --features minisat` passes.
+  - Item 6: clippy `-D warnings` is clean with no features, `cadical`, `minisat`, and both.
+    CI's rustdoc command also passes (without `local-z3`).
+  - Item 7 is B7. Item 8: the copyright check passes.
+  - `cargo fmt --check` found formatting differences in 12 files that part B added or changed
+    (import and `mod` order, line wrapping). `cargo fmt --all` fixed them. Items 1, 6 and 7
+    passed again afterwards, with the same counts.
+- **Benchmarks:** no failures in any of the four comparisons (the script exits 0 for all).
+
+  | Run | UNSAT | UNKNOWN | TIMEOUT | ERROR | Differences from part A, same backend |
+  |---|---|---|---|---|---|
+  | `partB-cadical` | 3118 | 24 | 620 | 1 | 0 |
+  | `partB-sunstone` | 3147 | 26 | 589 | 1 | 1 |
+
+  - `partB-cadical` has the same category as `partA-cadical` and as the baseline on every
+    file.
+  - The one difference between `partB-sunstone` and `partA-sunstone` is a TIMEOUT→UNSAT
+    file at the limit (`verussystems/ironkv-smt-delegation_map_v.16`, 10.02 s → 9.87 s).
+    Against the baseline, `partB-sunstone` has A7's 54 differences plus this one.
+- **Zero-overhead check: no measurable cost.** Time over the `unsat` files both runs answer
+  (total ratio, median per-file ratio):
+
+  | Comparison | All common `unsat` | Files of 1 s or more |
+  |---|---|---|
+  | `partB-cadical` / `partA-cadical` | 1.003, 1.000 | 1.001, 1.000 (231 files) |
+  | `partB-sunstone` / `partA-sunstone` | 0.989, 1.000 | 0.995, 0.997 (215 files) |
+
+  A7's noise floor (`partA-cadical` / baseline) was 0.984.
+- **The median ratio of `partB-sunstone` against the baseline is 0.86** (A7: 1.00). This is
+  start-up time, not search:
+  - the default build no longer links CaDiCaL or libstdc++, and starts faster: 1.05 ms per
+    run on `(assert false)` against 1.56 ms;
+  - times have 0.01 s resolution, and most files take 0.04–0.05 s, so the 0.5 ms moves many
+    of them down a bucket. The CDF is `bench-results/partB-cdf.png`.
+- **Proof spot check** (A7's sample, with the `cadical` build): all 50 files answer `unsat`,
+  with well-formed proofs, on both backends. The `--proof` overhead is as in A7 (×1.02 on
+  CaDiCaL, ×1.11 on Sunstone). All 100 proofs have the same size as in A7, byte for byte.
+
 ### B9. Exit criteria for part B
 
-- [ ] `cargo verus verify` passes with no `admit` and no `assume`.
-- [ ] In the default configuration, nothing about the SAT solver is trusted beyond T-SS1, and
+- [x] `cargo verus verify` passes with no `admit` and no `assume` (B7).
+- [x] In the default configuration, nothing about the SAT solver is trusted beyond T-SS1, and
       part B added no other trusted or reviewed item, unless the user approved it after B0.
-- [ ] Sunstone is the default, and CaDiCaL is behind the `cadical` feature.
-- [ ] The matrix and the benchmarks pass, as in A9.
-- [ ] The user has approved the register and doc changes.
+      The exceptions are the T-Y4 extension (B0e) and S19 (B4), both approved (B6).
+- [x] Sunstone is the default, and CaDiCaL is behind the `cadical` feature (B5).
+- [x] The matrix and the benchmarks pass, as in A9 (B8).
+- [x] The user has approved the register and doc changes (B6).
+- [ ] Commits only when the user asks.
 
 ## 7. Order and checkpoints
 

@@ -77,10 +77,7 @@ impl TheoryState {
             let v = self.cache.new_var(sym);
             assert!(v > 0);
             self.skolem_var = v;
-            let clause: Vec<i32> = clause
-                .iter()
-                .map(|&l| if l == 0 { v } else { l })
-                .collect();
+            let clause: Vec<i32> = clause.iter().map(|&l| if l == 0 { v } else { l }).collect();
             let k = ToySkolem::new(&self.cache, sym, clause).expect("skolem batch is valid");
             self.cache.add_symbol(sym);
             reqs.push(Request::Observe(v));
@@ -113,7 +110,12 @@ impl TheoryState {
         self.first_requests()
     }
 
-    pub fn on_check_model(&mut self, _g: &ToyGlue, _m: &Mirror, _model: &[i32]) -> (bool, Vec<Request>) {
+    pub fn on_check_model(
+        &mut self,
+        _g: &ToyGlue,
+        _m: &Mirror,
+        _model: &[i32],
+    ) -> (bool, Vec<Request>) {
         self.check_calls += 1;
         let mut reqs = self.first_requests();
         if self.rejected {
@@ -135,7 +137,12 @@ impl TheoryState {
 
     pub fn on_decide(&mut self, _g: &ToyGlue, _m: &Mirror) -> (i32, Vec<Request>) {
         let reqs = self.first_requests();
-        let lit = self.script.decisions.get(self.decide_calls).copied().unwrap_or(0);
+        let lit = self
+            .script
+            .decisions
+            .get(self.decide_calls)
+            .copied()
+            .unwrap_or(0);
         self.decide_calls += 1;
         (lit, reqs)
     }
@@ -184,14 +191,20 @@ mod tests {
     #[test]
     fn lemma_makes_unsat() {
         // [1] is valid: variable 1 stands for symbol 10.
-        let script = Script { lemmas: vec![vec![1]], ..Default::default() };
+        let script = Script {
+            lemmas: vec![vec![1]],
+            ..Default::default()
+        };
         let v = run(vec![vec![-1], vec![1, 2]], vec![1, 2], script);
         assert!(is_unsat(&v));
     }
 
     #[test]
     fn buffer_makes_unsat() {
-        let script = Script { buffered: vec![vec![1, -2], vec![3, 2]], ..Default::default() };
+        let script = Script {
+            buffered: vec![vec![1, -2], vec![3, 2]],
+            ..Default::default()
+        };
         let v = run(vec![vec![-1], vec![-3], vec![1, 2]], vec![1, 2, 3], script);
         assert!(is_unsat(&v));
     }
@@ -217,27 +230,40 @@ mod tests {
             ..Default::default()
         };
         // Variable 5 is the next fresh variable of the cache.
-        let v = run(vec![vec![-5, 2], vec![-2], vec![1, 3]], vec![1, 2, 3], script);
+        let v = run(
+            vec![vec![-5, 2], vec![-2], vec![1, 3]],
+            vec![1, 2, 3],
+            script,
+        );
         assert!(is_unsat(&v));
     }
 
     #[test]
     fn reject_once_then_sat() {
-        let script = Script { reject_once: Some(vec![3, -1]), ..Default::default() };
+        let script = Script {
+            reject_once: Some(vec![3, -1]),
+            ..Default::default()
+        };
         let v = run(vec![vec![1, 2]], vec![1, 2, 3], script);
         assert!(is_sat(&v));
     }
 
     #[test]
     fn reject_once_then_unsat() {
-        let script = Script { reject_once: Some(vec![3]), ..Default::default() };
+        let script = Script {
+            reject_once: Some(vec![3]),
+            ..Default::default()
+        };
         let v = run(vec![vec![-3], vec![1, 2]], vec![1, 2, 3], script);
         assert!(is_unsat(&v));
     }
 
     #[test]
     fn mismatch_poisons() {
-        let script = Script { bogus: vec![vec![1]], ..Default::default() };
+        let script = Script {
+            bogus: vec![vec![1]],
+            ..Default::default()
+        };
         let v = run(vec![vec![-1], vec![1, 2]], vec![1, 2], script);
         // The bogus clause would make it unsat; it is dropped, and `sat` is not answered.
         assert!(is_unknown(&v));
@@ -245,7 +271,10 @@ mod tests {
 
     #[test]
     fn silent_refusal_poisons() {
-        let script = Script { refuse_silently: true, ..Default::default() };
+        let script = Script {
+            refuse_silently: true,
+            ..Default::default()
+        };
         let v = run(vec![vec![1, 2]], vec![1, 2], script);
         assert!(is_unknown(&v));
     }
@@ -253,14 +282,21 @@ mod tests {
     #[test]
     fn bad_decisions_are_filtered() {
         // 7 is not observed, 0 and i32::MIN are not literals, 1 is assigned after [1] propagates.
-        let script = Script { decisions: vec![7, 0, i32::MIN, 1, -2, 2, 3], ..Default::default() };
+        let script = Script {
+            decisions: vec![7, 0, i32::MIN, 1, -2, 2, 3],
+            ..Default::default()
+        };
         let v = run(vec![vec![1], vec![2, 3]], vec![1, 2, 3], script);
         assert!(is_sat(&v));
     }
 
     #[test]
     fn observe_from_callback() {
-        let script = Script { observe: vec![3, 4], decisions: vec![4, -3], ..Default::default() };
+        let script = Script {
+            observe: vec![3, 4],
+            decisions: vec![4, -3],
+            ..Default::default()
+        };
         let v = run(vec![vec![1, 2], vec![3, 4]], vec![1], script);
         assert!(is_sat(&v));
     }

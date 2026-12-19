@@ -27,17 +27,17 @@ use crate::solver_state::SolverState;
 #[allow(unused_imports)]
 use crate::verified::clause_queue::*;
 use crate::verified::glue::Glue;
-#[cfg(verus_only)]
-use crate::verified::sunstone_shell::{initial_added, live_ok};
-use crate::verified::sunstone_shell::{LitMirror, Live, Shell};
 #[allow(unused_imports)]
 use crate::verified::solver_state_spec::*;
+use crate::verified::sunstone_shell::{LitMirror, Live, Shell};
+#[cfg(verus_only)]
+use crate::verified::sunstone_shell::{initial_added, live_ok};
 #[allow(unused_imports)]
 use crate::verified::yaspar_spec::*;
 #[allow(unused_imports)]
-use ipasir_spec::satisfiability::{Assignment as SAssignment, Clause as SClause};
-#[allow(unused_imports)]
 use ipasir_spec::satisfiability::*;
+#[allow(unused_imports)]
+use ipasir_spec::satisfiability::{Assignment as SAssignment, Clause as SClause};
 #[allow(unused_imports)]
 use sundance_spec::clauses::*;
 #[allow(unused_imports)]
@@ -47,9 +47,9 @@ use sundance_spec::top::SolveResult as Answer;
 #[cfg(verus_only)]
 use sundance_spec::top::unsat_sound;
 #[allow(unused_imports)]
-use sunstone::incremental::*;
-#[allow(unused_imports)]
 use sunstone::ExternalPropagator;
+#[allow(unused_imports)]
+use sunstone::incremental::*;
 use sunstone::{SolveResult, Solver};
 use vstd::prelude::*;
 use yaspar_ir::ast::Term;

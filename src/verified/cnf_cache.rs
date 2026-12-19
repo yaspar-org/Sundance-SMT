@@ -42,6 +42,7 @@ use crate::verified::sig_anchor::*;
 #[cfg(verus_only)]
 use crate::verified::view::*;
 use crate::verified::yaspar_spec::*;
+use std::rc::Rc;
 use sundance_spec::clauses::LitMap;
 #[cfg(verus_only)]
 use sundance_spec::clauses::*;
@@ -54,7 +55,6 @@ use sundance_spec::syntax::Sig;
 use sundance_spec::syntax::Term as STerm;
 #[cfg(verus_only)]
 use sundance_spec::typing::{lemma_sort_of_extends, wf_formula};
-use std::rc::Rc;
 use vstd::prelude::*;
 use yaspar_ir::ast::Sort as YSort;
 use yaspar_ir::ast::{Context, Str, Term};

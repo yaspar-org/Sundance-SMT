@@ -36,9 +36,9 @@ use crate::cadical_propagator::CustomExternalPropagator;
 use crate::verified::clause_buf::ClauseBuf;
 #[allow(unused_imports)]
 use crate::verified::clause_queue::*;
+use crate::verified::cnf_cache::CNFCache;
 #[cfg(verus_only)]
 use crate::verified::cnf_cache::{described, lemma_var_is_agree, var_is};
-use crate::verified::cnf_cache::CNFCache;
 use crate::verified::glue::Glue;
 #[cfg(verus_only)]
 use crate::verified::glue::agree_on;
@@ -54,11 +54,11 @@ use ipasir_spec::satisfiability::Clause as SClause;
 #[allow(unused_imports)]
 use ipasir_spec::satisfiability::*;
 #[allow(unused_imports)]
-use sundance_spec::clauses::*;
-#[allow(unused_imports)]
 use sundance_spec::clauses::Clause;
 #[cfg(verus_only)]
 use sundance_spec::clauses::var_of;
+#[allow(unused_imports)]
+use sundance_spec::clauses::*;
 #[cfg(verus_only)]
 use sundance_spec::skolem::lits_wf;
 #[allow(unused_imports)]

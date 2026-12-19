@@ -30,6 +30,7 @@ use crate::verified::cnf_cache::lit_mapped;
 #[cfg(verus_only)]
 use crate::verified::cnf_cache::{described, lemma_described_extend};
 use crate::verified::sig_anchor::SigAnchor;
+use std::rc::Rc;
 use sundance_spec::clauses::*;
 #[cfg(verus_only)]
 use sundance_spec::semantics::*;
@@ -38,7 +39,6 @@ use sundance_spec::skolem::lits_wf;
 use sundance_spec::syntax::{Sig, Term as STerm};
 #[cfg(verus_only)]
 use sundance_spec::tseitin::*;
-use std::rc::Rc;
 use vstd::prelude::*;
 
 verus! {

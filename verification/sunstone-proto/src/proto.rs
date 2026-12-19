@@ -8,15 +8,15 @@ use crate::theory::TheoryState;
 #[allow(unused_imports)]
 use ipasir_spec::notifications::*;
 #[allow(unused_imports)]
-use ipasir_spec::satisfiability::{Assignment as SAssignment, Clause as SClause};
-#[allow(unused_imports)]
 use ipasir_spec::satisfiability::*;
+#[allow(unused_imports)]
+use ipasir_spec::satisfiability::{Assignment as SAssignment, Clause as SClause};
 use sundance_smt::verified::clause_queue::ClauseQueue;
-use sundance_spec::clauses::{Assignment, Clause};
 #[allow(unused_imports)]
 use sundance_smt::verified::clause_queue::*;
 #[allow(unused_imports)]
 use sundance_spec::clauses::*;
+use sundance_spec::clauses::{Assignment, Clause};
 #[allow(unused_imports)]
 use sunstone::incremental::*;
 use sunstone::{

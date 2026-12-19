@@ -50,6 +50,7 @@ use crate::verified::clause_buf::ClauseBuf;
 use crate::verified::clause_queue::*;
 use crate::verified::cnf_cache::CNFCache;
 use crate::verified::nnf::nnf;
+use crate::verified::sig_anchor::SigAnchor;
 use crate::verified::skolem::SkolemBatch;
 use crate::verified::solver_state_spec::*;
 use crate::verified::tseitin::tseitin;
@@ -59,6 +60,7 @@ use crate::verified::view::*;
 use crate::verified::yaspar_spec::*;
 #[cfg(feature = "cadical")]
 use cadical_sys::CaDiCal;
+use std::rc::Rc;
 use sundance_spec::clauses::*;
 #[cfg(verus_only)]
 use sundance_spec::denote::lemma_wf_interp_mono;
@@ -77,8 +79,6 @@ use sundance_spec::top::*;
 use sundance_spec::tseitin::*;
 #[cfg(verus_only)]
 use sundance_spec::typing::lemma_sort_of_extends;
-use crate::verified::sig_anchor::SigAnchor;
-use std::rc::Rc;
 use vstd::prelude::*;
 use yaspar_ir::ast::{Context, Term};
 
@@ -1316,14 +1316,14 @@ pub open spec fn agree_on(l1: LitMap, l2: LitMap, c: Clause) -> bool {
 
 /// A clause is satisfied by the assignments two literal maps induce alike, if they agree at its
 /// variables.
-pub proof fn lemma_induced_agree(dt: sundance_spec::syntax::DtSig, I: Interp, l1: LitMap, l2: LitMap, c: Clause)
+pub proof fn lemma_induced_agree(dt: sundance_spec::syntax::DtSig, interp: Interp, l1: LitMap, l2: LitMap, c: Clause)
     requires
         agree_on(l1, l2, c),
     ensures
-        clause_sat(induced(dt, I, l1), c) == clause_sat(induced(dt, I, l2), c),
+        clause_sat(induced(dt, interp, l1), c) == clause_sat(induced(dt, interp, l2), c),
 {
-    let a1 = induced(dt, I, l1);
-    let a2 = induced(dt, I, l2);
+    let a1 = induced(dt, interp, l1);
+    let a2 = induced(dt, interp, l2);
     assert forall|i: int| #![trigger c[i]] 0 <= i < c.len() implies lit_true(a1, c[i]) == lit_true(
         a2,
         c[i],

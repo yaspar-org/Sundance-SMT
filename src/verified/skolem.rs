@@ -43,13 +43,15 @@ use crate::verified::instance::{is_quant, lemma_view_quant, qbody, qvars};
 #[cfg(verus_only)]
 use crate::verified::nnf::lemma_view_not;
 use crate::verified::nnf::nnf;
+use crate::verified::sig_anchor::SigAnchor;
+#[cfg(verus_only)]
+use crate::verified::sig_anchor::*;
 use crate::verified::solver_state_spec::*;
 use crate::verified::tseitin::tseitin;
 #[cfg(verus_only)]
-use crate::verified::sig_anchor::*;
-#[cfg(verus_only)]
 use crate::verified::view::*;
 use crate::verified::yaspar_spec::*;
+use std::rc::Rc;
 use sundance_spec::clauses::LitMap;
 #[cfg(verus_only)]
 use sundance_spec::clauses::*;
@@ -70,8 +72,6 @@ use sundance_spec::syntax::{Sig, Sym, Term as STerm};
 use sundance_spec::tseitin::{lemma_entailed_extend, lemma_lits_extend_trans};
 #[cfg(verus_only)]
 use sundance_spec::typing::*;
-use crate::verified::sig_anchor::SigAnchor;
-use std::rc::Rc;
 use vstd::prelude::*;
 use yaspar_ir::ast::Sort as YSort;
 #[cfg(verus_only)]

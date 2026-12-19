@@ -16,16 +16,16 @@
 //! never answers `sat`. Dropping clauses is sound for `unsat`.
 
 use crate::proto::Mirror;
+#[cfg(verus_only)]
+#[allow(unused_imports)]
+use crate::proto::{lemma_added_step, lemma_bridge, lemma_returned_append, response_clauses};
 use crate::real_theory::RealTheory;
 #[allow(unused_imports)]
 use ipasir_spec::notifications::*;
 #[allow(unused_imports)]
-use ipasir_spec::satisfiability::{Assignment as SAssignment, Clause as SClause};
-#[allow(unused_imports)]
 use ipasir_spec::satisfiability::*;
-#[cfg(verus_only)]
 #[allow(unused_imports)]
-use crate::proto::{lemma_added_step, lemma_bridge, lemma_returned_append, response_clauses};
+use ipasir_spec::satisfiability::{Assignment as SAssignment, Clause as SClause};
 use sundance_smt::solver_state::SolverState;
 use sundance_smt::verified::clause_buf::ClauseBuf;
 #[allow(unused_imports)]
@@ -47,12 +47,12 @@ use sundance_smt::verified::view::view_all;
 #[allow(unused_imports)]
 use sundance_smt::verified::yaspar_spec::*;
 #[allow(unused_imports)]
-use sundance_spec::clauses::*;
-#[allow(unused_imports)]
 use sundance_spec::clauses::Clause;
 #[cfg(verus_only)]
 #[allow(unused_imports)]
 use sundance_spec::clauses::var_of;
+#[allow(unused_imports)]
+use sundance_spec::clauses::*;
 #[cfg(verus_only)]
 #[allow(unused_imports)]
 use sundance_spec::skolem::lits_wf;
