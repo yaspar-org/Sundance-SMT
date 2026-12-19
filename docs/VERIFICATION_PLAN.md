@@ -125,7 +125,7 @@ input and of the configuration, and the call sites of the verified functions (S1
 |---|---|---|
 | yaspar-ir | Parsing and typechecking are correct, and so are let-elimination and `define-fun` inlining (T-F2). The structural trust layer (T-Y1–T-Y10): what term handles contain, what allocators and substitution return, hash-consing, and signature and freshness facts. The semantic view itself is untrusted spec code. | `src/verified/yaspar_spec.rs` (P1.3) |
 | Input checks (unverified) | The script is one non-incremental query (T-F2), the `Int` names are not redeclared (T-Y7), and every assertion reaching the solver lies in the verified fragment (T-F1). Established at run time by `theory_check.rs`: `reject_reserved_names`, `reject_incremental_commands`, `reject_recursive_definitions`, `reject_unsupported_theories` (on the typechecked and again on the expanded assertions, after `main` let-eliminates the inlined `define-fun` bodies), and, under `--verified-fragment`, `reject_outside_verified_fragment`. Verifying them is P8.4. | `input_ok` (`src/verified/view.rs`), `theory_check.rs`, `main.rs` |
-| Configuration check (unverified) | The run is the verified configuration (§1, §2.2): under `--verified-fragment`, `Args::reject_outside_verified_configuration` rejects every search option that does not have its default value, before the input is read (P7.6). The values that S11, S12 and S16 and the exclusion of MiniSat (P1.8) need, and the exclusion of the Sunstone backend, are checked by it. | `config.rs`, `main.rs` |
+| Configuration check (unverified) | The run is the verified configuration (§1, §2.2): under `--verified-fragment`, `Args::reject_outside_verified_configuration` rejects every search option that does not have its default value, before the input is read (P7.6). The values that S11, S12 and S16 and the exclusion of MiniSat (P1.8) need are checked by it. It accepts CaDiCaL and Sunstone as SAT backends. | `config.rs`, `main.rs` |
 | Unverified call sites | The preconditions of verified functions at their unverified call sites hold: the shim obligations S1–S18 (listed under P1.8), each discharged by an argument over the code and checked by review (P7.5). | `main.rs`, `cdcl.rs`, `cadical_propagator.rs`, `solver_state.rs`, `quantifiers/`, `arithmetic/` |
 | CaDiCaL | If `solve()` returns UNSAT, the set of clauses it received (original + external) is propositionally unsatisfiable. | `src/verified/cadical_spec.rs` (T-C1, P1.4) |
 | Solver state | `SolverState` is opaque; its hooks read and grow it as stated: field accesses (T-S1), growth only (T-S2), and the datatype declarations (T-S3). | `src/verified/solver_state_spec.rs` (P2.3, P6.1) |
@@ -186,13 +186,15 @@ Excluded from the verified configuration, and rejected under `--verified-fragmen
 the Z3 arithmetic backends, the from-scratch `Internal` arithmetic backend (it is kept for
 comparison only), `--arithmetic none`, the MiniSat and Sunstone SAT backends, `--ddsmt`, and
 the search heuristics with other than their default values. The Sunstone backend
-(`--sat-backend sunstone`, since 2026-12-16) is opt-in: its `unsat` does not go through
+(`--sat-backend sunstone`, since 2026-12-16) is opt-in, and its `unsat` does not go through
 `Glue::unsat`. Since 2026-12-18 the verified driver `solve_sunstone`
 (`src/verified/sunstone_driver.rs`) runs Sunstone behind the verified propagator shell
 (`src/verified/sunstone_shell.rs`), and proves that its `Verdict::Unsat` is `unsat_sound` for
 the glue's input. That proof adds no trusted item (beyond the T-Y4 anchor) and rests on the
-obligation S19, but the backend stays outside the verified configuration, and
-`--verified-fragment` still rejects it.
+obligation S19 (approved by the user on 2026-12-19). Since 2026-12-19, `--verified-fragment`
+accepts `--sat-backend sunstone`. That configuration trusts Sunstone's own verification at the
+pinned commit, in place of T-C1. The register entry for it (T-SS1) is not written yet; it
+comes with `SUNSTONE_PLAN.md` B6, for the user's review.
 `SUNSTONE_PLAN.md` describes how it enters the claim. Its type-invariant prototype stopped on
 2026-12-17 (the result is in `SUNSTONE_PLAN.md`, at the end of B0). Verus checks, without new
 trust, almost everything that a verified propagator shell needs:
@@ -212,9 +214,8 @@ The exception is the identity of the input signature. Two facts depend on it:
 On 2026-12-18 the user chose to anchor the input signature with a spec constant, through an
 extension of T-Y4 (the signature anchor, §2.1), whose text the user approved the same day. Its
 prototype is step B0e of `SUNSTONE_PLAN.md`; the anchor itself is in code (S3 now reads
-`cache.sig() == input_sig()`), and S2 and S4 stay as they are. Sunstone's `unsat` stays
-outside the claim until the shell of `SUNSTONE_PLAN.md` part B replaces the CaDiCaL-style
-propagator. Proof output (`proof/`, `--proof`,
+`cache.sig() == input_sig()`), and S2 and S4 stay as they are. The shell of
+`SUNSTONE_PLAN.md` part B then put Sunstone's `unsat` in the claim (above). Proof output (`proof/`, `--proof`,
 `--partial-proof`) is allowed but not verified: it does not affect the answer, and in-place
 verification replaces it as the trust story.
 
@@ -1070,8 +1071,7 @@ Effort is a rough size: S < 1 week, M 1–3 weeks, L > 3 weeks.
           a registered quantifier, so a closed `fwf` formula with a capture-free body, as in S17
           (a), and its binders are pairwise distinct (`binders_distinct`: each has its own
           `LocalId`, as in S17 (a)).
-        - **S19** (Sunstone backend; outside the claim, like the backend, until Sunstone enters
-          the verified configuration) The connected solver at `solve_sunstone`: `cdcl.rs` passes a
+        - **S19** (Sunstone backend; approved by the user on 2026-12-19) The connected solver at `solve_sunstone`: `cdcl.rs` passes a
           `sunstone::Solver` that satisfies `solver_invariant()`, has no propagator connected, no
           assumptions, and `clauses() == glue.base()` (empty, by the driver's own precondition on
           the glue). It is built by `Solver::new(&[])`, which ensures the invariant, no clauses,

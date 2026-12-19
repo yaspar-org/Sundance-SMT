@@ -175,8 +175,9 @@ instances would throw away most of the trail. MiniSat is configured with initial
 `true`, matching CaDiCaL. The paper (App. B) shows that phase `false` costs about 30
 percentage points on Verus.
 
-**Sunstone** is a CDCL solver verified with Verus. Its `unsat` is not yet part of the
-verified claim, as MiniSat's is not, so `--verified-fragment` rejects it (§14). Sunstone has
+**Sunstone** is a CDCL solver verified with Verus. Its `unsat` comes from the verified driver
+`solve_sunstone` and is part of the verified claim, so `--verified-fragment` accepts it (§14),
+unlike MiniSat. Sunstone has
 no `elevate` option and needs none: it backjumps minimally on external clauses itself. Its
 initial phase is `true`; it uses Luby restarts, LBD-based clause deletion and chronological
 backtracking, and has none of CaDiCaL's inprocessing. `run_sunstone` (`cdcl.rs`) drives it:
@@ -769,9 +770,8 @@ Verus benchmarks). `SOUNDNESS_CLAIM.md` explains the statement, and
   `--verified-fragment` and no other option except `--debug`, `--stats`, `--proof`,
   `--partial-proof`, `--trail-out` and `--timeout`. The flag enforces this (§4, step 0) and
   rejects inputs outside the verified fragment (§4, step 1). In particular, the SAT backend
-  must be CaDiCaL: the `unsat` of Sunstone and of MiniSat does not go through `Glue::unsat`.
-  Sunstone's adapter (§5.2) is inside `verus!`, but its methods are trusted (T-C2), and only
-  Sunstone's own verified code relies on them, so T-C2 is outside the claim's TCB.
+  must be CaDiCaL, whose `unsat` goes through `Glue::unsat`, or Sunstone, whose `unsat` comes
+  from the verified driver `solve_sunstone` (S19). MiniSat's goes through neither.
 - **What is trusted.** yaspar-ir (parsing, typechecking, let-elimination, inlining, and the
   facts about its terms the proof uses), CaDiCaL's `unsat` verdict, dashu's arithmetic, the
   collections' specs, the hooks into `SolverState` and the simplex search, Verus and its

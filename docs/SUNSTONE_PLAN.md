@@ -9,9 +9,9 @@ signature with a spec constant instead (decision 13). **B0e was done on 2026-12-
 go**: the anchor and the real-type shell establish P1–P3 and every `push_*` precondition with
 no trust beyond the approved T-Y4 text (see its result). **B1 and B2 were done on 2026-12-18**
 (see the result at the end of B1); a Verus bug added the call-site obligation S19, which needs
-the user's review. B3's lemmas (`lemma_bridge`) and B4's theorem are in the driver already;
-**the next step is the rest of B4**: accepting Sunstone under `--verified-fragment`, after the
-review of S19.
+the user's review. B3's lemmas (`lemma_bridge`) and B4's theorem are in the driver already.
+**The user approved S19 on 2026-12-19, and B4 was finished the same day**: `--verified-fragment`
+accepts Sunstone (see B4's result). **The next step is B5.**
 The user approved the T-C2 text on 2026-12-16. Revised on 2026-12-16: hooking up Sunstone's proof tracer moves from B1 into part A
 (A4), so that Sundance keeps producing proofs on the Sunstone backend. Revised on 2026-12-15: part A is
 now the smallest change that runs Sunstone, as an opt-in backend whose `unsat` is outside the
@@ -1578,6 +1578,16 @@ focus.
 - **The external clauses.** If `p0.external_clauses_added() == []`, then
   `returned_since(Some(p0), Some(p1))` equals `returned_clauses(p1.external_clauses_added())`.
 
+**Result (2026-12-18): done, in B1's driver** (`src/verified/sunstone_driver.rs`), not in a
+separate file; the spec crate still does not depend on `ipasir-spec`.
+
+- `view_clause` and `clause_of` have the same definition (`map_values(|l| l as int)`), so they
+  are interchangeable with no lemma; the shell and the glue use this (`=~=`).
+- The assignments: `lemma_bridge`.
+- The verdict: proved inline after `solve()`, from `Unsat`, no assumptions, and `is_failed`.
+- The external clauses: proved inline for any `added0` (the clauses the shell started with), a
+  generalization of the `[]` case, using `lemma_returned_append` from the shell.
+
 ### B4. The `unsat` exit for Sunstone
 
 The final check is a verified driver step. It ensures
@@ -1593,6 +1603,28 @@ the glue built by `Glue::new`.
 - **`--verified-fragment` accepts Sunstone:** `sat_backend` counts as verified for `Sunstone`
   and for `Cadical`. A6's rejection test becomes an acceptance test:
   `--verified-fragment --sat-backend sunstone` answers `unsat` on a small input.
+
+**Result (2026-12-19): done.** The user approved S19 as worded.
+
+- **The theorem and the exit** were done in B1 (`solve_sunstone`). `UnsatUnverified` cannot
+  happen under `--verified-fragment`. Only a shell with `allow_unverified` gets tainted, and
+  `cdcl.rs` sets that only for an arithmetic backend other than `internalincremental`, which
+  the flag rejects.
+- **`config.rs`:** `sat_backend` is verified for `Cadical | Sunstone`, and the message reads
+  "only cadical or sunstone". The test `rejects_sunstone_backend` is now
+  `accepts_sunstone_backend`.
+- **`tests/sunstone_backend_test.rs`:** `verified_fragment_rejects_sunstone` is now
+  `verified_fragment_accepts_sunstone`: with and without the flag, three small inputs (two
+  `unsat`, one `sat`) get the expected answer.
+- **Docs:** the statements that `--verified-fragment` rejects Sunstone are fixed in
+  `VERIFICATION_PLAN.md` (§2.1, S19, the check table), `ARCHITECTURE.md` (§5.1, §14),
+  `SOUNDNESS_CLAIM.md`, `README.md` and `CLAUDE.md`. The register entry T-SS1, for the trust in
+  Sunstone's own verification, is left to B6 and is noted as pending in §2.1. `ARCHITECTURE.md`
+  §5.2 still describes part A's `run_sunstone`; that is B5's update.
+- **Checks:** unit tests 312 pass; `sunstone_backend_test` 8 pass; clippy `--tests -D warnings`,
+  rustfmt and the copyright check pass. No `verus!` code changed. On 121 regression files
+  (every fourth), `--verified-fragment` gives the same answer on Sunstone as on CaDiCaL
+  (release build, 10 s limit).
 
 ### B5. Make Sunstone the default; CaDiCaL behind `cadical`
 

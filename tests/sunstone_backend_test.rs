@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Checks the Sunstone backend (`--sat-backend sunstone`) through the solver binary: that
-//! `--verified-fragment` rejects it, that its trimmed and partial eDRAT proofs are well formed,
+//! `--verified-fragment` accepts it, that its trimmed and partial eDRAT proofs are well formed,
 //! and that the propagator protocol works on inputs that exercise each kind of callback.
 
 use std::collections::HashSet;
@@ -96,21 +96,33 @@ fn assert_both_answer(input: &TempFile, expected: &str) {
     assert_eq!(answer(&o), expected, "CaDiCaL: {o:?}");
 }
 
+/// Sunstone's `unsat` comes from the verified driver, so `--verified-fragment` accepts it.
 #[test]
-fn verified_fragment_rejects_sunstone() {
-    let input = TempFile::input("unsat", "(assert false)\n(check-sat)\n");
-    let o = sunstone(&input.0, &["--verified-fragment"]);
-    assert_eq!(answer(&o), "", "must not answer: {o:?}");
-    assert!(!o.status.success(), "must fail: {o:?}");
-    let err = stderr(&o);
-    assert!(
-        err.contains("--verified-fragment") && err.contains("--sat-backend sunstone"),
-        "{err}"
-    );
-    // Without --verified-fragment, it is accepted.
-    let o = sunstone(&input.0, &[]);
-    assert!(o.status.success(), "{o:?}");
-    assert_eq!(answer(&o), "unsat", "{o:?}");
+fn verified_fragment_accepts_sunstone() {
+    let inputs = [
+        ("unsat-false", "(assert false)\n(check-sat)\n", "unsat"),
+        (
+            "unsat-euf",
+            "(declare-sort U 0)\n(declare-fun f (U) U)\n(declare-const a U)\n\
+             (declare-const b U)\n(assert (= a b))\n(assert (not (= (f a) (f b))))\n\
+             (check-sat)\n",
+            "unsat",
+        ),
+        (
+            "sat-euf",
+            "(declare-sort U 0)\n(declare-fun f (U) U)\n(declare-const a U)\n\
+             (declare-const b U)\n(assert (not (= (f a) (f b))))\n(check-sat)\n",
+            "sat",
+        ),
+    ];
+    for (name, contents, expected) in inputs {
+        let input = TempFile::input(name, contents);
+        for args in [&["--verified-fragment"][..], &[]] {
+            let o = sunstone(&input.0, args);
+            assert!(o.status.success(), "{name} {args:?}: {o:?}");
+            assert_eq!(answer(&o), expected, "{name} {args:?}: {o:?}");
+        }
+    }
 }
 
 /// The Skolem constants mentioned in `line`.

@@ -46,7 +46,7 @@ pub struct Args {
     pub arithmetic: ArithSolver,
     /// Run only what the Verus soundness proof covers: reject inputs outside its fragment
     /// (parametric datatypes and sorts) and any search option other than its default
-    /// (`--arithmetic internalincremental`, `--sat-backend cadical`, and no `--ddsmt`,
+    /// (`--arithmetic internalincremental`, `--sat-backend cadical` or `sunstone`, and no `--ddsmt`,
     /// `--eager-qi`, `--eager-skolem`, `--infer-triggers`, `--elevate`, `--batch-cap` or
     /// `--max-arith-conflicts-per-round`). See VERIFICATION_PLAN.md.
     #[arg(long, default_value_t = false)]
@@ -99,8 +99,9 @@ impl Args {
     /// - `--arithmetic`: only the incremental LIRA backend's conflicts are proved; the other
     ///   backends' go through `Glue::push_unverified`, which requires `false` (S16). This is
     ///   also required in a build with Z3, whose default is `z3incremental`.
-    /// - `--sat-backend`: the `unsat` of MiniSat and of Sunstone does not go through the verified
-    ///   exit `Glue::unsat`.
+    /// - `--sat-backend`: CaDiCaL's `unsat` goes through the verified exit `Glue::unsat` (T-C1),
+    ///   and Sunstone's through the verified driver `solve_sunstone` (S19). MiniSat's goes through
+    ///   neither.
     /// - `--lazy-dt`: when false, the unverified eager constructor-selector axioms would be added
     ///   (S11). Clap cannot set it to false today; it is checked anyway.
     /// - `--ddsmt`: `Glue::side_constraints` and the lazy datatype lemmas require it off, and its
@@ -114,7 +115,7 @@ impl Args {
     /// `--stats`, `--proof`, `--partial-proof` and `--trail-out` only write output (the proof
     /// tracer is connected in every run, and the debug and trail code only reads the solver
     /// state, or calls the verified `get_term_from_lit`, which keeps the cache and the term
-    /// table); `--timeout` stops CaDiCaL (`unknown`) and branch-and-bound (`unknown`, the exit it
+    /// table); `--timeout` stops the SAT solver (`unknown`) and branch-and-bound (`unknown`, the exit it
     /// also takes at its depth limit).
     fn search_options(&self) -> [(&'static str, bool, String); 10] {
         [
@@ -128,8 +129,11 @@ impl Args {
             ),
             (
                 "sat_backend",
-                self.sat_backend == SatBackend::Cadical,
-                format!("--sat-backend {} (only cadical)", self.sat_backend),
+                matches!(self.sat_backend, SatBackend::Cadical | SatBackend::Sunstone),
+                format!(
+                    "--sat-backend {} (only cadical or sunstone)",
+                    self.sat_backend
+                ),
             ),
             (
                 "lazy_dt",
@@ -205,7 +209,7 @@ pub enum SatBackend {
     Cadical,
     /// Minisat-UP
     Minisat,
-    /// Sunstone (CDCL, verified in Verus). Its `unsat` is outside the verified claim
+    /// Sunstone (CDCL, verified in Verus)
     Sunstone,
 }
 
@@ -364,9 +368,9 @@ mod tests {
         assert!(err.contains("--lazy-dt false"), "{err:?}");
     }
 
-    /// Sunstone's `unsat` is outside the verified claim, so `--verified-fragment` rejects it.
+    /// Sunstone's `unsat` comes from the verified driver, so `--verified-fragment` accepts it.
     #[test]
-    fn rejects_sunstone_backend() {
+    fn accepts_sunstone_backend() {
         let argv = [
             "--verified-fragment",
             "--arithmetic",
@@ -374,9 +378,7 @@ mod tests {
             "--sat-backend",
             "sunstone",
         ];
-        let err = check(&argv).expect_err("Sunstone must be rejected");
-        assert!(err.contains("--sat-backend sunstone"), "{err:?}");
-        // Without --verified-fragment, it is accepted.
+        assert_eq!(check(&argv), Ok(()));
         assert_eq!(check(&argv[1..]), Ok(()));
     }
 

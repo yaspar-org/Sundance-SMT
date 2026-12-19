@@ -65,7 +65,7 @@ The SAT solver is selected with `--sat-backend <backend>`:
 | Backend | Description |
 |---|---|
 | `cadical` | CaDiCaL (default). The backend of the verified configuration (`--verified-fragment`) |
-| `sunstone` | Sunstone, a SAT solver verified with Verus. Supports `--proof` and `--partial-proof`; not yet accepted by `--verified-fragment` |
+| `sunstone` | Sunstone, a SAT solver verified with Verus. Supports `--proof` and `--partial-proof`, and is accepted by `--verified-fragment` |
 | `minisat` | MiniSat with IPASIR-UP (requires `--features minisat`). No proofs |
 
 ## Arithmetic backends

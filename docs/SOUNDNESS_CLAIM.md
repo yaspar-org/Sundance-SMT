@@ -23,8 +23,8 @@ constructor, division by zero) is chosen freely by the interpretation (Part 1).
 The claim holds under three conditions, which the solver checks before the search:
 
 - **The configuration.** With `--verified-fragment`, every other option must have its default
-  value (giving the default explicitly is fine). Another arithmetic or SAT backend, a
-  non-default search heuristic or `--ddsmt` is an error, before the input is read.
+  value (giving the default explicitly is fine); the SAT backend may also be Sunstone.
+  Another arithmetic backend, MiniSat, a non-default search heuristic or `--ddsmt` is an error, before the input is read.
 - **The script** is one non-incremental query: no `push`, `pop`, `reset`, `reset-assertions`
   or `check-sat-assuming`, and no `assert` after the first `check-sat` or `exit`. The answer is
   about all of the script's assertions at once, which for an incremental script would not be
@@ -325,7 +325,8 @@ in the code, reviewed by the user) and the resulting claim (§2.2). In short:
   and its terms behave as the trust layer says (hash-consing, allocation, substitution, the
   declared signature, `wf_sig`).
 - **CaDiCaL**: when it says UNSAT, the clauses it received are propositionally unsatisfiable
-  (Part 2).
+  (Part 2). With `--sat-backend sunstone`, this is proved instead, from Sunstone's verified
+  specs, so the trust is in Sunstone's own Verus proof and its trusted items.
 - **dashu**: its integer and rational operations compute the mathematical ones.
 - **Specifications of unverified code**: the collections, the fields and hooks of the
   solver's state, and the simplex search, which reaches the verified simplex basis only
