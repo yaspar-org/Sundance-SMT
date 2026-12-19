@@ -9,7 +9,8 @@ use std::path::PathBuf;
 
 /// Default of `--eager-qi` (eager quantifier instantiation off).
 pub const DEFAULT_EAGER_QI: i32 = 0;
-/// Default of `--elevate`.
+/// Default of `--elevate` (the `cadical` feature).
+#[cfg(feature = "cadical")]
 pub const DEFAULT_ELEVATE: i32 = 3;
 /// Default of `--max-arith-conflicts-per-round` (uncapped).
 pub const DEFAULT_MAX_ARITH_CONFLICTS_PER_ROUND: usize = usize::MAX;
@@ -46,9 +47,9 @@ pub struct Args {
     pub arithmetic: ArithSolver,
     /// Run only what the Verus soundness proof covers: reject inputs outside its fragment
     /// (parametric datatypes and sorts) and any search option other than its default
-    /// (`--arithmetic internalincremental`, `--sat-backend cadical` or `sunstone`, and no `--ddsmt`,
-    /// `--eager-qi`, `--eager-skolem`, `--infer-triggers`, `--elevate`, `--batch-cap` or
-    /// `--max-arith-conflicts-per-round`). See VERIFICATION_PLAN.md.
+    /// (`--arithmetic internalincremental`, `--sat-backend sunstone` or `cadical`, and no
+    /// `--ddsmt`, `--eager-qi`, `--eager-skolem`, `--infer-triggers`, `--elevate`, `--batch-cap`
+    /// or `--max-arith-conflicts-per-round`). See VERIFICATION_PLAN.md.
     #[arg(long, default_value_t = false)]
     pub verified_fragment: bool,
     /// Turns on lazy datatype instantiation for certain axioms
@@ -70,10 +71,11 @@ pub struct Args {
     #[arg(long, default_value_t = false)]
     pub infer_triggers: bool,
     /// Propositional search engine driving the theory propagator
-    #[arg(long, default_value_t = SatBackend::Cadical, value_enum)]
+    #[arg(long, default_value_t = SatBackend::Sunstone, value_enum)]
     pub sat_backend: SatBackend,
     /// CaDiCaL elevate setting for lazy quantifier instantiation (0 to disable). Ignored by the
     /// other SAT backends
+    #[cfg(feature = "cadical")]
     #[arg(long, default_value_t = DEFAULT_ELEVATE)]
     pub elevate: i32,
     /// Set timeout in seconds (0 means no timeout)
@@ -99,15 +101,15 @@ impl Args {
     /// - `--arithmetic`: only the incremental LIRA backend's conflicts are proved; the other
     ///   backends' go through `Glue::push_unverified`, which requires `false` (S16). This is
     ///   also required in a build with Z3, whose default is `z3incremental`.
-    /// - `--sat-backend`: CaDiCaL's `unsat` goes through the verified exit `Glue::unsat` (T-C1),
-    ///   and Sunstone's through the verified driver `solve_sunstone` (S19). MiniSat's goes through
-    ///   neither.
+    /// - `--sat-backend`: Sunstone's `unsat` comes from the verified driver `solve_sunstone`
+    ///   (S19), and CaDiCaL's (the `cadical` feature) from the verified exit
+    ///   `Glue::unsat_cadical` (T-C1). MiniSat's comes from neither.
     /// - `--lazy-dt`: when false, the unverified eager constructor-selector axioms would be added
     ///   (S11). Clap cannot set it to false today; it is checked anyway.
     /// - `--ddsmt`: `Glue::side_constraints` and the lazy datatype lemmas require it off, and its
     ///   quantifier constraints are unproved (S12).
-    /// - `--eager-qi`, `--eager-skolem`, `--infer-triggers`, `--elevate`, `--batch-cap`,
-    ///   `--max-arith-conflicts-per-round`: search heuristics. Their clauses go through the same
+    /// - `--eager-qi`, `--eager-skolem`, `--infer-triggers`, `--elevate` (with the `cadical`
+    ///   feature), `--batch-cap`, `--max-arith-conflicts-per-round`: search heuristics. Their clauses go through the same
     ///   verified choke points, but the call-site obligations were reviewed, and the solver
     ///   benchmarked, with their defaults only.
     ///
@@ -117,8 +119,8 @@ impl Args {
     /// state, or calls the verified `get_term_from_lit`, which keeps the cache and the term
     /// table); `--timeout` stops the SAT solver (`unknown`) and branch-and-bound (`unknown`, the exit it
     /// also takes at its depth limit).
-    fn search_options(&self) -> [(&'static str, bool, String); 10] {
-        [
+    fn search_options(&self) -> Vec<(&'static str, bool, String)> {
+        vec![
             (
                 "arithmetic",
                 matches!(self.arithmetic, ArithSolver::InternalIncremental),
@@ -129,9 +131,9 @@ impl Args {
             ),
             (
                 "sat_backend",
-                matches!(self.sat_backend, SatBackend::Cadical | SatBackend::Sunstone),
+                self.sat_backend.is_verified(),
                 format!(
-                    "--sat-backend {} (only cadical or sunstone)",
+                    "--sat-backend {} (only sunstone or cadical)",
                     self.sat_backend
                 ),
             ),
@@ -156,6 +158,7 @@ impl Args {
                 !self.infer_triggers,
                 "--infer-triggers".to_string(),
             ),
+            #[cfg(feature = "cadical")]
             (
                 "elevate",
                 self.elevate == DEFAULT_ELEVATE,
@@ -205,17 +208,31 @@ impl Args {
 /// Propositional search engine behind the IPASIR-UP propagator
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SatBackend {
-    /// CaDiCaL (CDCL)
-    Cadical,
-    /// Minisat-UP
-    Minisat,
-    /// Sunstone (CDCL, verified in Verus)
+    /// Sunstone (CDCL, verified in Verus), the default
     Sunstone,
+    /// CaDiCaL (CDCL; needs the `cadical` feature)
+    #[cfg(feature = "cadical")]
+    Cadical,
+    /// Minisat-UP (needs the `minisat` feature)
+    Minisat,
+}
+
+impl SatBackend {
+    /// Whether the backend's `unsat` is in the verified claim.
+    fn is_verified(self) -> bool {
+        match self {
+            SatBackend::Sunstone => true,
+            #[cfg(feature = "cadical")]
+            SatBackend::Cadical => true,
+            SatBackend::Minisat => false,
+        }
+    }
 }
 
 impl std::fmt::Display for SatBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            #[cfg(feature = "cadical")]
             SatBackend::Cadical => write!(f, "cadical"),
             SatBackend::Minisat => write!(f, "minisat"),
             SatBackend::Sunstone => write!(f, "sunstone"),
@@ -277,6 +294,7 @@ mod tests {
         assert_eq!(check(&["--verified-fragment"]), Ok(()));
     }
 
+    #[cfg(feature = "cadical")]
     #[test]
     fn accepts_defaults_given_explicitly() {
         let explicit = [
@@ -325,6 +343,7 @@ mod tests {
         assert_eq!(check(&partial), Ok(()));
     }
 
+    #[cfg(feature = "cadical")]
     #[test]
     fn rejects_each_search_option() {
         let cases: [(&[&str], &str); 11] = [
@@ -379,6 +398,21 @@ mod tests {
             "sunstone",
         ];
         assert_eq!(check(&argv), Ok(()));
+        assert_eq!(check(&argv[1..]), Ok(()));
+    }
+
+    /// MiniSat's `unsat` is outside the verified claim.
+    #[test]
+    fn rejects_minisat_backend() {
+        let argv = [
+            "--verified-fragment",
+            "--arithmetic",
+            "internalincremental",
+            "--sat-backend",
+            "minisat",
+        ];
+        let err = check(&argv).expect_err("MiniSat must be rejected");
+        assert!(err.contains("--sat-backend minisat"), "{err:?}");
         assert_eq!(check(&argv[1..]), Ok(()));
     }
 

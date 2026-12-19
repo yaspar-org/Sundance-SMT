@@ -1,10 +1,9 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use cadical_sys::Status;
 use clap::Parser;
 use std::fs;
-use sundance_smt::cdcl::cdcl_decision_procedure;
+use sundance_smt::cdcl::{SolveStatus, cdcl_decision_procedure};
 use sundance_smt::cnf::CNFConversion;
 use sundance_smt::config::Args;
 use sundance_smt::solver_state::SolverState;
@@ -238,6 +237,7 @@ fn main() -> Result<(), String> {
         args.arithmetic,
         args.timeout,
         args.sat_backend,
+        #[cfg(feature = "cadical")]
         args.elevate,
         args.max_arith_conflicts_per_round,
         args.batch_cap,
@@ -245,15 +245,15 @@ fn main() -> Result<(), String> {
     );
 
     match return_value {
-        Status::SATISFIABLE => {
+        SolveStatus::Sat => {
             if quantifiers {
                 println!("unknown")
             } else {
                 println!("sat")
             }
         }
-        Status::UNSATISFIABLE => println!("unsat"),
-        Status::UNKNOWN => println!("unknown"),
+        SolveStatus::Unsat => println!("unsat"),
+        SolveStatus::Unknown => println!("unknown"),
     }
 
     if args.stats {

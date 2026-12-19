@@ -1,29 +1,33 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The verified glue between the solver and CaDiCaL.
+//! The verified glue between the solver and the SAT solver (Sunstone, or CaDiCaL with the
+//! `cadical` feature).
 //!
 //! [`Glue`] owns the external-clause queue and the ghost state of the soundness proof. Every
-//! clause that reaches CaDiCaL passes through one of its methods:
-//! * input clauses (before `solve()`): `main` buffers the input CNF ([`Glue::encode_input`]) and the side constraints ([`Glue::side_constraints`]), and `cdcl.rs` gives
-//!   them to CaDiCaL with [`Glue::add_buffered`], which calls `cadical_spec::add_clause`;
+//! clause that reaches the SAT solver passes through one of its methods:
+//! * input clauses (before `solve()`): `main` buffers the input CNF ([`Glue::encode_input`]) and the side constraints ([`Glue::side_constraints`]), and the
+//!   driver gives them to the SAT solver with [`Glue::add_buffered_sunstone`] (Sunstone's
+//!   verified `add_clause`) or `Glue::add_buffered_cadical` (`cadical_spec::add_clause`);
 //! * external clauses (the propagator, during `solve()`): [`Glue::push_valid`],
 //!   [`Glue::push_proved`] (e-graph conflicts, including the Nelson–Oppen probe
 //!   conflicts, `euf::conflict_clause`; the trichotomies; the lazy datatype lemmas, `dt_lazy`;
 //!   the occurs-check conflicts; the arithmetic conflicts, `ArithTranslator::check_backend`),
 //!   [`Glue::push_buffered`] (quantifier instances, `instance.rs`) and the Skolemization batch
-//!   [`Glue::push_skolem_batch`]. CaDiCaL pulls them with [`Glue::next_lit`]. The arithmetic
+//!   [`Glue::push_skolem_batch`]. They leave the queue through [`Glue::next_lit`] (Sunstone's
+//!   shell, or CaDiCaL and MiniSat pulling them). The arithmetic
 //!   conflicts of the backends outside the verified configuration go through
 //!   [`Glue::push_unverified`], whose precondition is `false`.
 //!
-//! The `unsat` answer comes from [`Glue::unsat`], whose postcondition is the top-level
-//! theorem: `unsat_sound(sig0, F, Unsat)`, where [`Glue::new`] fixes `sig0 = ctx_sig(ctx)`
+//! On CaDiCaL, the `unsat` answer comes from `Glue::unsat_cadical`, whose postcondition is the
+//! top-level theorem: `unsat_sound(sig0, F, Unsat)`, where [`Glue::new`] fixes `sig0 = ctx_sig(ctx)`
 //! and `F = view_all(sig0, assertions)` under the trusted input precondition `input_ok`.
 //!
 //! **Ghost state.** `SolverGhost` (`sundance_spec::top`) is assembled from:
 //! * `sig`, `lits`: snapshots of the `CNFCache`'s ghost `sig()`/`lits()`, refreshed at every
 //!   call that takes the cache (`Glue::tracks`: the cache has only grown since);
-//! * `db`: `base` (the clauses given to CaDiCaL directly, `= added(s)`) followed by the queued
+//! * `db`: `base` (the clauses given to the SAT solver directly: Sunstone's `clauses()`, or
+//!   CaDiCaL's `added(s)`) followed by the queued
 //!   clauses (`ClauseQueue::queued`).
 //!
 //! `Glue::inv` is `solver_inv` of that ghost state, plus `ClauseQueue::wf` and the Skolem
@@ -38,8 +42,9 @@
 //! discharged; `VERIFICATION_PLAN.md`).
 
 use crate::solver_state::SolverState;
+#[cfg(feature = "cadical")]
 use crate::verified::cadical_spec;
-#[cfg(verus_only)]
+#[cfg(all(feature = "cadical", verus_only))]
 use crate::verified::cadical_spec::added;
 use crate::verified::clause_buf::ClauseBuf;
 use crate::verified::clause_queue::*;
@@ -52,6 +57,7 @@ use crate::verified::tseitin::tseitin;
 use crate::verified::view::*;
 #[cfg(verus_only)]
 use crate::verified::yaspar_spec::*;
+#[cfg(feature = "cadical")]
 use cadical_sys::CaDiCal;
 use sundance_spec::clauses::*;
 #[cfg(verus_only)]
@@ -254,6 +260,8 @@ impl Glue {
             r.base() == Seq::<Clause>::empty(),
             r.tracks(cache),
             r.queue().idle(),
+            r.queue().delivered() == Seq::<Clause>::empty(),
+            r.queue().emitted() == Seq::<int>::empty(),
             r.input_buf().view().len() == 0,
             r.side_buf().view().len() == 0,
     {
@@ -536,7 +544,8 @@ impl Glue {
     /// `cadical_spec::add_clause` call goes through here.
     ///
     /// Input clauses and side constraints are all proved.
-    pub fn add_buffered(&mut self, s: &mut CaDiCal, cache: &CNFCache, side: bool, j: usize)
+    #[cfg(feature = "cadical")]
+    pub fn add_buffered_cadical(&mut self, s: &mut CaDiCal, cache: &CNFCache, side: bool, j: usize)
         requires
             old(self).inv(),
             old(self).tracks(cache),
@@ -903,7 +912,7 @@ impl Glue {
         &self.assertions
     }
 
-    /// `add_buffered` for Sunstone: give buffered clause `j` to the solver `s`, before `solve()`.
+    /// `add_buffered_cadical` for Sunstone: give buffered clause `j` to the solver `s`, before `solve()`.
     pub fn add_buffered_sunstone<P: sunstone::ExternalPropagator>(
         &mut self,
         s: &mut sunstone::Solver<P>,
@@ -1280,7 +1289,8 @@ impl Glue {
     /// `s` must be the solver this `Glue` was built for and is connected to, so that
     /// `added(s) == base()` (`solve()` keeps `added`, T-C1) and `self`'s queue is the one
     /// CaDiCaL pulled from (`cadical_spec::unsat_certificate`).
-    pub fn unsat(&self, s: &CaDiCal) -> (r: bool)
+    #[cfg(feature = "cadical")]
+    pub fn unsat_cadical(&self, s: &CaDiCal) -> (r: bool)
         requires
             self.inv(),
             added(*s) == self.base(),

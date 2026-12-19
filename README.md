@@ -10,9 +10,10 @@ changes!**
 
 - yaspar
 - yaspar-ir
-- [CaDiCaL](https://github.com/arminbiere/cadical) (through `cadical-sys`), the default SAT
-  solver
-- Sunstone, a SAT solver verified with Verus, from a sibling checkout (see below)
+- Sunstone, a SAT solver verified with Verus and the default SAT solver, from a sibling
+  checkout (see below)
+- Optionally, [CaDiCaL](https://github.com/arminbiere/cadical) (through `cadical-sys`, with
+  `--features cadical`)
 
 ## Building
 
@@ -64,9 +65,9 @@ The SAT solver is selected with `--sat-backend <backend>`:
 
 | Backend | Description |
 |---|---|
-| `cadical` | CaDiCaL (default). The backend of the verified configuration (`--verified-fragment`) |
-| `sunstone` | Sunstone, a SAT solver verified with Verus. Supports `--proof` and `--partial-proof`, and is accepted by `--verified-fragment` |
-| `minisat` | MiniSat with IPASIR-UP (requires `--features minisat`). No proofs |
+| `sunstone` | Sunstone (default), a SAT solver verified with Verus. Supports `--proof` and `--partial-proof`, and is accepted by `--verified-fragment` |
+| `cadical` | CaDiCaL (requires `--features cadical`). Supports `--proof` and `--partial-proof`, and is accepted by `--verified-fragment`. Its `elevate` option is `--elevate` |
+| `minisat` | MiniSat with IPASIR-UP (requires `--features minisat`). No proofs, and not accepted by `--verified-fragment` |
 
 ## Arithmetic backends
 

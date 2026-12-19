@@ -3,13 +3,15 @@
 
 use crate::debug_println;
 use crate::proof::{Theory, proof_tracer::SMTProofTracer};
+#[cfg(feature = "cadical")]
 use cadical_sys::ProofTracer;
 
-/// An implementation of the cadical-sys `ProofTracer` trait,
-/// which uses callback functions to notify the owner of a CaDiCaL
-/// instance of important events that occur during SAT solving.
-impl ProofTracer for SMTProofTracer {
-    fn add_original_clause(&mut self, id: i64, _redundant: bool, clause: &[i32], restored: bool) {
+/// The SAT solver's proof events, shared by the CaDiCaL `ProofTracer` impl below and by
+/// Sunstone's tracer (`sunstone_tracer.rs`).
+impl SMTProofTracer {
+    /// An original clause: an input clause, or an external clause (theory lemma). `restored`:
+    /// a clause the SAT solver restored, already recorded.
+    pub(crate) fn on_original_clause(&mut self, id: i64, clause: &[i32], restored: bool) {
         self.record_clause(id, clause, None);
         let registered = self.consume_clause_callback_registration(clause);
         if restored || registered {
@@ -21,10 +23,10 @@ impl ProofTracer for SMTProofTracer {
         self.add_theory_clause(clause, Theory::Background);
     }
 
-    fn add_derived_clause(
+    /// A clause the SAT solver derived from `antecedents`.
+    pub(crate) fn on_derived_clause(
         &mut self,
         id: i64,
-        _redundant: bool,
         witness: i32,
         clause: &[i32],
         antecedents: &[i64],
@@ -40,9 +42,40 @@ impl ProofTracer for SMTProofTracer {
         self.add_derived_sat_clause(id, clause);
     }
 
-    fn delete_clause(&mut self, _id: i64, _redundant: bool, clause: &[i32]) {
+    /// A deleted clause.
+    pub(crate) fn on_delete_clause(&mut self, clause: &[i32]) {
         self.deleted_clauses += 1;
         self.record_deletion(clause);
+    }
+
+    /// The refutation: the ids of the clauses that conclude it.
+    pub(crate) fn on_conclude_unsat(&mut self, clause_ids: &[i64]) {
+        self.record_conclusion(clause_ids);
+    }
+}
+
+/// An implementation of the cadical-sys `ProofTracer` trait,
+/// which uses callback functions to notify the owner of a CaDiCaL
+/// instance of important events that occur during SAT solving.
+#[cfg(feature = "cadical")]
+impl ProofTracer for SMTProofTracer {
+    fn add_original_clause(&mut self, id: i64, _redundant: bool, clause: &[i32], restored: bool) {
+        self.on_original_clause(id, clause, restored);
+    }
+
+    fn add_derived_clause(
+        &mut self,
+        id: i64,
+        _redundant: bool,
+        witness: i32,
+        clause: &[i32],
+        antecedents: &[i64],
+    ) {
+        self.on_derived_clause(id, witness, clause, antecedents);
+    }
+
+    fn delete_clause(&mut self, _id: i64, _redundant: bool, clause: &[i32]) {
+        self.on_delete_clause(clause);
     }
 
     fn weaken_minus(&mut self, _id: i64, _clause: &[i32]) {
@@ -88,13 +121,14 @@ impl ProofTracer for SMTProofTracer {
     fn conclude_sat(&mut self, _conclusion_type: i32, _model: &[i32]) {}
 
     fn conclude_unsat(&mut self, _conclusion_type: i32, clause_ids: &[i64]) {
-        self.record_conclusion(clause_ids);
+        self.on_conclude_unsat(clause_ids);
     }
 
     fn conclude_unknown(&mut self, _trail: &[i32]) {}
 }
 
-#[cfg(test)]
+// The tests drive the CaDiCaL `ProofTracer` impl.
+#[cfg(all(test, feature = "cadical"))]
 mod tests {
     use super::*;
     use std::collections::HashMap;

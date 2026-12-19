@@ -39,6 +39,9 @@ jobs:
       - name: Run cargo check
         run: cargo check --no-default-features --features local-z3,minisat
 
+      - name: Run cargo check (with CaDiCaL)
+        run: cargo check --no-default-features --features local-z3,minisat,cadical
+
       - name: Run copyright check
         run: |
           ./.github/copyright-check.sh src
@@ -51,7 +54,7 @@ jobs:
       matrix:
         os: [ ubuntu-latest, macos-latest ]
         arithmetic: [ internal, internalincremental, z3, z3incremental ]
-        sat_backend: [ cadical, sunstone ]
+        sat_backend: [ sunstone, cadical ]
         include:
           - os: ubuntu-latest
             arithmetic: internal
@@ -88,7 +91,8 @@ jobs:
         env:
           SUNDANCE_ARITHMETIC: ${{ matrix.arithmetic }}
           SUNDANCE_SAT_BACKEND: ${{ matrix.sat_backend }}
-        run: cargo test --release --no-default-features --features local-z3,minisat -- --nocapture
+        # CaDiCaL is built in only for its own jobs, so the others test the default build.
+        run: cargo test --release --no-default-features --features local-z3,minisat${{ matrix.sat_backend == 'cadical' && ',cadical' || '' }} -- --nocapture
 
   lints:
     name: Lints
@@ -120,8 +124,11 @@ jobs:
       - name: Run cargo clippy
         run: cargo clippy --no-default-features --features local-z3,minisat --tests -- -D warnings
 
+      - name: Run cargo clippy (with CaDiCaL)
+        run: cargo clippy --no-default-features --features local-z3,minisat,cadical --tests -- -D warnings
+
       - name: Run rustdoc lints
-        run: cargo doc --workspace --no-default-features --features local-z3,minisat --no-deps --document-private-items
+        run: cargo doc --workspace --no-default-features --features local-z3,minisat,cadical --no-deps --document-private-items
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -156,6 +163,9 @@ jobs:
 
       - name: Run cargo verus verify
         run: cargo-verus verus verify --no-default-features -- --triggers-mode silent
+
+      - name: Run cargo verus verify (with CaDiCaL)
+        run: cargo-verus verus verify --no-default-features --features cadical -- --triggers-mode silent
 
   docs:
     name: Documentation

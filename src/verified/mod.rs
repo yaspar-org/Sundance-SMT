@@ -31,8 +31,9 @@
 // The semantic view is spec-only (erased by `cargo build`), so it is compiled only under Verus.
 #[cfg(verus_only)]
 pub mod view;
-// The CaDiCaL trust layer. `cdcl.rs` creates the solver and solves through it; clauses
-// and the UNSAT certificate go through `glue`.
+// The CaDiCaL trust layer (the `cadical` feature). `cdcl.rs` creates the solver and solves
+// through it; clauses and the UNSAT certificate go through `glue`.
+#[cfg(feature = "cadical")]
 #[allow(dead_code)]
 pub mod cadical_spec;
 // The signature anchor: the Skolem constants as exec data, determining a ghost signature.
@@ -148,7 +149,7 @@ use vstd::prelude::*;
 verus! {
 
 /// Link check: the solver crate can state and use the top-level theorem from
-/// `sundance-spec` (the `unsat` exit itself is `Glue::unsat`).
+/// `sundance-spec` (the `unsat` exits themselves are `solve_sunstone` and `Glue::unsat_cadical`).
 proof fn spec_link_check(
     sig0: sundance_spec::syntax::Sig,
     F: Seq<sundance_spec::syntax::Term>,

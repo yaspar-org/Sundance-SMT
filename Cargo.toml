@@ -20,14 +20,17 @@ z3-solver = ["dep:z3"]
 bundled-z3 = ["z3-solver", "z3/bundled"]
 local-z3 = ["z3-solver"]
 minisat = ["sat-interface/minisat"]
+# CaDiCaL as a SAT backend (`--sat-backend cadical`). Sunstone is the default backend.
+cadical = ["dep:cadical-sys"]
 
 [dependencies]
 yaspar-ir = { version = "=2.7.7", features = ["cache", "no-pattern"] }
 sat-interface = "0.1.2"
 # Pin the fork until upstream cadical-sys moves to CaDiCaL 3.0.1
-cadical-sys = { git = "https://github.com/leeabarnett/cadical-sys.git", branch = "cadical-3.0.1" }
+cadical-sys = { git = "https://github.com/leeabarnett/cadical-sys.git", branch = "cadical-3.0.1", optional = true }
 # The verified SAT solver Sunstone, from a sibling checkout until it is published.
-# Pinned to Sunstone commit 4131da4; the checkout must be at that commit.
+# Pinned to Sunstone commit 4131da4; the checkout must be at that commit. The soundness claim
+# trusts Sunstone's verification at this commit (T-SS1 in docs/VERIFICATION_PLAN.md).
 sunstone = { path = "../ArgAtsScienceSunstone" }
 ipasir-spec = { path = "../ArgAtsScienceSunstone/ipasir-spec" }
 

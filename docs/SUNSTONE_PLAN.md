@@ -11,7 +11,9 @@ no trust beyond the approved T-Y4 text (see its result). **B1 and B2 were done o
 (see the result at the end of B1); a Verus bug added the call-site obligation S19, which needs
 the user's review. B3's lemmas (`lemma_bridge`) and B4's theorem are in the driver already.
 **The user approved S19 on 2026-12-19, and B4 was finished the same day**: `--verified-fragment`
-accepts Sunstone (see B4's result). **The next step is B5.**
+accepts Sunstone (see B4's result). **B5 was done on 2026-12-19**: Sunstone is the default, and
+CaDiCaL is behind the `cadical` feature (see B5's result). **B6 was done on 2026-12-19**: the user approved
+the register text (see B6's result). **The next step is B7.**
 The user approved the T-C2 text on 2026-12-16. Revised on 2026-12-16: hooking up Sunstone's proof tracer moves from B1 into part A
 (A4), so that Sundance keeps producing proofs on the Sunstone backend. Revised on 2026-12-15: part A is
 now the smallest change that runs Sunstone, as an opt-in backend whose `unsat` is outside the
@@ -1688,6 +1690,61 @@ the glue built by `Glue::new`.
   These jobs stay red until GitHub can reach the Sunstone dependency (§2, decision 8). Push
   only when the user asks.
 
+**Result (2026-12-19): done.**
+
+- **Build:** `cadical-sys` is optional, behind `cadical = ["dep:cadical-sys"]`, and is not in
+  the default dependency tree. The default `--sat-backend` is `sunstone`. `SatBackend::Cadical`,
+  `--elevate` and `DEFAULT_ELEVATE` exist only with the feature. `search_options` returns a
+  `Vec`, and the sat-backend check is `SatBackend::is_verified`.
+- **`SolveStatus`** (`cdcl.rs`) replaces `cadical_sys::Status`.
+- **`cdcl.rs`:** the CaDiCaL and MiniSat path moved into `solve_pull`, gated on
+  `any(cadical, minisat)`. `DeadlineTerminator` has one `expired()` that its three trait impls
+  call.
+- **Gated under `cadical`:**
+  - `cadical_spec.rs`;
+  - `Glue::add_buffered_cadical` and `Glue::unsat_cadical` (renamed);
+  - `ObservedSink::Cadical`;
+  - the `cadical_sys::ExternalPropagator`, `ProofTracer` and `Terminator` impls.
+- **The CaDiCaL and MiniSat trait impls:** both forward to inherent methods of
+  `CadicalPropagator` (the struct is gated on `any(cadical, minisat)`). MiniSat's impl returns
+  the trait defaults for `is_lazy` and `are_reasons_forgettable` itself (both `false`, as in
+  `cadical-sys`).
+- **The tracer events:** the bodies of the CaDiCaL tracer impl are now
+  `SMTProofTracer::on_original_clause`, `on_derived_clause`, `on_delete_clause` and
+  `on_conclude_unsat`. `SunstoneTracer` calls them. `conclude_sat` and `conclude_unknown` were
+  no-ops and still are.
+- **Tests:**
+  - Gated as listed: 4 in `proof_callbacks.rs`, 4 in `proof_tracer.rs` with their helpers,
+    and 2 in `config.rs`.
+  - Added `rejects_minisat_backend`.
+  - `assert_both_answer` (`sunstone_backend_test.rs`) runs CaDiCaL only with the feature.
+- **Docs:** `ARCHITECTURE.md` (§2, §3, §5.1, §5.2, §5.3, §10, §12, §14; this also replaces
+  part A's adapter text), `CLAUDE.md`, `README.md` and `SOUNDNESS_CLAIM.md`. The register
+  itself (T-SS1, T-C1, S2, S3, S4) is left to B6.
+- **CI:**
+  - The test matrix is `sat_backend: [sunstone, cadical]`. The `cadical` jobs add
+    `--features cadical`; the others test the default build. The MiniSat jobs are unchanged
+    and now build without CaDiCaL.
+  - `check` and `clippy` run once without and once with `cadical`; rustdoc runs with it.
+  - The `verify` job has a second run with `--features cadical`, so the CaDiCaL trust layer
+    stays checked. This is a change to the `verify` job beyond the plan, which said to keep it
+    as it was.
+  - Not pushed.
+- **Two rustdoc links fixed:** a link to `CadicalPropagator` (absent in the default build), and
+  a link to `lemma_bridge` that was already broken at `HEAD` (proof functions are erased).
+- **Checks:**
+  - Verus: 998 verified, 0 errors in the default build (the three CaDiCaL-only functions are
+    gone), and 1001 verified, 0 errors with `--features cadical`.
+  - clippy `--tests -D warnings` passes with no features, `cadical`, `minisat`, and both.
+    rustdoc `-D warnings` passes with no features and with `minisat,cadical`. rustfmt and the
+    copyright check pass.
+  - Unit and integration tests: 303 pass in the default build and with `minisat`; 313 pass
+    with `cadical`.
+  - Regression suite, 485 files, 0 incorrect on both: Sunstone (default build) 478 correct, 5
+    over the limit; CaDiCaL (`--features cadical`) 477 correct, 6 over the limit. These are
+    the numbers of B1.
+  - Not run: the `local-z3` builds (no `z3.h` on this machine).
+
 ### B6. Trust register and docs (user review)
 
 - **The default configuration's TCB:**
@@ -1729,6 +1786,43 @@ the glue built by `Glue::new`.
     - P8.3, which this supersedes for the default build;
     - the result of B0.
   - `SOUNDNESS_CLAIM.md` and `ARCHITECTURE.md` §14.
+
+**Result (2026-12-19): done.** The user approved items 1–5 as worded on 2026-12-19: T-SS1, the
+`cadical` scope of T-C1, the S2 correction, the S3 and S4 updates, and the S19 extension.
+
+- **The audit of Sunstone's trusted items** at `4131da4` found more than the list above. These
+  make a claim:
+  - `global size_of usize == 8`;
+  - the `ensures false` panic helpers;
+  - the `std` contracts of `standard_library.rs`;
+  - `sort_worst_first` (a permutation);
+  - `take_proof`.
+
+  The rest claim nothing:
+  - about 25 `assume_specification`s with no `ensures` (heuristics, statistics, debug
+    checks; the f64 and activity-bit ones among them);
+  - the `requires false` panic helpers;
+  - the opaque types;
+  - `Terminator`;
+  - four `exec_allows_no_decreases_clause` loops (termination only).
+
+  `ipasir-spec` has none, and Sunstone has no `unsafe` code. T-SS1 lists them all.
+- **S2 was corrected:** only `ClauseBuf` and `SkolemBatch` have type invariants. `Instance`,
+  `InstanceTerms`, `Skolemization`, `EufConflict` and `ProofForest` still rest on
+  encapsulation. `Glue::inv()` is machine-checked on Sunstone during `solve` only.
+- **A gap closed:** `solve_sunstone` requires that the glue's queue has delivered and emitted
+  nothing, and no S-entry said so. `Glue::new` now ensures both (verified: 998, 0 errors), and
+  S19 has a paragraph on the glue at the call.
+- **Register:**
+  - T-SS1 added (proposed);
+  - T-C1 scoped to the `cadical` configuration;
+  - S2, S3 and S4 updated as planned, with the S2 correction;
+  - S19 extended;
+  - §2 table, §2.1 (the Sunstone history condensed), and §2.2 (two verified configurations);
+  - the status and the claim, §1, §5 items 3 and 4, and P8.3 (superseded for the default
+    build).
+- **Other docs:** `SOUNDNESS_CLAIM.md` and `ARCHITECTURE.md` §14. A `TRUSTED (T-SS1)` note is
+  in the driver's module docs and the `Cargo.toml` pin.
 
 ### B7. Verification
 

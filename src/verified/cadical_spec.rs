@@ -89,7 +89,7 @@ pub fn unsat_certificate(s: &CaDiCal, q: &ClauseQueue) -> (r: bool)
     s.status() == Status::UNSATISFIABLE
 }
 
-/// What the trust layer gives the top level (verified, used by `Glue::unsat`): an `UNSATISFIABLE`
+/// What the trust layer gives the top level (verified, used by `Glue::unsat_cadical`): an `UNSATISFIABLE`
 /// answer makes the clauses Sundance added or queued propositionally unsatisfiable. The ghost
 /// database then follows by weakening (`lemma_prop_unsat_weaken`), since it includes them.
 #[inline(always)]

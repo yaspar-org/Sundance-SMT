@@ -11,7 +11,11 @@
 //! the returned glue's invariant and `returned_clauses(external_clauses_added()) == base ++
 //! delivered`, Sunstone's `solve` ensures that the solver's clauses are exactly what the shell
 //! returned, and its `Unsat` state means that no assignment satisfies them
-//! ([`lemma_bridge`], `Glue::lemma_unsat_delivered`).
+//! (`lemma_bridge`, `Glue::lemma_unsat_delivered`).
+//!
+//! TRUSTED (T-SS1): Sunstone and `ipasir-spec`, at the pinned commit, verify with Verus, so the
+//! specs of Sunstone's API that this driver relies on hold; so do Sunstone's own trusted items
+//! (listed in the register, `VERIFICATION_PLAN.md`).
 //!
 //! The unverified pieces are hooks that claim nothing: building the callback code, recording each
 //! input clause with the proof tracer, the variables to observe at the start, and debug output.

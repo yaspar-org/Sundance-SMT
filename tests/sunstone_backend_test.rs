@@ -88,12 +88,15 @@ fn stat(o: &Output, name: &str) -> u64 {
         .unwrap()
 }
 
-/// Asserts that Sunstone and CaDiCaL both answer `expected` on `input`.
+/// Asserts that Sunstone answers `expected` on `input`, and so does CaDiCaL if it is built in
+/// (the `cadical` feature).
 fn assert_both_answer(input: &TempFile, expected: &str) {
     let o = sunstone(&input.0, &[]);
     assert_eq!(answer(&o), expected, "Sunstone: {o:?}");
-    let o = run(&input.0, &["--sat-backend", "cadical"]);
-    assert_eq!(answer(&o), expected, "CaDiCaL: {o:?}");
+    if cfg!(feature = "cadical") {
+        let o = run(&input.0, &["--sat-backend", "cadical"]);
+        assert_eq!(answer(&o), expected, "CaDiCaL: {o:?}");
+    }
 }
 
 /// Sunstone's `unsat` comes from the verified driver, so `--verified-fragment` accepts it.

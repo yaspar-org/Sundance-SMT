@@ -25,7 +25,8 @@ use crate::verified::cnf_cache::CNFCache;
 use crate::verified::euf::dedup_proved;
 use crate::verified::glue::Glue;
 use crate::verified::sunstone_shell::Req;
-use cadical_sys::{CaDiCal, ExternalPropagator};
+#[cfg(feature = "cadical")]
+use cadical_sys::CaDiCal;
 use dashu::integer::IBig;
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -89,6 +90,7 @@ impl EagerQiMode {
 /// Where the propagator registers newly observed variables, from inside a
 /// callback while the solver itself is borrowed by the search loop.
 pub enum ObservedSink {
+    #[cfg(feature = "cadical")]
     Cadical(*mut CaDiCal),
     #[cfg(feature = "minisat")]
     Minisat(*mut sat_interface::minisat::MiniSat),
@@ -212,7 +214,7 @@ pub(crate) fn report_sunstone_start(clauses: usize) {
 
 /// The theory side of the CDCL(T) loop: the callback code. It reads the glue only through a
 /// [`ClauseSink`] and the assignment through a slice (`(level + 1) * sign` per variable, `0` if
-/// unassigned), so that the same code runs behind CaDiCaL ([`CadicalPropagator`]) and behind
+/// unassigned), so that the same code runs behind CaDiCaL (`CadicalPropagator`) and behind
 /// Sunstone's verified shell (`verified::sunstone_shell`).
 pub struct CustomExternalPropagator<'a> {
     pub decision_level: usize,
@@ -423,13 +425,12 @@ impl<'a> CustomExternalPropagator<'a> {
             "Adding literal {} as observed variable to solver",
             abs_lit
         );
-        unsafe {
-            match &mut self.observed_sink {
-                ObservedSink::Cadical(solver) => (**solver).add_observed_var(abs_lit),
-                #[cfg(feature = "minisat")]
-                ObservedSink::Minisat(solver) => (**solver).add_observed_var(abs_lit),
-                ObservedSink::Pending(vars) => vars.push(abs_lit),
-            }
+        match &mut self.observed_sink {
+            #[cfg(feature = "cadical")]
+            ObservedSink::Cadical(solver) => unsafe { (**solver).add_observed_var(abs_lit) },
+            #[cfg(feature = "minisat")]
+            ObservedSink::Minisat(solver) => unsafe { (**solver).add_observed_var(abs_lit) },
+            ObservedSink::Pending(vars) => vars.push(abs_lit),
         }
     }
 
@@ -1190,6 +1191,7 @@ impl<'a> CustomExternalPropagator<'a> {
     pub(crate) fn take_observed_vars(&mut self) -> Vec<i32> {
         match &mut self.observed_sink {
             ObservedSink::Pending(vars) => std::mem::take(vars),
+            #[allow(unreachable_patterns)]
             _ => Vec::new(),
         }
     }
@@ -1291,6 +1293,7 @@ impl<'a> CustomExternalPropagator<'a> {
 /// The propagator behind CaDiCaL and MiniSat: the callback code, the glue it queues clauses in
 /// right away, and the assignment it reads. The SAT solver pulls the queued clauses one literal
 /// at a time.
+#[cfg(any(feature = "cadical", feature = "minisat"))]
 pub struct CadicalPropagator<'a> {
     pub callbacks: CustomExternalPropagator<'a>,
     /// External clauses waiting for the SAT solver, with the ghost state of the soundness proof
@@ -1300,6 +1303,7 @@ pub struct CadicalPropagator<'a> {
     assignments: Vec<i32>,
 }
 
+#[cfg(any(feature = "cadical", feature = "minisat"))]
 impl<'a> CadicalPropagator<'a> {
     pub fn new(callbacks: CustomExternalPropagator<'a>, glue: Glue) -> Self {
         CadicalPropagator {
@@ -1310,8 +1314,10 @@ impl<'a> CadicalPropagator<'a> {
     }
 }
 
-impl<'a> ExternalPropagator for CadicalPropagator<'a> {
-    fn notify_assignment(&mut self, lits: &[i32]) {
+/// The IPASIR-UP callbacks, shared by the CaDiCaL and MiniSat trait impls.
+#[cfg(any(feature = "cadical", feature = "minisat"))]
+impl<'a> CadicalPropagator<'a> {
+    pub(crate) fn notify_assignment(&mut self, lits: &[i32]) {
         // Add each literal to the assignment, with its level (negatively if its negation is
         // learnt).
         let level = (self.callbacks.decision_level + 1) as i32;
@@ -1326,11 +1332,11 @@ impl<'a> ExternalPropagator for CadicalPropagator<'a> {
             .notify_assignment(&mut self.glue, &self.assignments, lits);
     }
 
-    fn notify_new_decision_level(&mut self) {
+    pub(crate) fn notify_new_decision_level(&mut self) {
         self.callbacks.notify_new_decision_level();
     }
 
-    fn notify_backtrack(&mut self, level: usize) {
+    pub(crate) fn notify_backtrack(&mut self, level: usize) {
         // Reset solver-level assignments
         for i in 1..self.assignments.len() {
             if self.assignments[i].abs() > (level + 1) as i32 {
@@ -1340,23 +1346,23 @@ impl<'a> ExternalPropagator for CadicalPropagator<'a> {
         self.callbacks.notify_backtrack(level);
     }
 
-    fn cb_check_found_model(&mut self, model: &[i32]) -> bool {
+    pub(crate) fn cb_check_found_model(&mut self, model: &[i32]) -> bool {
         self.callbacks
             .cb_check_found_model(&mut self.glue, &self.assignments, model)
     }
 
-    fn cb_decide(&mut self) -> i32 {
+    pub(crate) fn cb_decide(&mut self) -> i32 {
         self.callbacks.cb_decide(&self.assignments)
     }
 
-    fn cb_propagate(&mut self) -> i32 {
+    pub(crate) fn cb_propagate(&mut self) -> i32 {
         debug_println!(7, 0, "PROPAGATOR: Propagation callback invoked");
         // For now, no propagation
         // This could deduce new assignments
         0
     }
 
-    fn cb_add_reason_clause_lit(&mut self, _propagated_lit: i32) -> i32 {
+    pub(crate) fn cb_add_reason_clause_lit(&mut self, _propagated_lit: i32) -> i32 {
         debug_println!(
             7,
             0,
@@ -1368,7 +1374,7 @@ impl<'a> ExternalPropagator for CadicalPropagator<'a> {
         0
     }
 
-    fn cb_has_external_clause(&mut self, is_forgettable: &mut bool) -> bool {
+    pub(crate) fn cb_has_external_clause(&mut self, is_forgettable: &mut bool) -> bool {
         debug_println!(
             7,
             0,
@@ -1392,7 +1398,7 @@ impl<'a> ExternalPropagator for CadicalPropagator<'a> {
         }
     }
 
-    fn cb_add_external_clause_lit(&mut self) -> i32 {
+    pub(crate) fn cb_add_external_clause_lit(&mut self) -> i32 {
         debug_println!(4, 0, "Queued external clauses: {:?}", self.glue);
         // Verified: the literals returned, split at `0`, are the queued clauses (reversed).
         let literal = self.glue.next_lit();
@@ -1416,50 +1422,89 @@ impl<'a> ExternalPropagator for CadicalPropagator<'a> {
     }
 }
 
+#[cfg(feature = "cadical")]
+impl<'a> cadical_sys::ExternalPropagator for CadicalPropagator<'a> {
+    fn notify_assignment(&mut self, lits: &[i32]) {
+        CadicalPropagator::notify_assignment(self, lits)
+    }
+
+    fn notify_new_decision_level(&mut self) {
+        CadicalPropagator::notify_new_decision_level(self)
+    }
+
+    fn notify_backtrack(&mut self, level: usize) {
+        CadicalPropagator::notify_backtrack(self, level)
+    }
+
+    fn cb_check_found_model(&mut self, model: &[i32]) -> bool {
+        CadicalPropagator::cb_check_found_model(self, model)
+    }
+
+    fn cb_decide(&mut self) -> i32 {
+        CadicalPropagator::cb_decide(self)
+    }
+
+    fn cb_propagate(&mut self) -> i32 {
+        CadicalPropagator::cb_propagate(self)
+    }
+
+    fn cb_add_reason_clause_lit(&mut self, propagated_lit: i32) -> i32 {
+        CadicalPropagator::cb_add_reason_clause_lit(self, propagated_lit)
+    }
+
+    fn cb_has_external_clause(&mut self, is_forgettable: &mut bool) -> bool {
+        CadicalPropagator::cb_has_external_clause(self, is_forgettable)
+    }
+
+    fn cb_add_external_clause_lit(&mut self) -> i32 {
+        CadicalPropagator::cb_add_external_clause_lit(self)
+    }
+}
+
 /// The MiniSat feature uses the IPASIR-UP trait defined in `sat_interface`
 #[cfg(feature = "minisat")]
 impl<'a> sat_interface::ExternalPropagator for CadicalPropagator<'a> {
     fn is_lazy(&mut self) -> bool {
-        ExternalPropagator::is_lazy(self)
+        false
     }
 
     fn are_reasons_forgettable(&mut self) -> bool {
-        ExternalPropagator::are_reasons_forgettable(self)
+        false
     }
 
     fn notify_assignment(&mut self, lits: &[i32]) {
-        ExternalPropagator::notify_assignment(self, lits)
+        CadicalPropagator::notify_assignment(self, lits)
     }
 
     fn notify_new_decision_level(&mut self) {
-        ExternalPropagator::notify_new_decision_level(self)
+        CadicalPropagator::notify_new_decision_level(self)
     }
 
-    fn notify_backtrack(&mut self, new_level: usize) {
-        ExternalPropagator::notify_backtrack(self, new_level)
+    fn notify_backtrack(&mut self, level: usize) {
+        CadicalPropagator::notify_backtrack(self, level)
     }
 
     fn cb_check_found_model(&mut self, model: &[i32]) -> bool {
-        ExternalPropagator::cb_check_found_model(self, model)
+        CadicalPropagator::cb_check_found_model(self, model)
     }
 
     fn cb_decide(&mut self) -> i32 {
-        ExternalPropagator::cb_decide(self)
+        CadicalPropagator::cb_decide(self)
     }
 
     fn cb_propagate(&mut self) -> i32 {
-        ExternalPropagator::cb_propagate(self)
+        CadicalPropagator::cb_propagate(self)
     }
 
     fn cb_add_reason_clause_lit(&mut self, propagated_lit: i32) -> i32 {
-        ExternalPropagator::cb_add_reason_clause_lit(self, propagated_lit)
+        CadicalPropagator::cb_add_reason_clause_lit(self, propagated_lit)
     }
 
     fn cb_has_external_clause(&mut self, is_forgettable: &mut bool) -> bool {
-        ExternalPropagator::cb_has_external_clause(self, is_forgettable)
+        CadicalPropagator::cb_has_external_clause(self, is_forgettable)
     }
 
     fn cb_add_external_clause_lit(&mut self) -> i32 {
-        ExternalPropagator::cb_add_external_clause_lit(self)
+        CadicalPropagator::cb_add_external_clause_lit(self)
     }
 }

@@ -4,9 +4,9 @@
 //! Sunstone's proof tracer, over Sundance's [`SMTProofTracer`].
 //!
 //! Sunstone reports its proof to a connected [`sunstone::Tracer`], which has CaDiCaL's method
-//! set and signatures. [`SunstoneTracer`] forwards each event to the `cadical_sys::ProofTracer`
-//! impl of `SMTProofTracer`, so clause registration, core tracking, trimming and the eDRAT
-//! output are the same on both backends.
+//! set and signatures. [`SunstoneTracer`] forwards each event to the `SMTProofTracer` methods
+//! that CaDiCaL's `ProofTracer` impl also calls (`proof_callbacks.rs`), so clause registration,
+//! core tracking, trimming and the eDRAT output are the same on both backends.
 //!
 //! Sunstone's `Tracer` is a Verus trait: each method requires the step to be well formed and
 //! ensures that it is appended to `received()`. The impl is verified: each method calls a
@@ -14,7 +14,6 @@
 //! impl adds no trusted item. Proof output is not part of the verified claim.
 
 use crate::proof::SMTProofTracer;
-use cadical_sys::ProofTracer;
 #[cfg(verus_keep_ghost)]
 use ipasir_spec::satisfiability::view_clause;
 use std::cell::RefCell;
@@ -43,17 +42,16 @@ verus! {
 #[verifier::external_body]
 pub struct ExProofHandle(ProofHandle);
 
-// The forwarders. They claim nothing. The `ProofTracer` impl is called by its trait path,
-// because `SMTProofTracer` also has an inherent `add_original_clause`.
+// The forwarders. They claim nothing.
 
 #[verifier::external_body]
-fn forward_original(h: &ProofHandle, id: i64, redundant: bool, clause: &[i32]) {
-    h.with(|t| ProofTracer::add_original_clause(t, id, redundant, clause, false));
+fn forward_original(h: &ProofHandle, id: i64, _redundant: bool, clause: &[i32]) {
+    h.with(|t| t.on_original_clause(id, clause, false));
 }
 
 #[verifier::external_body]
-fn forward_derived(h: &ProofHandle, id: i64, redundant: bool, witness: i32, clause: &[i32], antecedents: &[i64]) {
-    h.with(|t| ProofTracer::add_derived_clause(t, id, redundant, witness, clause, antecedents));
+fn forward_derived(h: &ProofHandle, id: i64, _redundant: bool, witness: i32, clause: &[i32], antecedents: &[i64]) {
+    h.with(|t| t.on_derived_clause(id, witness, clause, antecedents));
 }
 
 #[verifier::external_body]
@@ -62,23 +60,23 @@ fn forward_equisat(_h: &ProofHandle) {
 }
 
 #[verifier::external_body]
-fn forward_delete(h: &ProofHandle, id: i64, redundant: bool, clause: &[i32]) {
-    h.with(|t| ProofTracer::delete_clause(t, id, redundant, clause));
+fn forward_delete(h: &ProofHandle, _id: i64, _redundant: bool, clause: &[i32]) {
+    h.with(|t| t.on_delete_clause(clause));
 }
 
 #[verifier::external_body]
-fn forward_conclude_sat(h: &ProofHandle, conclusion_type: i32, model: &[i32]) {
-    h.with(|t| ProofTracer::conclude_sat(t, conclusion_type, model));
+fn forward_conclude_sat(_h: &ProofHandle, _conclusion_type: i32, _model: &[i32]) {
+    // Nothing to record, as on CaDiCaL.
 }
 
 #[verifier::external_body]
-fn forward_conclude_unsat(h: &ProofHandle, conclusion_type: i32, clause_ids: &[i64]) {
-    h.with(|t| ProofTracer::conclude_unsat(t, conclusion_type, clause_ids));
+fn forward_conclude_unsat(h: &ProofHandle, _conclusion_type: i32, clause_ids: &[i64]) {
+    h.with(|t| t.on_conclude_unsat(clause_ids));
 }
 
 #[verifier::external_body]
-fn forward_conclude_unknown(h: &ProofHandle, trail: &[i32]) {
-    h.with(|t| ProofTracer::conclude_unknown(t, trail));
+fn forward_conclude_unknown(_h: &ProofHandle, _trail: &[i32]) {
+    // Nothing to record, as on CaDiCaL.
 }
 
 /// Sunstone's proof tracer, forwarding to the shared [`SMTProofTracer`].
@@ -187,7 +185,8 @@ impl Tracer for SunstoneTracer {
 } // verus!
 
 /// The trimming tests of `proof_tracer.rs`, with the SAT solver's events sent through
-/// [`SunstoneTracer`] instead of the `cadical_sys::ProofTracer` impl.
+/// [`SunstoneTracer`] instead of the CaDiCaL `ProofTracer` impl. They also run in the default
+/// build, where those tests are gated off with CaDiCaL.
 #[cfg(test)]
 mod tests {
     use super::*;

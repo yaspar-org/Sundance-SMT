@@ -23,8 +23,8 @@ constructor, division by zero) is chosen freely by the interpretation (Part 1).
 The claim holds under three conditions, which the solver checks before the search:
 
 - **The configuration.** With `--verified-fragment`, every other option must have its default
-  value (giving the default explicitly is fine); the SAT backend may also be Sunstone.
-  Another arithmetic backend, MiniSat, a non-default search heuristic or `--ddsmt` is an error, before the input is read.
+  value (giving the default explicitly is fine); the SAT backend may also be CaDiCaL, in a
+  build with `--features cadical`. Another arithmetic backend, MiniSat, a non-default search heuristic or `--ddsmt` is an error, before the input is read.
 - **The script** is one non-incremental query: no `push`, `pop`, `reset`, `reset-assertions`
   or `check-sat-assuming`, and no `assert` after the first `check-sat` or `exit`. The answer is
   about all of the script's assertions at once, which for an incremental script would not be
@@ -47,13 +47,15 @@ crashes. The eDRAT proof file (`--proof`) is not part of the claim.
 
 ## The idea in one paragraph
 
-CaDiCaL sees only clauses over integers like `3`, `-7`. It knows nothing about terms.
+The SAT solver (Sunstone by default, or CaDiCaL with `--features cadical` and
+`--sat-backend cadical`) sees only clauses over integers like `3`, `-7`. It knows nothing
+about terms.
 Sundance gives every integer a meaning: variable `v` *stands for* a Boolean term,
 recorded in `lits[v]`. So any interpretation of the SMT symbols gives every SAT variable
 a truth value, and therefore makes every clause true or false. The invariant `db_sound`
 says: **if the input has a model, then some model, possibly extended with values for
-Skolem constants, makes every clause we've sent to CaDiCaL true.** Suppose CaDiCaL
-proves that *no* truth assignment satisfies the clauses. Then no model of the input can
+Skolem constants, makes every clause we've sent to the SAT solver true.** Suppose the SAT
+solver proves that *no* truth assignment satisfies the clauses. Then no model of the input can
 exist, because that model would produce such an assignment.
 
 ## Part 1: The SMT side (`semantics.rs`)
@@ -116,8 +118,8 @@ This is the standard SMT-LIB notion, and the top-level theorem is its negation.
 - A literal is a DIMACS integer: `5` means variable 5 is true, and `-5` means variable 5
   is false.
 - A clause is a sequence of literals, read as a disjunction.
-- An `Assignment` is a function from variables to `bool`; it is what CaDiCaL searches
-  over.
+- An `Assignment` is a function from variables to `bool`; it is what the SAT solver
+  searches over.
 
 **`lit_true`, `clause_sat`, `cnf_sat`:**
 
@@ -126,8 +128,15 @@ This is the standard SMT-LIB notion, and the top-level theorem is its negation.
 - `cnf_sat`: every clause in the database is satisfied.
 
 **`prop_unsat(db)`** means: for every assignment α, `cnf_sat(α, db)` fails. This is
-exactly what CaDiCaL claims when it answers UNSAT, and it is the one fact we take from
-CaDiCaL on trust (T-C1, `src/verified/cadical_spec.rs`). CaDiCaL states it about the clauses
+exactly what the SAT solver claims when it answers UNSAT.
+
+On **Sunstone**, the default, this is proved: Sunstone's verified specification says that in
+its `Unsat` state no assignment satisfies the clauses it holds, with no assumptions, and the
+verified driver (`src/verified/sunstone_driver.rs`) shows that those clauses are exactly the
+input clauses and the external clauses Sundance delivered. The trust is in Sunstone's own
+Verus proof and its own trusted items.
+
+On **CaDiCaL**, it is the one fact we take from CaDiCaL on trust (T-C1, `src/verified/cadical_spec.rs`). CaDiCaL states it about the clauses
 it *received*. External clauses arrive one literal at a time through a callback, in reverse
 order. The verified `ClauseQueue` (`src/verified/clause_queue.rs`) shows that each received
 clause is implied by a clause Sundance queued, so by weakening (`lemma_prop_unsat_weaken`) the
@@ -196,7 +205,7 @@ The inputs are:
 - `F`: the input assertions;
 - `sig`: the current signature, which is `sig0` plus the Skolem symbols created so far;
 - `lits`: the current literal map;
-- `db`: every clause given to CaDiCaL so far.
+- `db`: every clause given to the SAT solver so far.
 
 - **(a) `sig_extends`.** The current signature only *adds* uninterpreted symbols
   (Skolems). Datatypes and sorts never change. Because `eval` depends only on the
@@ -260,7 +269,8 @@ one per clause producer, and that is exactly the per-module decomposition in
 `theorem_top_level_unsat` (`top.rs`) restates this in terms of the solver's ghost state:
 if `solver_inv(sig0, F, g)` holds (that is, `db_sound` plus `ghost_wf`: the signature
 is well-formed, and the input assertions and every literal-map entry are closed,
-well-sorted formulas) and CaDiCaL reports UNSAT on `g.db`, then the answer
+well-sorted formulas) and `g.db` is propositionally unsatisfiable (`prop_unsat`, what the SAT
+solver's UNSAT gives, Part 2), then the answer
 `unsat` is correct (`unsat_sound`).
 
 ## A small example
@@ -288,9 +298,14 @@ conflict clause is valid.
 The invariant lives in the code as `Glue::inv()` (`src/verified/glue.rs`), which is
 `solver_inv` of the solver's ghost state. `Glue::new` establishes it at the start of
 `cdcl_decision_procedure`, from the trusted input precondition `input_ok`. Every clause
-that reaches CaDiCaL passes one of `Glue`'s verified methods, and each method applies the
-matching step lemma from Part 5. The answer `unsat` is printed only when `Glue::unsat`
-returns `true`, and its postcondition is `unsat_sound(sig0, F, Unsat)`.
+that reaches the SAT solver passes one of `Glue`'s verified methods, and each method applies
+the matching step lemma from Part 5. On Sunstone, the default, the answer `unsat` is printed
+only when the verified driver `solve_sunstone` returns `Verdict::Unsat`. During the search
+the glue lives in a verified shell whose type invariant keeps `Glue::inv()` and ties the
+clauses Sunstone holds to the glue's; after the search, Sunstone's `Unsat` and that tie give
+`prop_unsat` of the glue's clauses, and the driver applies `theorem_top_level_unsat`. On
+CaDiCaL (the `cadical` configuration), it is printed only when `Glue::unsat_cadical` returns
+`true`. Both postconditions are `unsat_sound(sig0, F, Unsat)`.
 
 The step lemmas need a fact about each clause (valid, entailed, or a sound Skolem step).
 Every clause producer of the verified configuration proves that fact; no choke point assumes
@@ -324,9 +339,9 @@ in the code, reviewed by the user) and the resulting claim (§2.2). In short:
 - **yaspar-ir**: parsing, typechecking, let-elimination and `define-fun` inlining are correct,
   and its terms behave as the trust layer says (hash-consing, allocation, substitution, the
   declared signature, `wf_sig`).
-- **CaDiCaL**: when it says UNSAT, the clauses it received are propositionally unsatisfiable
-  (Part 2). With `--sat-backend sunstone`, this is proved instead, from Sunstone's verified
-  specs, so the trust is in Sunstone's own Verus proof and its trusted items.
+- **The SAT solver**: on Sunstone, the default, its own Verus proof at the pinned commit and
+  its own trusted items, listed in the register (T-SS1, Part 2). On CaDiCaL, that when it says
+  UNSAT, the clauses it received are propositionally unsatisfiable (T-C1).
 - **dashu**: its integer and rational operations compute the mathematical ones.
 - **Specifications of unverified code**: the collections, the fields and hooks of the
   solver's state, and the simplex search, which reaches the verified simplex basis only
@@ -335,7 +350,7 @@ in the code, reviewed by the user) and the resulting claim (§2.2). In short:
   correct.
 - **Unverified checks**: the configuration, script and input checks of "The claim"
   (`config.rs`, `theory_check.rs`) are ordinary code, and so are the parts of the solver that
-  call verified code; the conditions under which they do (the shim obligations S1–S18 of
+  call verified code; the conditions under which they do (the shim obligations S1–S19 of
   `VERIFICATION_PLAN.md`) are argued by review.
 
 Everything else that leads to `unsat`, from the input's clauses and every theory lemma to

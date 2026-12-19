@@ -718,6 +718,7 @@ mod tests {
     use super::*;
     use crate::verified::cnf_cache::CNFCache;
     use crate::verified::skolem::Skolemization;
+    #[cfg(feature = "cadical")]
     use cadical_sys::ProofTracer;
     use yaspar_ir::ast::{ACommand, Context, Typecheck};
     use yaspar_ir::untyped::UntypedAst;
@@ -755,6 +756,7 @@ mod tests {
     }
 
     /// A tracer that tracks a core, with the Boolean constants `p`, `q`, `r` as literals 1, 2, 3.
+    #[cfg(feature = "cadical")]
     fn pqr_tracer() -> (SMTProofTracer, Vec<Term>) {
         let (context, terms) = parse_assertions(
             "(declare-const p Bool) (declare-const q Bool) (declare-const r Bool)
@@ -770,18 +772,21 @@ mod tests {
 
     /// Records `clause` the way `add_clause_to_proof_and_solver` does, then reports it to the
     /// tracer as CaDiCaL would, under clause id `id`.
+    #[cfg(feature = "cadical")]
     fn add_input_clause(tracer: &mut SMTProofTracer, id: i64, clause: &[i32]) {
         tracer.add_original_clause(clause);
         tracer.register_clause_for_cadical_callback(clause);
         ProofTracer::add_original_clause(tracer, id, false, clause, false);
     }
 
+    #[cfg(feature = "cadical")]
     fn trimmed(tracer: &SMTProofTracer) -> String {
         let mut out = Vec::new();
         tracer.write_edrat(&mut out, true).unwrap();
         String::from_utf8(out).unwrap()
     }
 
+    #[cfg(feature = "cadical")]
     #[test]
     fn trims_proof_to_lrat_core() {
         let (mut tracer, _) = pqr_tracer();
@@ -804,6 +809,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "cadical")]
     #[test]
     fn trimming_keeps_premises_of_derived_instances() {
         let (mut tracer, terms) = pqr_tracer();
@@ -837,6 +843,7 @@ mod tests {
         assert!(proof.ends_with("\n0\n"));
     }
 
+    #[cfg(feature = "cadical")]
     #[test]
     fn trimming_keeps_a_rederived_clause_only_under_its_own_id() {
         let (mut tracer, _) = pqr_tracer();
@@ -863,6 +870,7 @@ mod tests {
         assert!(!proof.contains("a -1 3 0\n"), "{proof}");
     }
 
+    #[cfg(feature = "cadical")]
     #[test]
     fn trimming_falls_back_to_full_proof_without_core() {
         let (mut tracer, _) = pqr_tracer();

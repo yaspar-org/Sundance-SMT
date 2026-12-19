@@ -1,22 +1,32 @@
 # Sundance Verification Plan (Verus)
 
 Status as of 2026-12-04: **phases 0 to 7 are complete**; phase 8 (optional extensions) is
-open. Companion to `ARCHITECTURE.md`; `SOUNDNESS_CLAIM.md` explains the soundness statement
+open. **Since 2026-12-19 the default SAT backend is Sunstone**, a SAT solver verified with
+Verus, and CaDiCaL is behind the `cadical` feature (`SUNSTONE_PLAN.md`). The default build no
+longer trusts the SAT solver beyond Sunstone's own verification (T-SS1, approved by the user
+2026-12-19); the `cadical`
+configuration still trusts CaDiCaL (T-C1). Sections written before that date describe CaDiCaL
+as the backend; §1, §2 and §2.2 are current. Companion to `ARCHITECTURE.md`; `SOUNDNESS_CLAIM.md` explains the soundness statement
 predicate by predicate. The spec lives in the workspace crate `sundance-spec`
 (`verification/spec/`, **359 verified, 0 errors**), and the in-place verified code under
 `src/verified/` adds **852 verified, 0 errors** (867 since 2026-12-16, with the Sunstone proof
-tracer adapter, which is outside the claim). The whole workspace is checked with
-`cargo verus verify --no-default-features -- --triggers-mode silent`, which runs as the CI job
-`verify`; `verification/verify.sh` remains as a fast spec-only check.
+tracer adapter, which is outside the claim). On 2026-12-19, with the Sunstone driver and
+shell, `cargo verus verify` reports 998 verified, 0 errors in the default build and 1001 with
+`--features cadical`. The whole workspace is checked with
+`cargo verus verify --no-default-features -- --triggers-mode silent`, and again with
+`--features cadical`, in the CI job `verify`; `verification/verify.sh` remains as a fast
+spec-only check.
 
 **The claim.** Sundance built with `--no-default-features` and run with `--verified-fragment`
 (§1, §2.2) answers `unsat` only if the script's assertions are unsatisfiable. The answer
-`unsat` is produced only by the verified exit `Glue::unsat`, whose postcondition is the
-top-level theorem (`¬satisfiable(ctx_sig(ctx), F)`, P1.8). Every clause CaDiCaL receives goes
-through a verified choke point that proves it valid, entailed, or a sound Skolem step:
+`unsat` is produced only by the verified Sunstone driver `solve_sunstone` (in the `cadical`
+configuration, by the verified exit `Glue::unsat_cadical`), whose postcondition is the
+top-level theorem (`¬satisfiable(ctx_sig(ctx), F)`, P1.8). Every clause the SAT solver
+receives goes through a verified choke point that proves it valid, entailed, or a sound Skolem
+step:
 **no admit and no `assume` remain** (A1 to A5 are discharged, the last, A3, by P7.4). The claim
 rests on the trusted computing base of §2 (the register §2.1, approved by the user), the shim
-obligations S1 to S18 at the unverified call sites (P1.8, checked by review), and the
+obligations S1 to S19 at the unverified call sites (P1.8, checked by review), and the
 unverified run-time checks that keep the run in the verified configuration and the input in
 the verified fragment (§2.2). `sat` is not claimed (P8.1); `unknown`, timeouts and panics are
 allowed.
@@ -79,7 +89,9 @@ timeout. Panics are allowed for now and are tracked as a separate goal (§8).
 - **Verify the real code in place.** No separate model, and no runtime checkers
   (they would add solver overhead).
 - **Trusted for now:** yaspar-ir (parsing, typechecking, the term arena,
-  let-elimination, `define-fun` inlining) and CaDiCaL.
+  let-elimination, `define-fun` inlining) and CaDiCaL. Since 2026-12-19, CaDiCaL only in the
+  `cadical` configuration: the default SAT backend is Sunstone, whose own Verus proof (T-SS1)
+  replaces that trust.
 - **Zero run-time overhead.** All ghost state and proofs are erased by Verus. Any
   exec-code restructuring that verification forces (for example, iterator chains →
   loops, or removing `RefCell`) must be benchmarked against the Verus suite before it
@@ -87,7 +99,8 @@ timeout. Panics are allowed for now and are tracked as a separate goal (§8).
 - **Only the default configuration is in scope** (decided by the user, 2026-11-23). The
   target is the solver run with no flags other than `--verified-fragment`, as built with
   `--no-default-features` (so the arithmetic backend is the default `internalincremental` and
-  the SAT backend CaDiCaL). `--verified-fragment` counts as part of the default for
+  the SAT backend CaDiCaL; since 2026-12-19, Sunstone. The build with `--features cadical`, run
+  with `--sat-backend cadical`, is a second verified configuration, §2.2). `--verified-fragment` counts as part of the default for
   verification: it adds the runtime rejection of `par` datatypes and `declare-sort` with
   arity > 0 that T-F1 relies on.
   Other configurations are not verified for now, and code reachable only through a
@@ -108,26 +121,29 @@ timeout. Panics are allowed for now and are tracked as a separate goal (§8).
 
 ## 2. Trusted computing base
 
-The final TCB of the claim (§2.2), as of 2026-12-04. Everything else the `unsat` answer depends
+The final TCB of the claim (§2.2), as of 2026-12-04, updated on 2026-12-19 for the Sunstone
+default. Everything else the `unsat` answer depends
 on is verified in place (`src/verified/`) against the spec (`verification/spec/`); the other
 unverified code (search heuristics, e-matching, statistics, proof output) only chooses which
 proved clauses to add, or writes output (§5, item 6). What Verus takes on
 faith is 6 axioms (`axiom_uid_injective`, `axiom_repr_injective`, `axiom_depth`,
 `axiom_fx_builds_valid_hashers`, `axiom_id_map_injective`, `axiom_rbig_reduced`), 1
-`assume_specification` (`RBig::clone`), and 127 `external_body` functions with a postcondition,
-each tagged `TRUSTED (T-…)` with its register entry (§2.1); the other `external_body` items are
+`assume_specification` (`RBig::clone`), and 127 `external_body` functions with a postcondition
+(four of them, T-C1's, exist only in the `cadical` build), each tagged `TRUSTED (T-…)` with its register entry (§2.1); the other `external_body` items are
 opaque types or functions that claim nothing. From 2026-12-16 to 2026-12-18, six more `external_body`
 methods (the Sunstone adapter, T-C2) carried postconditions, outside the claim's TCB; they were removed with the adapter. There is no `admit` and no `assume`. The rest of
 the TCB is unverified code whose correctness the claim relies on: the run-time checks of the
-input and of the configuration, and the call sites of the verified functions (S1–S18).
+input and of the configuration, and the call sites of the verified functions (S1–S19).
+Sunstone's own trusted items are listed under T-SS1.
 
 | Component | What we assume | Where it appears |
 |---|---|---|
 | yaspar-ir | Parsing and typechecking are correct, and so are let-elimination and `define-fun` inlining (T-F2). The structural trust layer (T-Y1–T-Y10): what term handles contain, what allocators and substitution return, hash-consing, and signature and freshness facts. The semantic view itself is untrusted spec code. | `src/verified/yaspar_spec.rs` (P1.3) |
 | Input checks (unverified) | The script is one non-incremental query (T-F2), the `Int` names are not redeclared (T-Y7), and every assertion reaching the solver lies in the verified fragment (T-F1). Established at run time by `theory_check.rs`: `reject_reserved_names`, `reject_incremental_commands`, `reject_recursive_definitions`, `reject_unsupported_theories` (on the typechecked and again on the expanded assertions, after `main` let-eliminates the inlined `define-fun` bodies), and, under `--verified-fragment`, `reject_outside_verified_fragment`. Verifying them is P8.4. | `input_ok` (`src/verified/view.rs`), `theory_check.rs`, `main.rs` |
 | Configuration check (unverified) | The run is the verified configuration (§1, §2.2): under `--verified-fragment`, `Args::reject_outside_verified_configuration` rejects every search option that does not have its default value, before the input is read (P7.6). The values that S11, S12 and S16 and the exclusion of MiniSat (P1.8) need are checked by it. It accepts CaDiCaL and Sunstone as SAT backends. | `config.rs`, `main.rs` |
-| Unverified call sites | The preconditions of verified functions at their unverified call sites hold: the shim obligations S1–S18 (listed under P1.8), each discharged by an argument over the code and checked by review (P7.5). | `main.rs`, `cdcl.rs`, `cadical_propagator.rs`, `solver_state.rs`, `quantifiers/`, `arithmetic/` |
-| CaDiCaL | If `solve()` returns UNSAT, the set of clauses it received (original + external) is propositionally unsatisfiable. | `src/verified/cadical_spec.rs` (T-C1, P1.4) |
+| Unverified call sites | The preconditions of verified functions at their unverified call sites hold: the shim obligations S1–S19 (listed under P1.8), each discharged by an argument over the code and checked by review (P7.5). S4 is needed only in the `cadical` configuration, and S19 only with Sunstone. | `main.rs`, `cdcl.rs`, `cadical_propagator.rs`, `solver_state.rs`, `quantifiers/`, `arithmetic/` |
+| Sunstone (default configuration) | Sunstone and `ipasir-spec` at the pinned commit verify with Verus, and Sunstone's own trusted items hold. The driver proves the rest: Sunstone's `Unsat` means that no assignment satisfies the clauses it holds, which are the input clauses and the external clauses Sundance delivered. | `sunstone`, `ipasir-spec` (T-SS1); `src/verified/sunstone_driver.rs` |
+| CaDiCaL (`cadical` configuration only) | If `solve()` returns UNSAT, the set of clauses it received (original + external) is propositionally unsatisfiable. | `src/verified/cadical_spec.rs` (T-C1, P1.4) |
 | Solver state | `SolverState` is opaque; its hooks read and grow it as stated: field accesses (T-S1), growth only (T-S2), and the datatype declarations (T-S3). | `src/verified/solver_state_spec.rs` (P2.3, P6.1) |
 | Simplex solver layers | `LIRASolver` / `LRASolver` reach the verified basis only through its methods, and their search keeps the basis's invariant, definitions and claims (T-A1, T-A2). | `src/verified/lira_solver_spec.rs` (P7.4) |
 | dashu | Big-integer and rational operations agree with `int` / rationals (T-D1–T-D3). `num` is not on the verified path. | `src/verified/dashu_spec.rs` (P5.1) |
@@ -150,7 +166,7 @@ T-S1–T-S3 and T-P1, and T-A1, T-A2), together with the P7.5 corrections of T-F
 T-Y7 (T-F1 and T-Y7 with the fixes in `main.rs` and `theory_check.rs`) and the shim
 obligations S17 and S18. P7.6 added the script clause of T-F2, approved by the user on 2026-12-04.
 P7.7 added one more check to T-F1's justification (recursive definitions), approved by the user
-on 2026-12-04. T-C2, which was outside the claim's TCB, was approved by the user on 2026-12-16 and removed on 2026-12-18. The signature anchor of T-Y4 was approved by the user on 2026-12-18.
+on 2026-12-04. T-C2, which was outside the claim's TCB, was approved by the user on 2026-12-16 and removed on 2026-12-18. The signature anchor of T-Y4 was approved by the user on 2026-12-18. On 2026-12-19 the user approved T-SS1, the scope of T-C1 (the `cadical` configuration only), and the updates of S2 (with its correction), S3, S4 and S19.
 **planned** means it is part of the agreed P1.3 design but not written yet.
 
 | ID | Assumption | Why we believe it | Status |
@@ -170,8 +186,9 @@ on 2026-12-04. T-C2, which was outside the claim's TCB, was approved by the user
 | T-D1 | `ubig_val(n)` is the value of a dashu `UBig`. Since P5.1 it lives in `src/verified/dashu_spec.rs` (with T-D2/T-D3), and `rbig_denominator` returns a `UBig` whose value is the denominator. | dashu is trusted (§1). | in code (the move and `rbig_denominator` approved by the user 2026-11-30) |
 | T-D2 | **dashu `IBig`.** `ibig_val(n)` is the value of an `IBig`. The wrappers `ibig_zero`, `ibig_one`, `ibig_from_i64`, `ibig_clone`, `ibig_add`, `ibig_sub`, `ibig_mul`, `ibig_neg` compute the integer operation, and `ibig_eq` / `ibig_cmp` compare values (`int_ordering`). **P5.2:** `ibig_from_ubig` (`IBig::from(n.clone())`) has value `ubig_val(n)` (T-D1 and T-D2). **P5.3:** `ibig_abs` is the absolute value; `ibig_gcd` (`IBig::from(a.gcd(b))`) is non-negative and, unless both arguments are zero, a positive common divisor of both (only that much is promised, not that it is the greatest); `ibig_div` (`&a / &b`, requires `b ≠ 0`) is Verus's `/` when `a ≥ 0` and `b > 0` (nothing is promised otherwise: dashu rounds towards zero). | dashu is trusted (§1); each wrapper is the one-line dashu call. dashu's `IBig` gcd is the gcd of the magnitudes, as a `UBig`. | in code (P5.3 wrappers approved by the user 2026-11-18; P5.1 and P5.2 approved 2026-11-30) |
 | T-D3 | **dashu `RBig` (`Rational`).** `rbig_view(r)` is the pair (numerator, denominator) that `r` stores, as a spec rational (`sundance_spec::rat::Rat`), and it is in lowest terms with a positive denominator (`axiom_rbig_reduced`: `rat_reduced`). The wrappers `rbig_zero`, `rbig_one`, `rbig_from_ibig`, `rbig_from_i32`, `rbig_add` (and `_owned`), `rbig_sub` (and `_owned`), `rbig_mul` (and `_owned`), `rbig_neg`, `rbig_div` (requires a non-zero divisor), and the in-place `rbig_add_assign` / `rbig_sub_assign` (and `_owned`), and (P5.3) `rbig_mul_assign` and `rbig_div_assign` (requires a non-zero divisor) return a value equal (`req`) to the spec operation; `rbig_clone` copies the representation; `rbig_eq` / `rbig_cmp` / `rbig_is_zero` compare values; `rbig_is_int` is `denominator == 1`; `rbig_floor` / `rbig_ceil` are `rfloor` / `rceil`; `rbig_numerator` / `rbig_denominator` return the two components. **P5.4:** an `assume_specification` for `<RBig as Clone>::clone` (`dashu_spec.rs`) with the same claim as `rbig_clone` (the representation is copied); it is the clone that `Vec::clone` and `HashMap::clone` call on their elements, which the tableau snapshot uses. | dashu-ratio's `Repr` invariant (every constructor and operation reduces; `is_int` is `denominator.is_one()`); each wrapper is the one-line dashu call. Results are stated up to `req`, so the specs do not depend on which representation dashu returns. A smoke test confirmed `axiom_rbig_reduced` does not prove `false`. | in code (P5.3 wrappers approved by the user 2026-11-18; P5.1 and the P5.4 `clone` specification approved 2026-11-30) |
-| T-C1 | CaDiCaL. A new solver (`cadical_spec::new`) has `added(s) = []` (P1.8; approved by the user 2026-11-12). `add_clause` (`clause6`) appends to the ghost `added(s)` and needs literals ≠ 0 and ≠ `INT_MIN`; `solve()` leaves `added` unchanged. `unsat_certificate(s, q)` (`status() == UNSATISFIABLE`) ⇒ `prop_unsat(added(s) + q.delivered())`. Here `q` must be the `ClauseQueue` of the propagator connected to `s`, and `delivered()` holds the literals its verified `next_lit` returned, split at `0`. No other channel adds clauses: `cb_propagate` always returns 0, so CaDiCaL never asks for reason clauses, and the proof tracer and terminator only observe or stop. | CaDiCaL is trusted. Sundance connects one propagator per CaDiCaL instance. The call-site discipline is checked by review (P1.8, S3/S4): `cdcl.rs` creates the one solver with `cadical_spec::new`, and only `Glue` calls `add_clause` and `unsat_certificate`, passing its own queue. | in code |
+| T-C1 | **CaDiCaL (the `cadical` configuration only; scope approved by the user 2026-12-19).** The default build does not contain it: `cadical_spec.rs` is compiled only with `--features cadical`. A new solver (`cadical_spec::new`) has `added(s) = []` (P1.8; approved by the user 2026-11-12). `add_clause` (`clause6`) appends to the ghost `added(s)` and needs literals ≠ 0 and ≠ `INT_MIN`; `solve()` leaves `added` unchanged. `unsat_certificate(s, q)` (`status() == UNSATISFIABLE`) ⇒ `prop_unsat(added(s) + q.delivered())`. Here `q` must be the `ClauseQueue` of the propagator connected to `s`, and `delivered()` holds the literals its verified `next_lit` returned, split at `0`. No other channel adds clauses: `cb_propagate` always returns 0, so CaDiCaL never asks for reason clauses, and the proof tracer and terminator only observe or stop. | CaDiCaL is trusted. Sundance connects one propagator per CaDiCaL instance. The call-site discipline is checked by review (P1.8, S3/S4): `cdcl.rs` creates the one solver with `cadical_spec::new`, and only `Glue` calls `add_clause` and `unsat_certificate`, passing its own queue. | in code |
 | T-C2 | **Removed on 2026-12-18.** It was the Sunstone adapter (`src/sunstone_adapter.rs`): six `external_body` methods of `impl sunstone::ExternalPropagator for SunstoneAdapter<P>` that took the trait's postconditions on faith. | The verified propagator shell (`src/verified/sunstone_shell.rs`) replaces the adapter: Verus proves the trait's postconditions for each method, from the shell's type invariant. The callback code behind it is reached through `external_body` hooks that claim nothing. | removed (approved by the user 2026-12-16; removed 2026-12-18) |
+| T-SS1 | **Sunstone (the default configuration).** Sunstone and `ipasir-spec`, at the commit pinned in `Cargo.toml` (`4131da4`), verify with Verus, so the specs they export hold of the code Sundance runs. `solve_sunstone` relies on those of `Solver::new`, `add_clause`, `connect_external_propagator`, `add_observed_var`, `solve` and `disconnect_external_propagator`: in particular, after `solve` returns `Unsat` with no assumptions, no assignment satisfies `clauses()` (`is_failed` names only assumptions), and `clauses()` is the clauses added before `solve` followed by those the connected propagator returned (`returned_since`). Sunstone's own trusted items hold. These make a claim: (a) the target is 64-bit (`global size_of usize == 8`, `specs/standard_library.rs`); (b) `panic!` does not return, for the `ensures false` helpers `die` (`standard_library.rs`), `not_a_literal` and `not_a_variable` (`incremental.rs`) and `panic_bad_decision` (`internal/search.rs`), as T-P1; (c) the `std` contracts of `standard_library.rs`: `i32::unsigned_abs` is the absolute value, `<[T]>::fill` overwrites every element, `Option::as_deref_mut` keeps `None`/`Some`, `mem::take` returns the old value and leaves the default, and `VecDeque::is_empty`; (d) `sort_worst_first` (`internal/reduce.rs`, `sort_by`) only permutes the slice; (e) `ProofRecorder::take_proof` (`tracer.rs`, `mem::take`) returns the recorded proof. | The pinned commit verifies with no `admit` and no `assume`: Sundance's `cargo verus verify` checks `sunstone` and `ipasir-spec` as dependencies (and the Sunstone checkout itself, `cargo verus verify` there), and the checkout is read-only for Sundance. The audit of 2026-12-19 found the items (a)–(e) and no others that claim anything. The rest of Sunstone's trust surface claims nothing: the `requires false` panic helpers (`contract_broken`, `panic_no_reason`, `panic_unobserved_propagation`, `panic_unexplained_rejection`), which the proof shows unreachable; the `assume_specification`s with no `ensures` of the heuristics and statistics (the `f64` operations of `internal/decide.rs`, the activity bits and `debug_check_lbd` of `internal/clausedb.rs`, `lbd_of`, the `Schedule` and `ConflictBudget` methods, the counters, `Instant::now`, `Stats::new`, `Stats::add_propagate`, the debug checks of `internal/mod.rs`), and the opaque types `Schedule`, `ConflictBudget`, `Stats` and `Instant`; `print_report` (output only); the `Terminator` trait (`external_trait_specification`, no spec), which Sunstone calls as external code: Sundance's `DeadlineTerminator` only reads the clock, and the trait takes only the terminator; and the four `exec_allows_no_decreases_clause` loops, which concern termination only. `ipasir-spec` has no trusted item. `lrat.rs`, Sunstone's unverified LRAT writer, is not on Sundance's path. Sunstone has no `unsafe` block or `unsafe fn` (its `#[allow(unsafe_code)]` attributes mark the `assume_specification`s). | in code (approved by the user 2026-12-19) |
 | T-L1 | FxHash: `builds_valid_hashers::<BuildHasherDefault<FxHasher>>()`, so vstd's generic `HashMap`/`HashSet` specs apply to `FastDeterministicHashMap`/`Set`. **P5.4:** `sparse.rs::line_with_capacity` (`with_capacity_and_hasher(n, Default::default())`) returns an empty map. | Every `FxHasher` is built in the same default state, and its digest is a deterministic function of the bytes written. vstd assumes the same for `RandomState`. A capacity hint does not add entries. | in code (P5.4 wrapper approved by the user 2026-11-30) |
 | T-L2 | `bimap` (`id_map`). `id_map_view` is an injective `Map<u64, u32>` (`axiom_id_map_injective`). The wrappers `id_map_new`, `id_map_insert` (removes any pair with the same left or right value, then inserts), `id_map_get_by_left` and `id_map_get_by_right` match it. | bimap `hash.rs`: `insert` is `remove_by_left`, then `remove_by_right`, then insert. | in code |
 | T-S1 | **`SolverState` fields.** `SolverState` is opaque. `ss_ctx(ss)` / `ss_cache(ss)` are its `context` / `cnf_cache` fields; `ss_parts` borrows both mutably (with `final` prophecies tying them back to `ss`), and `ss_cache_ref` borrows the cache. **P2.4 extension:** `ss_terms(ss)` is its (private) `terms` field, the verified `TermTable`; `ss_terms_ref` borrows it (`SolverState::terms()`); `ss_parts` leaves it unchanged. | One-line field accesses (`src/verified/solver_state_spec.rs`); `ss_parts` borrows only `context` and `cnf_cache`. | in code (P2.3; approved by the user 2026-11-12; P2.4 extension approved 2026-11-30) |
@@ -182,52 +199,52 @@ on 2026-12-04. T-C2, which was outside the claim's TCB, was approved by the user
 | T-P1 | `panic!` does not return. This justifies `ensures false` on `side.rs::literal_mismatch` (P2.3, the old `assert!` that a term's literal equals its NNF's), on `clause_queue.rs::protocol_violation`, which runs when CaDiCaL asks for a literal with nothing queued, and on `cnf_cache.rs::too_many_vars` (SAT variable overflow, P1.6). **P2.4 uses:** `term_table.rs::no_term` (a missing term, formerly `TermOption::unwrap`), and `term_lits.rs::no_egraph_id` / `no_solver_uid` (the old `to_egraph_id` / `to_solver_uid` panics), `no_literal` (the old `get_lit_from_u64` unwrap) and `no_term_for_lit` (the old `get_term_from_lit` unwrap). **P3.2 use:** `instance.rs::no_literal_for` (the old `get_lit_from_u64` / `get_lit_from_term` unwraps for the quantifier and the NNF of an instance). **P3.3 uses:** `skolem.rs::no_literal_for` (the same unwraps for a Skolemization) and `skolem.rs::no_skolem` (the old `panic_not_quant`). **P4.1 uses:** `proof_forest.rs::no_node` (an e-graph id out of range, formerly a `Vec` index panic) and `bad_backtrack` (the old `assert_eq!`s and `get_parent` panic in `proof_forest_backtrack`: the logged union is not where re-rooting left it). **P5.2 uses:** `translation.rs::lit_not_found` (the old `get_u64_from_lit_with_polarity` panic) and `bad_var_id` (new: the backend returned a `VarId` other than the next one). **P6.1 use:** `dt_axioms.rs::no_constructor` (the old `unwrap` in `learn_selector_ctor_clause`: a constructor application whose constructor is not in its sort's declaration). **P7.4 uses:** `lira_state.rs::seed_failed` (the old `expect` building the seed row), `reassert_failed` (the old panic re-asserting a permanent bound after a backtrack), and `translation.rs::backend_failed` (the backend's errors, which `lira.rs` used to turn into panics). | Rust semantics. | in code (P4.1 uses approved by the user 2026-11-16; P2.4, P3.2, P3.3, P5.2, P6.1 and P7.4 uses approved 2026-11-30) |
 | T-V | Verus, Z3, rustc, and the vstd specs. | Standard. | — |
 
-Excluded from the verified configuration, and rejected under `--verified-fragment` since P7.6:
+Excluded from the verified configurations, and rejected under `--verified-fragment` since P7.6:
 the Z3 arithmetic backends, the from-scratch `Internal` arithmetic backend (it is kept for
-comparison only), `--arithmetic none`, the MiniSat and Sunstone SAT backends, `--ddsmt`, and
-the search heuristics with other than their default values. The Sunstone backend
-(`--sat-backend sunstone`, since 2026-12-16) is opt-in, and its `unsat` does not go through
-`Glue::unsat`. Since 2026-12-18 the verified driver `solve_sunstone`
-(`src/verified/sunstone_driver.rs`) runs Sunstone behind the verified propagator shell
-(`src/verified/sunstone_shell.rs`), and proves that its `Verdict::Unsat` is `unsat_sound` for
-the glue's input. That proof adds no trusted item (beyond the T-Y4 anchor) and rests on the
-obligation S19 (approved by the user on 2026-12-19). Since 2026-12-19, `--verified-fragment`
-accepts `--sat-backend sunstone`. That configuration trusts Sunstone's own verification at the
-pinned commit, in place of T-C1. The register entry for it (T-SS1) is not written yet; it
-comes with `SUNSTONE_PLAN.md` B6, for the user's review.
-`SUNSTONE_PLAN.md` describes how it enters the claim. Its type-invariant prototype stopped on
-2026-12-17 (the result is in `SUNSTONE_PLAN.md`, at the end of B0). Verus checks, without new
-trust, almost everything that a verified propagator shell needs:
-- the glue invariant through Sunstone's `solve`;
-- `solver.clauses() == base ++ delivered`;
-- the `cb_decide` postcondition;
-- the requests' `wf()`;
-- the literal-map part of `tracks(cache)`, by run-time checks against exec uids under T-Y4.
-
-The exception is the identity of the input signature. Two facts depend on it:
-- `sig0` cannot be carried through Sunstone, whose spec keeps only integer data of the
-  propagator across `solve`;
-- the signature equalities of `push_buffered`, `push_proved`, `push_skolem_batch` and
-  `tracks` cannot be checked at verified call sites, because every `Sig` is ghost-only
-  (`ctx_sig` is uninterpreted).
-
-On 2026-12-18 the user chose to anchor the input signature with a spec constant, through an
-extension of T-Y4 (the signature anchor, §2.1), whose text the user approved the same day. Its
-prototype is step B0e of `SUNSTONE_PLAN.md`; the anchor itself is in code (S3 now reads
-`cache.sig() == input_sig()`), and S2 and S4 stay as they are. The shell of
-`SUNSTONE_PLAN.md` part B then put Sunstone's `unsat` in the claim (above). Proof output (`proof/`, `--proof`,
+comparison only), `--arithmetic none`, the MiniSat SAT backend, `--ddsmt`, and the search
+heuristics with other than their default values. Proof output (`proof/`, `--proof`,
 `--partial-proof`) is allowed but not verified: it does not affect the answer, and in-place
 verification replaces it as the trust story.
 
+**Sunstone.** `SUNSTONE_PLAN.md` records how Sunstone entered the claim. In short: it was added
+as an opt-in backend outside the claim on 2026-12-16 (with the adapter T-C2). The
+type-invariant prototype of 2026-12-17 showed that Verus checks, without new trust, almost
+everything that a verified propagator shell needs (the glue invariant through Sunstone's
+`solve`, `solver.clauses() == base ++ delivered`, the `cb_decide` postcondition, the requests'
+`wf()`, and the literal-map part of `tracks(cache)`, by run-time checks against exec uids under
+T-Y4). The exception was the identity of the input signature: `sig0` cannot be carried through
+Sunstone, whose spec keeps only integer data of the propagator across `solve`, and the
+signature equalities of the pushes cannot be checked at verified call sites, because every
+`Sig` is ghost-only. On 2026-12-18 the user chose to anchor the input signature with a spec
+constant (the signature anchor of T-Y4, approved the same day; S3 now reads
+`cache.sig() == input_sig()`). The verified driver `solve_sunstone`
+(`src/verified/sunstone_driver.rs`) and shell (`src/verified/sunstone_shell.rs`) then replaced
+the adapter (T-C2 removed, 2026-12-18): the driver proves that its `Verdict::Unsat` is
+`unsat_sound` for the glue's input, with no trusted item beyond T-SS1 and the T-Y4 anchor, and
+rests on the obligation S19. `--verified-fragment` accepts Sunstone since 2026-12-19, and it is
+the default backend since the same day.
+
 ### 2.2 The verified configuration and the claim
 
-This is what the verification establishes, as of 2026-12-04 (`SOUNDNESS_CLAIM.md` explains
-it). The user decided on 2026-11-23 that only the default configuration is in scope (§1), and
-on 2026-12-04 that `SOUNDNESS_CLAIM.md` states the claim for the `--no-default-features` build
-only.
+This is what the verification establishes, as of 2026-12-04, updated on 2026-12-19
+(`SOUNDNESS_CLAIM.md` explains it). The user decided on 2026-11-23 that only the default
+configuration is in scope (§1), and on 2026-12-04 that `SOUNDNESS_CLAIM.md` states the claim for
+the `--no-default-features` build only. Since 2026-12-19 there are two verified
+configurations, which differ only in the SAT solver:
 
-- **Build:** `cargo build --no-default-features`: the arithmetic backend is the default
-  `internalincremental` and the SAT backend CaDiCaL.
+- **The default build**, `cargo build --no-default-features`: the arithmetic backend is the
+  default `internalincremental` and the SAT backend Sunstone (the default `--sat-backend`).
+  Nothing about the SAT solver is trusted beyond T-SS1. `unsat` comes only from
+  `solve_sunstone`.
+- **The `cadical` build**, `cargo build --no-default-features --features cadical`, run with
+  `--sat-backend cadical`: the same, with CaDiCaL as the SAT solver, which is trusted (T-C1).
+  `unsat` comes only from `Glue::unsat_cadical`. In that build `--sat-backend sunstone` is the
+  default configuration's claim again.
+
+Both share the rest:
+
+- **Build:** `--no-default-features`, so the arithmetic backend is the default
+  `internalincremental`.
 - **Command line:** `sundance-smt --verified-fragment [options] file.smt2`. The options may
   be `--debug`, `--stats`, `--proof`, `--partial-proof` and `--trail-out`, which only write
   output, and `--timeout`, which can only stop the search early (`unknown`). Every other
@@ -246,11 +263,12 @@ only.
   view_all(ctx_sig(ctx), F))`, where `F` holds the script's assertions after let-elimination and
   `define-fun` inlining (P1.8, "the resulting claim"); by T-F2, the script's assertions are then
   unsatisfiable.
-- **It rests on** the TCB above: the register (§2.1), the shim obligations S1–S18, and the
-  unverified run-time checks.
+- **It rests on** the TCB above: the register (§2.1), the shim obligations S1–S19 (S4 only on
+  CaDiCaL, S19 only on Sunstone), and the unverified run-time checks.
 - **Not claimed:** `sat` (P8.1; the solver can answer `sat` wrongly with `--arithmetic none`,
   P7.6, and gave a wrong `sat` on recursive definitions before P7.7 rejected them), completeness and termination (§1), and the absence of panics (P8.2;
-  a panic inside a CaDiCaL callback aborts the process). The eDRAT proof file is not verified.
+  a panic inside a CaDiCaL callback aborts the process; on Sunstone it unwinds, and the process
+  exits with status 101). The eDRAT proof file is not verified.
 
 ## 3. The top-level spec (done, `verification/spec/`)
 
@@ -366,19 +384,28 @@ The ghost database may be a superset of what CaDiCaL actually received, because
    member, `sundance-spec`, used by the main crate.
 3. **Ghost state** (done, P1.6/P1.8). Each component of `SolverGhost` lives next to the
    exec state it describes: `sig` and `lits` in the verified `CNFCache`, and `db` as
-   CaDiCaL's `added(s)` followed by `ClauseQueue::queued()`. The verified `Glue`
+   the clauses given to the SAT solver directly (Sunstone's `clauses()` before `solve`, or
+   CaDiCaL's `added(s)`) followed by `ClauseQueue::queued()`. The verified `Glue`
    (`src/verified/glue.rs`) owns the queue and snapshots of the rest, and `Glue::inv`
    assembles them into `solver_inv`. The exec maps are private, so every change goes
    through verified methods. A Verus `type_invariant` is not usable: it rejects `&mut` calls on fields
    that may unwind, such as `Vec::push` and `HashMap::insert`. The component invariants
    are therefore explicit pre- and postconditions. CaDiCaL calls the trait methods from
    C++, so between callbacks `Glue::inv` is carried by encapsulation and the shim
-   obligations S1–S18 (P1.8, P5.2, P5.4, P5.9, P6.1, P6.2, P7.2, P7.4, P7.5).
-4. **Thin trusted shim at the FFI boundary.** The `ExternalPropagator` impl methods
-   stay `external_body` wrappers that call verified inherent methods.
-   `cdcl_decision_procedure` gets the top-level `ensures`. Its UNSAT branch calls
-   `theorem_top_level_unsat`, with `prop_unsat` supplied by the CaDiCaL
-   `assume_specification`.
+   obligations S1–S18 (P1.8, P5.2, P5.4, P5.9, P6.1, P6.2, P7.2, P7.4, P7.5). On Sunstone
+   (since 2026-12-18) the verified shell owns the glue, and its type invariant carries
+   `Glue::inv` and `returned_clauses(external_clauses_added()) == base ++ delivered` between
+   callbacks. Each trait method swaps the whole shell out before it works on the parts, so no
+   field of a type-invariant value is lent to a call that may unwind.
+4. **The boundary to the SAT solver.** On CaDiCaL (the `cadical` configuration), the
+   `ExternalPropagator` impl is unverified code that calls the verified glue (`next_lit`,
+   the pushes), and the `unsat` exit `Glue::unsat_cadical` calls `theorem_top_level_unsat`,
+   with `prop_unsat` supplied by the trusted `cadical_spec::unsat_certificate` (T-C1). On
+   Sunstone (the default), there is no trusted shim: the shell's trait methods are verified
+   against Sunstone's `ExternalPropagator` spec, and the verified driver `solve_sunstone`
+   gets `prop_unsat` from Sunstone's verified `solve` (T-SS1) and then applies the same
+   theorem. The callback code behind the shell is reached through `external_body` hooks that
+   claim nothing.
 5. **Proof-carrying clause construction.** Producers return the clause together with a
    ghost/`Tracked` witness: `proof { lemma_add_valid(...) }` at the call site, which
    requires `valid_clause(sig, lits, c)`. Each theory proves `valid_clause` for its
@@ -775,6 +802,14 @@ Effort is a rough size: S < 1 week, M 1–3 weeks, L > 3 weeks.
           `verus!` there is its `Debug`). (P7.5: `SkolemBatch` has four `pub` fields,
           `quantifier`, `quantifier_lit`, `nnf_lit` and `skolem_lit`, which `wf()` does not
           mention; the clauses come from its private fields, and no batch is bound mutably.)
+          **Since 2026-12-18, machine-checked for two types** (approved by the user 2026-12-19): `ClauseBuf` and `SkolemBatch`
+          have `wf()` as a Verus type invariant, so Verus checks it wherever verified code
+          receives one (`use_type_invariant`), and the encapsulation argument is no longer
+          needed for them. `Instance`, `InstanceTerms`, `Skolemization`, `EufConflict` and
+          `ProofForest` still rest on encapsulation, as above. `Glue::inv()` is
+          machine-checked on Sunstone during `solve` (the shell's type invariant, §5 item 3);
+          before `solve` (`main`, `cdcl.rs`), and on CaDiCaL and MiniSat throughout, it rests on
+          encapsulation, as above.
         - **S3** `tracks(cache)` and `cache.sig() == input_sig()` (the T-Y4 signature anchor; and, since P2.4, the term
           table's `inv()` at `make_eq` / `get_term_from_lit`: its fields are private, it is built
           by `TermTable::new`, and every `&mut` method ensures `grows_to`): the cache passed is
@@ -791,8 +826,20 @@ Effort is a rough size: S < 1 week, M 1–3 weeks, L > 3 weeks.
           pushes it (`Glue::push_buffered`) with that same, only grown, cache.
           (P7.5: `SolverState::cnf_cache` is a `pub` field, unlike `terms`; nothing assigns,
           swaps or replaces it after `SolverState::new`.)
-        - **S4** `added(s) == base()` at `add_*_clause` and `unsat`: `s` is the one
-          CaDiCaL instance, created by `cadical_spec::new` (`added = []`); only `Glue`
+          **On Sunstone (since 2026-12-18), the push side is not needed** (approved by the user
+          2026-12-19): during `solve`, the
+          shell pushes every request itself, from verified code, after checking at run time its
+          signature anchor against the glue's (`SigAnchor::same`) and each literal's description
+          against the shell's literal mirror. That proves the signature equalities and the
+          `tracks` facts of `push_buffered`, `push_proved` and `push_skolem_batch` (the T-Y4
+          anchor). What stays in every configuration: the producer side (the preconditions of
+          `ClauseBuf::new`, `instance_clauses`, `skolem_clauses` and the other producers on the
+          solver's cache, which the argument above discharges), and the calls before `solve`
+          (`Glue::encode_input`, `Glue::side_constraints`, and the `tracks(cache)` and
+          `sig() == sig0()` that `solve_sunstone` and `Glue::add_buffered_cadical` require).
+        - **S4** (the `cadical` configuration only, approved by the user 2026-12-19; on Sunstone, `solve_sunstone` proves
+          `clauses() == base()` itself, from S19's starting state) `added(s) == base()` at
+          `add_buffered_cadical` and `unsat_cadical`: `s` is the one CaDiCaL instance, created by `cadical_spec::new` (`added = []`); only `Glue`
           calls `cadical_spec::add_clause`; `solve()` keeps `added` (T-C1). `unsat` passes
           the queue of the connected propagator (T-C1). The other `&mut` calls on the solver
           (`set("elevate")`, `connect_proof_tracer1`, `connect_terminator`,
@@ -1084,6 +1131,14 @@ Effort is a rough size: S < 1 week, M 1–3 weeks, L > 3 weeks.
           code because Verus rejects a `dyn` of a trait from another crate ("trait … not declared
           to Verus": its delayed dyn-compatibility check looks only at the local crate's traits),
           and both methods take one.
+          **The glue at `solve_sunstone`** (added and approved by the user on 2026-12-19): besides
+          `inv()` (S2) and `tracks(cache)` and `sig() == sig0()` (S3), the driver requires that
+          nothing has been given to the solver or queued yet: `base()` empty, the queue idle,
+          and nothing delivered or emitted. `Glue::new` ensures all four (since 2026-12-19 also
+          the last two). `main` then calls only `encode_input` and `side_constraints`, which
+          keep `base()` and the queue, and read-only methods, and moves the glue into
+          `cdcl_decision_procedure`, which on Sunstone reads the side buffer for the statistics
+          and passes it to `solve_sunstone`.
 
         The P1.6 preconditions of `CNFCache` methods at unverified call sites (Tseitin,
         preprocessing, `make_eq`) remain as listed there; they are needed for the *cache*
@@ -3638,6 +3693,9 @@ quantifiers in `main`. They matter for `sat` only, so they move to P8.1.
 - [ ] P8.3 Remove CaDiCaL from the TCB with a verified LRAT checker. The LRAT
       antecedents are already collected for `--proof`, but this adds an end-of-run cost
       that conflicts with the no-overhead preference, so it would be opt-in only.
+      **Superseded for the default build (2026-12-19):** the default SAT solver is Sunstone,
+      verified with Verus (T-SS1), so the default configuration trusts no unverified SAT
+      solver. P8.3 remains an option for the `cadical` configuration only.
 - [ ] P8.4 Verify `theory_check.rs` (`reject_unsupported_theories`,
       `reject_outside_verified_fragment`, since P7.6 `reject_incremental_commands`,
       `reject_reserved_names` and, since P7.7, `reject_recursive_definitions`) and the configuration check (`config.rs`), so that T-F1, the
